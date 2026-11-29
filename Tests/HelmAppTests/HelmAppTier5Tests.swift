@@ -315,6 +315,9 @@ struct HelmAppTier5Tests {
         #expect(v011 < v020)
         #expect(v020 < v100)
         #expect(HelmSemVer(parsing: "not-a-version") == nil)
+        let updater = AppUpdateManager(currentVersionString: "not-a-version")
+        #expect(updater.currentVersionString == "0.3.0")
+        #expect(updater.currentVersion == HelmSemVer(major: 0, minor: 3, patch: 0))
 
         let payload = """
         {

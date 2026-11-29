@@ -69,15 +69,15 @@ public enum HeadlessSnapshotRunner {
         let exceptionStore = try await buildSeededStore(withException: true, reduceMotion: reduceMotion)
 
         let suffix = reduceMotion ? "_reduce_motion" : ""
-        let variants: [(filename: String, store: HelmWorkspaceStore, isDark: Bool, ping: Bool)] = [
-            ("helm_light_steady\(suffix).png", steadyStore, false, true),
-            ("helm_dark_steady\(suffix).png", steadyStore, true, true),
-            ("helm_light_exception\(suffix).png", exceptionStore, false, false),
-            ("helm_dark_exception\(suffix).png", exceptionStore, true, false),
+        let variants: [(filename: String, store: HelmWorkspaceStore, isDark: Bool)] = [
+            ("helm_light_steady\(suffix).png", steadyStore, false),
+            ("helm_dark_steady\(suffix).png", steadyStore, true),
+            ("helm_light_exception\(suffix).png", exceptionStore, false),
+            ("helm_dark_exception\(suffix).png", exceptionStore, true),
         ]
 
         for variant in variants {
-            let view = HarborSnapshotShellView(store: variant.store, horizonPingOverride: variant.ping)
+            let view = HarborWorkspaceColumnsView(store: variant.store)
                 .environment(\.helmReduceMotion, reduceMotion)
                 .environment(\.helmWindowOccluded, false)
                 .preferredColorScheme(variant.isDark ? .dark : .light)
@@ -116,20 +116,24 @@ public enum HeadlessSnapshotRunner {
             let tasksStore = try await buildSeededStore(withException: false, reduceMotion: reduceMotion)
             tasksStore.openTaskInWorkspace(task2ID)
 
-            let extras: [(filename: String, store: HelmWorkspaceStore, isDark: Bool)] = [
-                ("helm_dark_inspector_direct\(suffix).png", inspectorDirectStore, true),
-                ("helm_light_inspector_direct\(suffix).png", inspectorDirectStore, false),
-                ("helm_dark_tasks_navigable\(suffix).png", tasksStore, true),
-                ("helm_light_tasks_navigable\(suffix).png", tasksStore, false),
+            let standard = CGSize(width: 1280, height: 800)
+            let minimum = CGSize(width: 980, height: 640)
+            let extras: [(filename: String, store: HelmWorkspaceStore, isDark: Bool, size: CGSize)] = [
+                ("helm_dark_inspector_direct\(suffix).png", inspectorDirectStore, true, standard),
+                ("helm_light_inspector_direct\(suffix).png", inspectorDirectStore, false, standard),
+                ("helm_dark_tasks_navigable\(suffix).png", tasksStore, true, standard),
+                ("helm_light_tasks_navigable\(suffix).png", tasksStore, false, standard),
+                ("helm_dark_compact_tasks\(suffix).png", tasksStore, true, minimum),
+                ("helm_light_compact_tasks\(suffix).png", tasksStore, false, minimum),
             ]
             for extra in extras {
-                let view = HarborSnapshotShellView(store: extra.store, horizonPingOverride: true)
+                let view = HarborWorkspaceColumnsView(store: extra.store)
                     .environment(\.helmReduceMotion, reduceMotion)
                     .environment(\.helmWindowOccluded, false)
                     .preferredColorScheme(extra.isDark ? .dark : .light)
                 try renderOffscreenPNG(
                     rootView: view,
-                    size: CGSize(width: 1280, height: 800),
+                    size: extra.size,
                     isDark: extra.isDark,
                     to: snapshotDirectory.appendingPathComponent(extra.filename)
                 )
@@ -600,7 +604,7 @@ public enum HeadlessSnapshotRunner {
             throw NSError(domain: "HeadlessSnapshotRunner", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing CGImage from bitmapImageRep"])
         }
 
-        // Normalize into an exact 1280x800 8-bit non-interlaced RGBA sRGB bitmap for consistent E2E inspection
+        // Normalize to the requested pixel dimensions and a consistent RGBA sRGB format.
         let pixelWidth = Int(size.width)
         let pixelHeight = Int(size.height)
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),

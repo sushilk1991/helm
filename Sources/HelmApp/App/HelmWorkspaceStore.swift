@@ -74,9 +74,9 @@ public struct LocalEnvironmentStatus: Sendable, Equatable {
 }
 
 public enum InspectorTab: String, CaseIterable, Identifiable, Sendable {
-    case agent = "Agent"
-    case activity = "Activity"
-    case timeline = "Timeline"
+    case agent = "Agent Prompt"
+    case tasks = "Tasks"
+    case activity = "Memory & Logs"
 
     public var id: String { rawValue }
 }
@@ -786,7 +786,11 @@ public final class HelmWorkspaceStore {
 
     public func selectProject(_ id: UUID) {
         selectedProjectID = id
-        selectedAgentID = (controlPlane.agentsByProject[id] ?? []).first?.id
+        if case .direct(let agentID) = selectedChatChannel {
+            selectedAgentID = agentID
+        } else {
+            selectedAgentID = selectedProjectAgents.first?.id
+        }
         selectedTaskID = nil
         settleHelmCounter += 1
         Task {
@@ -855,7 +859,38 @@ public final class HelmWorkspaceStore {
 
     public func openTaskInWorkspace(_ taskID: UUID) {
         secondaryTab = .tasks
+        inspectorTab = .tasks
+        isInspectorVisible = true
         selectTask(taskID)
+    }
+
+    public func openDrawer(tab: InspectorTab) {
+        if isInspectorVisible && inspectorTab == tab {
+            isInspectorVisible = false
+        } else {
+            inspectorTab = tab
+            isInspectorVisible = true
+        }
+    }
+
+    public func workEntries(forTaskID taskID: UUID) -> [AgentWorkEntry] {
+        guard let project = selectedProject else { return [] }
+        return (workFeedByProject[project.id] ?? [])
+            .filter { $0.taskID == taskID }
+            .sorted {
+                if $0.stepNumber != $1.stepNumber { return $0.stepNumber < $1.stepNumber }
+                return $0.createdAt < $1.createdAt
+            }
+    }
+
+    public var activeWorkEntriesForSelectedChannel: [AgentWorkEntry] {
+        guard let project = selectedProject else { return [] }
+        let channel = selectedChatChannel
+        let activeTaskIDs = Set(selectedProjectActiveTasks.lazy.filter { $0.conversationChannel == channel }.map(\.id))
+        return (workFeedByProject[project.id] ?? []).filter { entry in
+            guard let taskID = entry.taskID else { return false }
+            return activeTaskIDs.contains(taskID)
+        }
     }
 
     public func inspectAgent(_ agentID: UUID) {

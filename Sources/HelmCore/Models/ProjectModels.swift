@@ -46,10 +46,10 @@ public struct BudgetPolicy: Codable, Sendable, Equatable, Hashable {
     public var memoryCharBudget: Int
 
     public init(
-        maxStepsPerRun: Int = 50,
-        stepTimeoutSeconds: TimeInterval = 120,
+        maxStepsPerRun: Int = 100,
+        stepTimeoutSeconds: TimeInterval = 600,
         maxConsecutiveToolFailures: Int = 3,
-        coordinatorStallSeconds: TimeInterval = 180,
+        coordinatorStallSeconds: TimeInterval = 900,
         minFreeDiskMB: Int = 500,
         memoryCharBudget: Int = 4_000
     ) {

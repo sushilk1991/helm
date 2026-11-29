@@ -91,9 +91,6 @@ public final class HelmControlPlane: Sendable {
             throw ControlPlaneError.invalidInput("Project name cannot be empty.")
         }
         let trimmedGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedGoal.isEmpty else {
-            throw ControlPlaneError.invalidInput("Project goal cannot be empty.")
-        }
 
         try Self.validateAndPrepareWorkspace(workspaceRoot)
 

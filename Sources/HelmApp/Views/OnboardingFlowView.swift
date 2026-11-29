@@ -15,13 +15,13 @@ public struct OnboardingFlowView: View {
     @State private var inlineCLIAPIKey: String = ""
     @State private var isSubmittingInlineCLIKey: Bool = false
 
-    @State private var selectedTemplateID: String = "feature"
+    @State private var selectedTemplateID: String = "custom"
     @State private var projectName: String = ""
     @State private var didManuallyEditName: Bool = false
-    @State private var projectGoal: String = "Research requirements, implement core features in the isolated sandbox, and verify the live app headlessly."
+    @State private var projectGoal: String = ""
     @State private var workspacePath: String = ""
     @State private var leadPersonality: AgentPersonality = .calmCommander
-    @State private var selectedRoles: Set<AgentRole> = [.researcher, .coder, .browserAnalyst]
+    @State private var selectedRoles: Set<AgentRole> = []
     @State private var crewSeeds: [AgentRole: AgentCharacterSeed] = [:]
     @State private var errorMessage: String?
     @State private var isCreating: Bool = false
@@ -74,11 +74,11 @@ public struct OnboardingFlowView: View {
         ProjectTemplate(
             id: "custom",
             title: "Blank Project",
-            subtitle: "Start with your own brief",
+            subtitle: "Start with Team Chat",
             icon: "square.and.pencil",
             defaultName: "",
             defaultGoal: "",
-            roles: [.researcher, .coder]
+            roles: []
         ),
     ]
 
@@ -206,13 +206,13 @@ public struct OnboardingFlowView: View {
                 CompassHelmLogo(size: 64, style: .emblem, hasOpenException: false, settleTrigger: step)
                     .shadow(color: HelmAccent.primary.opacity(0.25), radius: 18, x: 0, y: 6)
 
-                Text("Autonomous workspaces that never hijack your Mac.")
+                Text("A chat workspace for your project")
                     .font(.system(size: 30, weight: .bold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 560)
 
-                Text("Spin up a project, deploy specialized agents led by an exception-only Orchestrator, and let them code and browse silently in the background.")
+                Text("Attach a folder, start in Team Chat, and add specialists as you need them. Follow their work right in the conversation.")
                     .font(.body)
                     .foregroundStyle(HelmInk.secondary)
                     .multilineTextAlignment(.center)
@@ -727,10 +727,10 @@ public struct OnboardingFlowView: View {
 
         return VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Spin Up Your First Project")
+                Text("Create your first project")
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
-                Text("Pick a starter mission or write your own, and assemble your animated crew. Click any bot to remix its look.")
+                Text("Choose a folder to start chatting with Compass. Set a goal here if you want to run it later, and add specialists as needed.")
                     .font(.body)
                     .foregroundStyle(HelmInk.secondary)
             }
@@ -742,8 +742,8 @@ public struct OnboardingFlowView: View {
                     Button {
                         withAnimation(HelmMotion.micro) {
                             selectedTemplateID = tpl.id
-                            if !tpl.defaultName.isEmpty { projectName = tpl.defaultName }
-                            if !tpl.defaultGoal.isEmpty { projectGoal = tpl.defaultGoal }
+                            projectName = tpl.defaultName
+                            projectGoal = tpl.defaultGoal
                             selectedRoles = tpl.roles
                         }
                     } label: {
@@ -804,10 +804,10 @@ public struct OnboardingFlowView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Goal")
+                    Text("Goal (optional)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(HelmInk.secondary)
-                    TextField("Describe what your autonomous crew should build, research, or monitor…", text: $projectGoal, axis: .vertical)
+                    TextField("What should your team work toward?", text: $projectGoal, axis: .vertical)
                         .lineLimit(2...3)
                         .textFieldStyle(.roundedBorder)
                 }
@@ -900,7 +900,7 @@ public struct OnboardingFlowView: View {
                     launchFirstProject()
                 } label: {
                     HStack(spacing: 8) {
-                        Text(isCreating ? "Launching Crew…" : "Launch Workspace")
+                        Text(isCreating ? "Creating Project…" : "Create Project")
                         Image(systemName: "arrow.right")
                     }
                     .padding(.horizontal, 8)
@@ -1020,11 +1020,6 @@ public struct OnboardingFlowView: View {
             errorMessage = "Choose a valid folder or enter a project name."
             return
         }
-        guard !trimmedGoal.isEmpty else {
-            errorMessage = "Describe the goal your crew should work toward."
-            return
-        }
-
         isCreating = true
         errorMessage = nil
         store.savePreferences(backend: selectedBackend, baseURL: apiBaseURL, apiKey: apiKey)

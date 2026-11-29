@@ -8,6 +8,7 @@ public struct ProjectSidebarView: View {
     @Environment(\.helmReduceMotion) private var forcedReduceMotion
 
     @State private var isHoveringUpdateIcon: Bool = false
+    @State private var hoveredAgentRowID: UUID?
     @State private var spinAngle: Double = 0
 
     public init(store: HelmWorkspaceStore) {
@@ -24,76 +25,58 @@ public struct ProjectSidebarView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // App Identity Header + Left-Sidebar Update Icon
+            // Clean App Header + Update Icon
             HStack(spacing: HelmSpace.m) {
                 CompassHelmLogo(
-                    size: 30,
+                    size: 26,
                     style: .emblem,
                     hasOpenException: store.totalOpenExceptionCount > 0,
                     settleTrigger: store.settleHelmCounter
                 )
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Helm")
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
-                        .foregroundStyle(HelmInk.primary)
-                    Text(store.totalOpenExceptionCount == 0
-                        ? "All watches quiet"
-                        : "\(store.totalOpenExceptionCount) open alert\(store.totalOpenExceptionCount == 1 ? "" : "s")")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(store.totalOpenExceptionCount == 0 ? HelmInk.secondary : HelmSemantic.attention)
-                }
+                Text("Helm")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .foregroundStyle(HelmInk.primary)
 
                 Spacer(minLength: 0)
 
                 sidebarUpdateButton
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 14)
+            .padding(.vertical, 12)
 
             Divider().overlay(HelmSurface.line)
 
+            // Projects + Nested Agents Tree (single source of truth — zero duplication)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("PROJECTS")
-                        .font(.system(size: 10, weight: .semibold))
-                        .tracking(0.8)
-                        .foregroundStyle(HelmInk.muted)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 16)
-                        .padding(.bottom, 6)
+                    Text("Projects")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(HelmInk.secondary)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 14)
+                        .padding(.bottom, 5)
 
                     if store.projects.isEmpty {
-                        Text("No projects yet")
-                            .font(.caption)
-                            .foregroundStyle(HelmInk.muted)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("No projects yet")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(HelmInk.secondary)
+                            Text("Add a local folder to start chatting with agents.")
+                                .font(.caption2)
+                                .foregroundStyle(HelmInk.muted)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
                     } else {
                         ForEach(store.projects) { project in
-                            projectRow(project)
-                        }
-                    }
-
-                    // Alert Inbox — completely absent when 0 open exceptions
-                    if !store.allOpenExceptions.isEmpty {
-                        Text("ALERTS")
-                            .font(.system(size: 10, weight: .semibold))
-                            .tracking(0.8)
-                            .foregroundStyle(HelmSemantic.attention)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 18)
-                            .padding(.bottom, 6)
-
-                        ForEach(store.allOpenExceptions, id: \.alert.id) { item in
-                            exceptionInboxRow(project: item.project, alert: item.alert)
+                            projectTreeSection(project)
                         }
                     }
                 }
                 .padding(.bottom, 16)
             }
 
-            // Inline Update Banner (appears smoothly only when a newer release is available / downloading / installing)
+            // Inline Update Banner (appears only when an update is available / downloading / installing)
             if let release = updater.state.availableRelease {
                 sidebarUpdateBanner(release: release)
                     .padding(.horizontal, 10)
@@ -121,6 +104,7 @@ public struct ProjectSidebarView: View {
                             .foregroundStyle(HelmInk.secondary)
                     }
                     .buttonStyle(HelmSecondaryButtonStyle())
+                    .accessibilityLabel("Settings")
                     .help("Settings & AI CLIs (⌘,)")
                 }
 
@@ -139,9 +123,208 @@ public struct ProjectSidebarView: View {
             }
             .padding(14)
         }
-        .frame(width: 244)
         .background(HelmSurface.sidebar)
         .animation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state, value: updater.state)
+    }
+
+    // MARK: - Project Tree Section (Project -> Team Chat + Agents + Add Agent)
+
+    private func projectTreeSection(_ project: Project) -> some View {
+        let isSelected = store.selectedProject?.id == project.id
+        let openCount = (store.controlPlane.openExceptionsByProject[project.id] ?? []).count
+        let agents = store.controlPlane.agentsByProject[project.id] ?? []
+        let activeChannel = store.selectedChatChannel
+
+        return VStack(alignment: .leading, spacing: 2) {
+            // Project Header Row
+            Button {
+                store.selectProject(project.id)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isSelected ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(HelmInk.muted)
+                        .frame(width: 10)
+
+                    Image(systemName: isSelected ? "folder.fill" : "folder")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(isSelected ? HelmAccent.primary : HelmInk.secondary)
+
+                    Text(project.name)
+                        .font(.callout.weight(isSelected ? .semibold : .medium))
+                        .foregroundStyle(HelmInk.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if openCount > 0 {
+                        Circle()
+                            .fill(HelmSemantic.attention)
+                            .frame(width: 7, height: 7)
+                            .help("\(openCount) item(s) need attention")
+                    } else if project.status == .running {
+                        Circle()
+                            .fill(HelmSemantic.steady)
+                            .frame(width: 7, height: 7)
+                            .help("Working")
+                    }
+                }
+                .help(project.name)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                        .fill(isSelected ? HelmSurface.elevated.opacity(0.65) : Color.clear)
+                )
+                .padding(.horizontal, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(project.workspaceRoot.path)
+
+            // Expanded Channels & Agents for Selected Project
+            if isSelected {
+                VStack(alignment: .leading, spacing: 2) {
+                    // Team Chat Row
+                    let isTeamSelected = activeChannel == .crew
+                    Button {
+                        store.selectChatChannel(.crew)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(isTeamSelected ? HelmAccent.primary : HelmInk.secondary)
+                                .frame(width: 20, height: 20)
+
+                            Text("Team Chat")
+                                .font(.caption.weight(isTeamSelected ? .semibold : .medium))
+                                .foregroundStyle(isTeamSelected ? HelmInk.primary : HelmInk.secondary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.leading, 22)
+                        .padding(.trailing, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                                .fill(isTeamSelected ? HelmSurface.selectedWash : Color.clear)
+                        )
+                        .padding(.horizontal, 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    // Individual Agents (1-on-1 Chat)
+                    ForEach(agents) { agent in
+                        sidebarAgentRow(agent, isActive: activeChannel == .direct(agentID: agent.id))
+                    }
+
+                    // + Add Agent Row
+                    Button {
+                        store.showAddAgentSheet = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(HelmInk.muted)
+                                .frame(width: 20, height: 20)
+
+                            Text("Add Agent")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(HelmInk.muted)
+
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.leading, 22)
+                        .padding(.trailing, 10)
+                        .padding(.vertical, 5)
+                        .padding(.horizontal, 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Add an agent to \(project.name) (⇧⌘A)")
+                }
+                .padding(.top, 2)
+                .padding(.bottom, 6)
+            }
+        }
+    }
+
+    private func sidebarAgentRow(_ agent: AgentProfile, isActive: Bool) -> some View {
+        let isWorking = agent.activityState == .thinking
+            || agent.activityState == .executing
+            || agent.activityState == .browsing
+            || store.activeTask(for: agent.id) != nil
+        let isHovered = hoveredAgentRowID == agent.id
+
+        return HStack(spacing: 8) {
+            Button {
+                store.selectAgent(agent.id, openDirectChat: true, openInspector: false)
+            } label: {
+                HStack(spacing: 8) {
+                    AgentCharacterCanvas(
+                        seed: agent.characterSeed,
+                        state: agent.activityState,
+                        size: 20,
+                        showStageBacking: false,
+                        interactive: false
+                    )
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(agent.name)
+                            .font(.caption.weight(isActive ? .semibold : .medium))
+                            .foregroundStyle(isActive ? HelmInk.primary : HelmInk.secondary)
+                            .lineLimit(1)
+                        Text(agent.backend.displayName)
+                            .font(.system(size: 10))
+                            .foregroundStyle(HelmInk.muted)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if isWorking {
+                        Circle()
+                            .fill(HelmSemantic.steady)
+                            .frame(width: 6, height: 6)
+                    } else if agent.activityState == .exception {
+                        Circle()
+                            .fill(HelmSemantic.attention)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isHovered || (store.isInspectorVisible && store.inspectorTab == .agent && store.selectedAgent?.id == agent.id) {
+                Button {
+                    withAnimation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state) {
+                        store.inspectAgent(agent.id)
+                    }
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(HelmInk.secondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("Edit \(agent.name)'s prompt & engine")
+            }
+        }
+        .padding(.leading, 22)
+        .padding(.trailing, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                .fill(isActive ? HelmSurface.selectedWash : (isHovered ? HelmSurface.elevated.opacity(0.45) : Color.clear))
+        )
+        .padding(.horizontal, 8)
+        .onHover { hovering in
+            hoveredAgentRowID = hovering ? agent.id : (hoveredAgentRowID == agent.id ? nil : hoveredAgentRowID)
+        }
     }
 
     // MARK: - Left-Sidebar Update Icon & Popover
@@ -212,6 +395,7 @@ public struct ProjectSidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("App Updates")
         .onHover { hovering in
             withAnimation(HelmMotion.micro) {
                 isHoveringUpdateIcon = hovering
@@ -527,114 +711,6 @@ public struct ProjectSidebarView: View {
             return updater.activeRunningProjectCount > 0
                 ? "Auto-pauses & resumes active agents"
                 : "Signed & notarized release ready"
-        }
-    }
-
-    // MARK: - Sidebar Rows
-
-    private func projectRow(_ project: Project) -> some View {
-        let isSelected = store.selectedProject?.id == project.id
-        let openCount = (store.controlPlane.openExceptionsByProject[project.id] ?? []).count
-        let crewCount = (store.controlPlane.agentsByProject[project.id] ?? []).count
-
-        return Button {
-            store.selectProject(project.id)
-        } label: {
-            HStack(alignment: .center, spacing: 10) {
-                Image(systemName: statusSymbol(for: project.status, openCount: openCount))
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(statusColor(for: project.status, openCount: openCount))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(project.name)
-                        .font(.callout.weight(isSelected ? .semibold : .medium))
-                        .foregroundStyle(HelmInk.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(crewCount > 0
-                        ? "\(crewCount) crew · \(project.workspaceRoot.lastPathComponent)"
-                        : project.workspaceRoot.lastPathComponent)
-                        .font(.caption)
-                        .foregroundStyle(HelmInk.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                Spacer(minLength: 0)
-
-                if openCount > 0 {
-                    Text("\(openCount)")
-                        .font(.caption.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(HelmSemantic.attention)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(HelmSemantic.attentionSoft, in: Capsule())
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
-                    .fill(isSelected ? HelmSurface.selectedWash : Color.clear)
-            )
-            .padding(.horizontal, 8)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(project.goal)
-    }
-
-    private func exceptionInboxRow(project: Project, alert: ExceptionAlert) -> some View {
-        Button {
-            store.selectProject(project.id)
-        } label: {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: alert.severity == .critical ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(alert.severity == .critical ? HelmSemantic.critical : HelmSemantic.attention)
-                    .padding(.top, 2)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(alert.title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(HelmInk.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(project.name)
-                        .font(.caption2)
-                        .foregroundStyle(HelmInk.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func statusSymbol(for status: ProjectStatus, openCount: Int) -> String {
-        if openCount > 0 || status == .held {
-            return "exclamationmark.triangle.fill"
-        }
-        switch status {
-        case .running: return "circle.fill"
-        case .completed: return "checkmark.circle.fill"
-        case .paused: return "pause.circle"
-        case .failed: return "xmark.octagon.fill"
-        case .idle, .held: return "circle"
-        }
-    }
-
-    private func statusColor(for status: ProjectStatus, openCount: Int) -> Color {
-        if openCount > 0 || status == .held {
-            return HelmSemantic.attention
-        }
-        switch status {
-        case .running, .completed: return HelmSemantic.steady
-        case .failed: return HelmSemantic.critical
-        case .idle, .paused, .held: return HelmSemantic.idle
         }
     }
 }

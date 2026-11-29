@@ -38,6 +38,19 @@ public struct DelegatedTask: Codable, Sendable, Identifiable, Equatable, Hashabl
     public var completedAt: Date?
     public var taskKind: DelegatedTaskKind
 
+    public var conversationChannel: ChatChannelKind {
+        guard taskKind == .chat else { return .crew }
+        // Persisted chat tasks carry their channel in the prompt header.
+        for rawLine in instructions.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("Channel:") {
+                let key = line.dropFirst("Channel:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let channel = ChatChannelKind(channelKey: key) { return channel }
+            }
+        }
+        return title.hasPrefix("Crew Chat:") ? .crew : .direct(agentID: assignedAgentID)
+    }
+
     public init(
         id: UUID = UUID(),
         projectID: UUID,

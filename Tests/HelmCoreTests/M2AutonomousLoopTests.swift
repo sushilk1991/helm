@@ -1074,6 +1074,12 @@ struct M2AutonomousLoopTests {
         #expect(directReply.senderAgentID == scout.id)
         #expect(directReply.content == "DIRECT_REDIRECT_REPLY")
         #expect(directReply.relatedTaskID == directTaskID)
+        let goalTask = try #require(rep1.tasks.first { $0.title == "GoalAfterChat" })
+        let crewBeforeResume = try await cp.listChatMessages(projectID: proj.id, channel: .crew)
+        #expect(crewBeforeResume.count == 1)
+        let goalMessage = try #require(crewBeforeResume.first)
+        #expect(goalMessage.relatedTaskID == goalTask.id)
+        #expect(goalMessage.content == "GoalAfterChat\nGOAL_DONE")
 
         // 2. Crew chat hold -> resolve(redirect) -> runProjectUntilSettled
         await #expect(throws: Error.self) {
@@ -1089,12 +1095,33 @@ struct M2AutonomousLoopTests {
         #expect(rep2.status == .completed)
 
         let crewMsgs = try await cp.listChatMessages(projectID: proj.id, channel: .crew)
-        #expect(crewMsgs.count == 2)
-        let crewReply = try #require(crewMsgs.last)
+        #expect(crewMsgs.filter { $0.relatedTaskID == goalTask.id } == [goalMessage])
+        let crewExchange = crewMsgs.filter { $0.relatedTaskID != goalTask.id }
+        #expect(crewExchange.count == 2)
+        #expect(crewExchange.first?.senderKind == .user)
+        #expect(crewExchange.first?.content == "Write outside crew")
+        let crewReply = try #require(crewExchange.last)
         #expect(crewReply.senderKind == .orchestrator)
         #expect(crewReply.senderAgentID == lead.id)
         #expect(crewReply.content == "CREW_REDIRECT_REPLY")
         #expect(crewReply.relatedTaskID == crewTaskID)
+
+        let chatOnlyProject = try await cp.createProject(name: "ChatOnly", goal: "", workspaceRoot: ws)
+        let chatOnlyAgent = try await cp.addAgent(projectID: chatOnlyProject.id, name: "Scout", role: .researcher, goal: "Investigate", backend: .mock)
+        let chatOnlyChannel = ChatChannelKind.direct(agentID: chatOnlyAgent.id)
+        await #expect(throws: Error.self) {
+            try await cp.sendChatMessageAndWait(projectID: chatOnlyProject.id, channel: chatOnlyChannel, content: "Write outside")
+        }
+        let chatOnlyAlerts = try await cp.listExceptions(projectID: chatOnlyProject.id, openOnly: true)
+        let chatOnlyAlert = try #require(chatOnlyAlerts.first)
+        _ = try await cp.resolveException(exceptionID: chatOnlyAlert.id, resolution: .redirect(note: "Stay inside workspace"))
+        let chatOnlyReport = try await cp.runProjectUntilSettled(projectID: chatOnlyProject.id, maxSteps: 6)
+        #expect(chatOnlyReport.status == .completed)
+        #expect(chatOnlyReport.tasks.count == 1)
+        let chatOnlyCrew = try await cp.listChatMessages(projectID: chatOnlyProject.id, channel: .crew)
+        #expect(chatOnlyCrew.isEmpty)
+        let chatOnlyDirect = try await cp.listChatMessages(projectID: chatOnlyProject.id, channel: chatOnlyChannel)
+        #expect(chatOnlyDirect.map(\.content) == ["Write outside", "DIRECT_REDIRECT_REPLY"])
 
         // B. HELM_UNTRUSTED_WEB_SNIPPET during chat send opens exactly 1 untrusted_tamper exception (not 2)
         let untrustedDB = try HelmDatabase(path: ":memory:")
@@ -1172,8 +1199,14 @@ struct M2AutonomousLoopTests {
         #expect(executedCmds.contains(where: { $0.command.contains("CREW_CMD_OK") }))
 
         let sbCrewMsgs = try await sbCP.listChatMessages(projectID: sbProj.id, channel: .crew)
-        #expect(sbCrewMsgs.count == 2)
-        let sbCrewReply = try #require(sbCrewMsgs.last)
+        let sbGoalTask = try #require(sbRep.tasks.first { $0.title == "SandboxedGoal" })
+        let sbGoalMessages = sbCrewMsgs.filter { $0.relatedTaskID == sbGoalTask.id }
+        #expect(sbGoalMessages.map(\.content) == ["SandboxedGoal\nGOAL_DONE"])
+        let sbCrewExchange = sbCrewMsgs.filter { $0.relatedTaskID != sbGoalTask.id }
+        #expect(sbCrewExchange.count == 2)
+        #expect(sbCrewExchange.first?.senderKind == .user)
+        #expect(sbCrewExchange.first?.content == "Check env")
+        let sbCrewReply = try #require(sbCrewExchange.last)
         #expect(sbCrewReply.senderKind == .orchestrator)
         #expect(sbCrewReply.senderAgentID == compass.id)
         #expect(sbCrewReply.content == "SANDBOXED_CREW_CMD_REPLY")

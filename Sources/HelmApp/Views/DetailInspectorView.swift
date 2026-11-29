@@ -3,6 +3,8 @@ import SwiftUI
 
 public struct DetailInspectorView: View {
     @Bindable var store: HelmWorkspaceStore
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.helmReduceMotion) private var forcedReduceMotion
 
     @State private var draftAgentID: UUID?
     @State private var draftGoal: String = ""
@@ -17,18 +19,29 @@ public struct DetailInspectorView: View {
         self.store = store
     }
 
+    private var drawerTitle: String {
+        switch store.inspectorTab {
+        case .agent:
+            return store.selectedAgent?.name ?? "Agent"
+        case .tasks:
+            return "Tasks"
+        case .activity:
+            return "Memory & Logs"
+        }
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            // Inspector Header
+            // Drawer Header
             VStack(spacing: 10) {
                 HStack {
-                    Text(store.selectedAgent?.name ?? "Inspector")
+                    Text(drawerTitle)
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(HelmInk.primary)
                         .lineLimit(1)
                     Spacer()
                     Button {
-                        withAnimation(HelmMotion.state) {
+                        withAnimation(systemReduceMotion || forcedReduceMotion ? HelmMotion.exit : HelmMotion.state) {
                             store.isInspectorVisible = false
                         }
                     } label: {
@@ -39,7 +52,8 @@ public struct DetailInspectorView: View {
                             .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .help("Hide Inspector (⌥⌘I)")
+                    .accessibilityLabel("Close drawer")
+                    .help("Close drawer (⌥⌘I)")
                 }
 
                 Picker("", selection: $store.inspectorTab) {
@@ -56,22 +70,26 @@ public struct DetailInspectorView: View {
 
             Divider().overlay(HelmSurface.line)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch store.inspectorTab {
-                    case .agent:
-                        agentTabContent
-                    case .activity:
-                        activityTabContent
-                    case .timeline:
-                        timelineTabContent
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        switch store.inspectorTab {
+                        case .agent:
+                            agentTabContent
+                        case .tasks:
+                            tasksTabContent
+                                .onChange(of: store.selectedTaskID, initial: true) { _, taskID in
+                                    if let taskID { proxy.scrollTo(taskID) }
+                                }
+                        case .activity:
+                            memoryAndLogsTabContent
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
             }
         }
-        .frame(width: 380)
         .background(HelmSurface.sidebar)
         .overlay(alignment: .leading) {
             Rectangle()
@@ -111,7 +129,7 @@ public struct DetailInspectorView: View {
         )
     }
 
-    // MARK: - Tab 1: Selected Agent & Editable System Prompt
+    // MARK: - Tab 1: Agent Settings & Full Editable System Prompt
 
     @ViewBuilder
     private var agentTabContent: some View {
@@ -119,52 +137,23 @@ public struct DetailInspectorView: View {
             let dirty = hasUnsavedChanges(for: agent)
 
             VStack(spacing: 14) {
-                // Hero living character stage
-                VStack(spacing: 10) {
+                HStack(spacing: 10) {
                     AgentCharacterCanvas(
                         seed: agent.characterSeed,
                         state: agent.activityState,
-                        size: 68,
+                        size: 36,
                         showStageBacking: true,
                         interactive: true
                     )
 
-                    VStack(spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(agent.name)
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(HelmInk.primary)
-                            if agent.role == .orchestrator {
-                                Text("Lead")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(HelmAccent.brass)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(HelmAccent.brassSoft, in: Capsule())
-                            }
-                        }
-                        Text("\(agent.role.displayName) · \(draftBackend.displayName)")
-                            .font(.caption)
-                            .foregroundStyle(HelmInk.secondary)
-                    }
+                    Text("\(agent.role.displayName) · \(draftBackend.displayName)")
+                        .font(.caption)
+                        .foregroundStyle(HelmInk.secondary)
+                        .lineLimit(1)
 
-                    HStack(spacing: 8) {
-                        AgentStatusBadge(state: agent.activityState)
-
-                        Button {
-                            store.selectAgent(agent.id, openDirectChat: true, openInspector: false)
-                        } label: {
-                            Label("1-on-1 Chat", systemImage: "bubble.left.fill")
-                                .font(.caption.weight(.medium))
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        .buttonStyle(HelmSecondaryButtonStyle())
-                    }
+                    Spacer(minLength: 0)
+                    AgentStatusBadge(state: agent.activityState)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .padding(.horizontal, 14)
-                .helmCard(cornerRadius: HelmRadius.card)
 
                 // Engine, Personality & Full Editable System Prompt
                 VStack(alignment: .leading, spacing: 12) {
@@ -253,7 +242,7 @@ public struct DetailInspectorView: View {
                                     .strokeBorder(HelmSurface.line, lineWidth: 1)
                             )
 
-                        Text("Edits apply directly to future turns. Changing Personality above never overwrites your prompt unless you click Apply Preset Template.")
+                        Text("Edits apply directly to future turns. Changing Personality never overwrites your prompt unless you click Apply Preset Template.")
                             .font(.system(size: 10))
                             .foregroundStyle(HelmInk.muted)
                             .fixedSize(horizontal: false, vertical: true)
@@ -263,7 +252,7 @@ public struct DetailInspectorView: View {
                 .padding(14)
                 .helmCard(cornerRadius: HelmRadius.panel)
 
-                // Save bar when edited
+                // Save bar
                 if dirty || justSaved || saveError != nil {
                     VStack(alignment: .leading, spacing: 6) {
                         if let saveError {
@@ -296,15 +285,12 @@ public struct DetailInspectorView: View {
                     }
                 }
 
-                // Simplified Project-Level Workspace & Tool Access
+                // Project-Level Workspace Access
                 if let project = store.selectedProject {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Label("Workspace & Tool Access", systemImage: "folder.badge.gearshape")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(HelmInk.primary)
-                            Spacer()
-                        }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Project Folder Access", systemImage: "folder.badge.gearshape")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(HelmInk.primary)
 
                         Picker(
                             "Sandbox Policy",
@@ -331,21 +317,16 @@ public struct DetailInspectorView: View {
                             .font(.caption)
                             .foregroundStyle(HelmInk.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-
-                        Text("Agents operate directly against \(project.workspaceRoot.lastPathComponent) with their role tools under this project-level trust policy.")
-                            .font(.system(size: 10))
-                            .foregroundStyle(HelmInk.muted)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
                     .helmCard(cornerRadius: HelmRadius.panel)
                 }
 
-                // Private Memory
+                // Private Notes
                 if !store.selectedAgentPrivateMemory.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Private Notes")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Agent Notes")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(HelmInk.secondary)
 
@@ -368,11 +349,11 @@ public struct DetailInspectorView: View {
                 }
             }
         } else {
-            VStack(spacing: 10) {
-                Text("Select an agent")
+            VStack(spacing: 8) {
+                Text("No agent selected")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(HelmInk.primary)
-                Text("Click the slider button on any crew card to edit its system prompt, personality, AI engine, and project trust policy.")
+                Text("Select an agent in the sidebar to edit its system prompt and CLI engine.")
                     .font(.caption)
                     .foregroundStyle(HelmInk.secondary)
                     .multilineTextAlignment(.center)
@@ -414,278 +395,195 @@ public struct DetailInspectorView: View {
         }
     }
 
-    // MARK: - Tab 2: Live Agent Work & Sandbox / Browser Diagnostics
+    // MARK: - Tab 2: Clean Navigable Tasks Drawer
 
-    private var activityTabContent: some View {
+    private var tasksTabContent: some View {
+        let tasks = store.selectedProjectTasks
+        let tasksByID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
+        let agentsByID = Dictionary(uniqueKeysWithValues: store.selectedProjectAgents.map { ($0.id, $0) })
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if tasks.isEmpty {
+                Text("No tasks yet. Message an agent in chat or run a project goal to track tasks here.")
+                    .font(.caption)
+                    .foregroundStyle(HelmInk.muted)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .helmCard(cornerRadius: HelmRadius.panel)
+            } else {
+                ForEach(tasks) { task in
+                    let isSelected = store.selectedTaskID == task.id
+                    let agent = agentsByID[task.assignedAgentID]
+                    let unblocks = tasks.filter { $0.waitingOn.contains(task.id) }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(task.title)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(HelmInk.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            TaskStatusBadge(status: task.status)
+                        }
+
+                        if let agent {
+                            HStack(spacing: 5) {
+                                AgentCharacterCanvas(
+                                    seed: agent.characterSeed,
+                                    state: agent.activityState,
+                                    size: 14,
+                                    showStageBacking: false,
+                                    interactive: false
+                                )
+                                Text("\(agent.name) · \(agent.backend.displayName)")
+                                    .font(.caption2)
+                                    .foregroundStyle(HelmInk.secondary)
+                            }
+                        }
+
+                        if let summary = task.resultSummary, !summary.isEmpty {
+                            Text(summary)
+                                .font(.caption)
+                                .foregroundStyle(HelmInk.secondary)
+                                .lineLimit(isSelected ? 8 : 3)
+                        } else if let err = task.errorSummary, !err.isEmpty {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(HelmSemantic.attention)
+                                .lineLimit(3)
+                        }
+
+                        // Clickable Dependencies
+                        if !task.waitingOn.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Waiting on")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(HelmInk.muted)
+                                ForEach(task.waitingOn, id: \.self) { depID in
+                                    if let dep = tasksByID[depID] {
+                                        Button {
+                                            store.selectTask(dep.id)
+                                        } label: {
+                                            Label(dep.title, systemImage: "arrow.turn.down.right")
+                                                .font(.caption2)
+                                                .foregroundStyle(HelmAccent.primary)
+                                                .lineLimit(1)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !unblocks.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Unblocks")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(HelmInk.muted)
+                                ForEach(unblocks) { downstream in
+                                    Button {
+                                        store.selectTask(downstream.id)
+                                    } label: {
+                                        Label(downstream.title, systemImage: "arrow.right")
+                                            .font(.caption2)
+                                            .foregroundStyle(HelmAccent.primary)
+                                            .lineLimit(1)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .helmCard(cornerRadius: HelmRadius.panel, isSelected: isSelected)
+                    .onTapGesture {
+                        store.selectTask(isSelected ? nil : task.id)
+                    }
+                    .id(task.id)
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 3: Shared Memory & Diagnostics
+
+    private var memoryAndLogsTabContent: some View {
+        let memory = store.selectedProjectSharedState
         let exec = store.selectedLatestExecutionResult
         let obs = store.selectedLatestBrowserObservation
-        let artifacts = Array(store.selectedProjectArtifacts.suffix(5).reversed())
-        let agentEntries: [AgentWorkEntry] = {
-            if let project = store.selectedProject {
-                let scoped = store.workFeed(forProject: project.id, agentID: store.selectedAgent?.id)
-                let source = scoped.isEmpty ? store.workFeed(forProject: project.id, agentID: nil) : scoped
-                return Array(source.suffix(6).reversed())
-            }
-            return []
-        }()
 
-        return VStack(alignment: .leading, spacing: 16) {
+        return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("Recent Agent Work", systemImage: "bolt.horizontal.circle")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(HelmInk.primary)
-                    Spacer()
-                    if let agent = store.selectedAgent {
-                        MetadataTag(agent.name)
-                    }
-                }
+                Label("Shared Memory (\(memory.count))", systemImage: "brain")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(HelmInk.primary)
 
-                if agentEntries.isEmpty {
-                    Text("No live steps recorded yet. Steps, tool calls, and touched files will appear here as agents run.")
+                if memory.isEmpty {
+                    Text("No shared memory notes yet. Verified facts and project rules captured by your agents appear here.")
                         .font(.caption)
                         .foregroundStyle(HelmInk.muted)
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .helmCard(cornerRadius: HelmRadius.panel)
                 } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(agentEntries) { entry in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text(entry.agentName)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(HelmInk.primary)
-                                    MetadataTag("Step \(entry.stepNumber)", monospaced: true)
-                                    Spacer()
-                                    Text(entry.createdAt, format: .dateTime.hour().minute().second())
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(HelmInk.muted)
-                                }
-                                Text(entry.summary)
-                                    .font(.caption)
-                                    .foregroundStyle(HelmInk.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                if let toolName = entry.toolName, !toolName.isEmpty {
-                                    Text("\(toolName): \(entry.toolOutputSummary ?? entry.toolInputSummary ?? "")")
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(HelmInk.muted)
-                                        .lineLimit(2)
-                                }
-                            }
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
-                        }
-                    }
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("Sandbox Output", systemImage: "terminal")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(HelmInk.primary)
-                    Spacer()
-                    MetadataTag(
-                        exec?.modeUsed == .virtualizationVM ? "Apple VM" : (store.virtualizationAvailable ? "VM Ready" : "Sandbox")
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    if let exec {
-                        HStack(spacing: 8) {
-                            Text(exec.exitCode == 0 ? "Succeeded" : "Exit \(exec.exitCode)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(exec.exitCode == 0 ? HelmSemantic.steady : HelmSemantic.critical)
-                            Spacer()
-                            Text(String(format: "%.0f ms", exec.durationMs))
-                                .font(.system(size: 11, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(HelmInk.muted)
-                        }
-                        Text(exec.stdout.isEmpty ? (exec.stderr.isEmpty ? "(no output)" : exec.stderr) : exec.stdout)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(HelmInk.primary)
-                            .lineSpacing(2)
-                            .lineLimit(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        Text("No code has run in this project yet. Sandbox output streams here automatically when a coder agent executes.")
-                            .font(.caption)
-                            .foregroundStyle(HelmInk.muted)
-                    }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous)
-                        .strokeBorder(HelmSurface.line, lineWidth: 1)
-                )
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("Browser & Vision OCR", systemImage: "globe")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(HelmInk.primary)
-                    Spacer()
-                    if let obs {
-                        TrustLevelBadge(trustLevel: obs.trustTag)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    if let obs {
-                        HStack(spacing: 6) {
-                            Text(obs.url)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(HelmInk.primary)
-                                .lineLimit(1)
-                            Spacer()
-                            Text(String(format: "%.0f ms", obs.latencyMs))
-                                .font(.system(size: 10, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(HelmInk.muted)
-                        }
-
-                        if obs.ocrLines.isEmpty {
-                            Text("No readable text detected in viewport.")
-                                .font(.caption)
-                                .foregroundStyle(HelmInk.muted)
-                        } else {
-                            ForEach(Array(obs.ocrLines.prefix(5).enumerated()), id: \.offset) { _, line in
-                                HStack(spacing: 6) {
-                                    Text(line.text)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(HelmInk.primary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(String(format: "%.0f%%", line.confidence * 100))
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .monospacedDigit()
-                                        .foregroundStyle(HelmInk.muted)
-                                }
-                            }
-                        }
-                    } else {
-                        Text("No web pages visited yet. Live Vision OCR reads appear here automatically when a browser agent navigates.")
-                            .font(.caption)
-                            .foregroundStyle(HelmInk.muted)
-                    }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous)
-                        .strokeBorder(HelmSurface.line, lineWidth: 1)
-                )
-            }
-
-            if !artifacts.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("Captured Artifacts", systemImage: "doc.on.doc")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(HelmInk.primary)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(artifacts) { art in
-                            HStack(spacing: 6) {
-                                Text(art.relativePath)
-                                    .font(.system(size: 11, design: .monospaced))
+                    ForEach(memory, id: \.id) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(item.title.isEmpty ? item.key : item.title)
+                                    .font(.caption.weight(.semibold))
                                     .foregroundStyle(HelmInk.primary)
                                     .lineLimit(1)
                                 Spacer()
-                                Text("\(art.byteSize) B")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(HelmInk.muted)
+                                TrustLevelBadge(trustLevel: item.trustLevel)
                             }
+                            Text(item.content)
+                                .font(.caption)
+                                .foregroundStyle(HelmInk.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .helmCard(cornerRadius: HelmRadius.panel)
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .helmCard(cornerRadius: HelmRadius.panel)
                 }
             }
-        }
-    }
 
-    // MARK: - Tab 3: Human-Readable Timeline
+            if let exec {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Latest Sandbox Output", systemImage: "terminal")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(HelmInk.primary)
+                    Text(exec.stdout.isEmpty ? (exec.stderr.isEmpty ? "(no output)" : exec.stderr) : exec.stdout)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(HelmInk.secondary)
+                        .lineLimit(8)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+                }
+            }
 
-    private var timelineTabContent: some View {
-        let events = Array(store.selectedProjectEvents.suffix(20).reversed())
-
-        return VStack(alignment: .leading, spacing: 10) {
-            if events.isEmpty {
-                Text("No activity recorded yet. Start the watch or send a message in chat to see milestones here.")
-                    .font(.caption)
-                    .foregroundStyle(HelmInk.muted)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .helmCard(cornerRadius: HelmRadius.panel)
-            } else {
-                ForEach(events) { event in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(eventColor(event.kind))
-                                .frame(width: 6, height: 6)
-                            Text(friendlyEventLabel(event.kind))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(eventColor(event.kind))
-                            Spacer()
-                            Text(event.createdAt, format: .dateTime.hour().minute().second())
-                                .font(.system(size: 10, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(HelmInk.muted)
-                        }
-                        Text(event.summary.replacingOccurrences(of: "STEADY_OK: ", with: ""))
-                            .font(.caption)
+            if let obs {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Latest Browser Read", systemImage: "globe")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(HelmInk.primary)
+                    Text(obs.url)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(HelmAccent.primary)
+                        .lineLimit(1)
+                    if !obs.ocrLines.isEmpty {
+                        Text(obs.ocrLines.prefix(4).map(\.text).joined(separator: "\n"))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(HelmInk.secondary)
-                            .lineLimit(3)
+                            .lineLimit(4)
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .helmCard(cornerRadius: HelmRadius.panel)
                 }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .helmCard(cornerRadius: HelmRadius.panel)
             }
-        }
-    }
-
-    private func friendlyEventLabel(_ kind: RunEventKind) -> String {
-        switch kind {
-        case .projectCreated: return "Project Created"
-        case .projectStarted: return "Watch Started"
-        case .projectPaused: return "Watch Paused"
-        case .projectHeld: return "Paused for Review"
-        case .projectCompleted: return "Project Completed"
-        case .agentAdded: return "Agent Joined"
-        case .agentStateChanged: return "Agent Updated"
-        case .taskCreated: return "Task Created"
-        case .taskDelegated: return "Task Delegated"
-        case .taskCompleted: return "Task Completed"
-        case .taskSelfCorrected: return "Self-Corrected"
-        case .taskFailed: return "Task Failed"
-        case .toolExecuted: return "Tool Run"
-        case .sharedStateWritten: return "Memory Updated"
-        case .sharedStateRejected: return "Memory Guard"
-        case .heartbeatSteadyOK: return "Quiet Check-In"
-        case .exceptionRaised: return "Alert Surfaced"
-        case .exceptionResolved: return "Alert Resolved"
-        case .recoveryReconciled: return "Recovered"
-        }
-    }
-
-    private func eventColor(_ kind: RunEventKind) -> Color {
-        switch kind {
-        case .exceptionRaised, .projectHeld, .sharedStateRejected, .taskFailed:
-            return HelmSemantic.attention
-        case .exceptionResolved, .projectCompleted, .taskCompleted, .heartbeatSteadyOK:
-            return HelmSemantic.steady
-        default:
-            return HelmInk.primary
         }
     }
 }

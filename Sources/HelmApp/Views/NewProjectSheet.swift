@@ -14,7 +14,7 @@ public struct NewProjectSheet: View {
     @State private var backend: LLMBackendKind = .mock
     @State private var leadPersonality: AgentPersonality = .calmCommander
     @State private var sandboxTrustPolicy: SandboxTrustPolicy = .standardWorkspace
-    @State private var starterRoles: Set<AgentRole> = [.researcher, .coder]
+    @State private var starterRoles: Set<AgentRole> = []
     @State private var validationError: String?
     @State private var isSubmitting: Bool = false
 
@@ -36,10 +36,10 @@ public struct NewProjectSheet: View {
             HStack(spacing: 12) {
                 CompassHelmLogo(size: 36, style: .emblem)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("New Autonomous Project")
+                    Text("New Project")
                         .font(.title3.weight(.bold))
                         .foregroundStyle(HelmInk.primary)
-                    Text("Pick a repo or folder — Helm automatically uses its name and deploys your crew.")
+                    Text("Pick a local folder to start chatting with your project agent. Add more specialists anytime.")
                         .font(.caption)
                         .foregroundStyle(HelmInk.secondary)
                 }
@@ -80,12 +80,12 @@ public struct NewProjectSheet: View {
                     }
                 }
 
-                // 2. Goal
+                // 2. Goal (optional)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Goal")
+                    Text("Goal (optional)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(HelmInk.secondary)
-                    TextField("Describe what your autonomous crew should build, test, or monitor…", text: $goal, axis: .vertical)
+                    TextField("Optional project brief — or just jump straight into chat…", text: $goal, axis: .vertical)
                         .lineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
                 }
@@ -131,9 +131,9 @@ public struct NewProjectSheet: View {
                     }
                 }
 
-                // 4. Starter Specialists
+                // 4. Optional Extra Agents
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Starter Specialists (Compass Lead included automatically — add more anytime)")
+                    Text("Extra Agents (optional — Compass is included by default)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(HelmInk.secondary)
 
@@ -257,11 +257,6 @@ public struct NewProjectSheet: View {
             validationError = "Choose a valid folder or enter a display name."
             return
         }
-        guard !trimmedGoal.isEmpty else {
-            validationError = "Describe the goal for your autonomous crew."
-            return
-        }
-
         isSubmitting = true
         validationError = nil
         let url = URL(fileURLWithPath: trimmedPath, isDirectory: true)

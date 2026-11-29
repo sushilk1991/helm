@@ -40,7 +40,7 @@ public enum HelmSurface {
 public enum HelmInk {
     public static let primary = Color.adaptive(lightHex: 0x161B26, darkHex: 0xF3F5F8)
     public static let secondary = Color.adaptive(lightHex: 0x526072, darkHex: 0x99A5B8)
-    public static let muted = Color.adaptive(lightHex: 0x7A8699, darkHex: 0x677386)
+    public static let muted = Color.adaptive(lightHex: 0x5F6B7C, darkHex: 0x8793A5)
 }
 
 // MARK: - Brand Accents

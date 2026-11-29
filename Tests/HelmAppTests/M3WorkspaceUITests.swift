@@ -233,6 +233,44 @@ struct M3WorkspaceUITests {
         #expect(selected.artifactPaths == ["Tests/TelemetryTests.swift"])
     }
 
+    @Test("Live work stays in its conversation even when one agent handles both chats")
+    @MainActor
+    func activeWorkDoesNotCrossChatChannels() async throws {
+        let (store, db, cp, ws) = try makeInMemoryStore()
+        defer { try? FileManager.default.removeItem(at: ws) }
+        try await store.createProject(name: "Chat Workspace", goal: "", workspaceRoot: ws)
+        defer { store.stopPollingForTermination() }
+
+        let project = try #require(store.selectedProject)
+        let agent = try #require(store.selectedProjectAgents.first)
+        let directChannel = ChatChannelKind.direct(agentID: agent.id)
+        let tasks = [
+            DelegatedTask(projectID: project.id, assignedAgentID: agent.id, title: "Project goal", instructions: "Work on the project", status: .running),
+            DelegatedTask(projectID: project.id, assignedAgentID: agent.id, title: "Crew chat task", instructions: "CREW_CHAT\nChannel: crew", status: .running, taskKind: .chat),
+            DelegatedTask(projectID: project.id, assignedAgentID: agent.id, title: "Direct chat task", instructions: "DIRECT_CHAT\nChannel: \(directChannel.channelKey)", status: .running, taskKind: .chat),
+        ]
+        for task in tasks {
+            try await db.insertTask(task)
+            _ = try await cp.recordAgentWorkEntry(AgentWorkEntry(
+                projectID: project.id, agentID: agent.id, agentName: agent.name,
+                taskID: task.id, taskTitle: task.title, stepNumber: 1, phase: .reasoning, summary: task.title
+            ))
+        }
+
+        await store.reloadAll()
+        #expect(!store.isInspectorVisible)
+        #expect(store.selectedChatChannel == .crew)
+        #expect(Set(store.activeWorkEntriesForSelectedChannel.compactMap(\.taskID)) == Set(tasks.prefix(2).map(\.id)))
+
+        store.selectChatChannel(directChannel)
+        #expect(store.activeWorkEntriesForSelectedChannel.compactMap(\.taskID) == [tasks[2].id])
+        #expect(!store.isInspectorVisible)
+        store.openTaskInWorkspace(tasks[2].id)
+        #expect(store.isInspectorVisible && store.inspectorTab == .tasks)
+        #expect(store.selectedTask?.id == tasks[2].id)
+        #expect(store.selectedChatChannel == directChannel)
+    }
+
     // MARK: - R4: Editable System Prompt & Simplified SandboxTrustPolicy
 
     @Test("R4: Editable systemPrompt persists, personality switches stay non-locking, and SandboxTrustPolicy updates cleanly")

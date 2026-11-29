@@ -139,9 +139,11 @@ public final class AppUpdateManager {
         urlSession: URLSession = .shared
     ) {
         let bundleVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-        let resolvedVersion = currentVersionString ?? bundleVersion ?? "0.2.0"
-        self.currentVersionString = resolvedVersion
-        self.currentVersion = HelmSemVer(parsing: resolvedVersion) ?? HelmSemVer(major: 0, minor: 2, patch: 0)
+        let fallbackVersion = HelmSemVer(major: 0, minor: 3, patch: 0)
+        let resolvedVersion = currentVersionString ?? bundleVersion ?? fallbackVersion.displayString
+        let parsedVersion = HelmSemVer(parsing: resolvedVersion)
+        self.currentVersionString = parsedVersion == nil ? fallbackVersion.displayString : resolvedVersion
+        self.currentVersion = parsedVersion ?? fallbackVersion
 
         if let feedURL {
             self.feedURL = feedURL

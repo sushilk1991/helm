@@ -14,23 +14,8 @@ public struct HarborInteractiveShellView: View {
                 OnboardingFlowView(store: store)
                     .transition(.opacity.combined(with: .scale(scale: 0.985)))
             } else {
-                HStack(spacing: 0) {
-                    ProjectSidebarView(store: store)
-
-                    Rectangle()
-                        .fill(HelmSurface.line)
-                        .frame(width: 1)
-
-                    ProjectCanvasView(store: store)
-                        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-                        .clipped()
-
-                    if store.isInspectorVisible && store.selectedProject != nil {
-                        DetailInspectorView(store: store)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
-                }
-                .transition(.opacity)
+                HarborWorkspaceColumnsView(store: store)
+                    .transition(.opacity)
             }
         }
         .animation(store.forcedReduceMotion ? HelmMotion.exit : HelmMotion.state, value: store.showOnboarding)
@@ -51,33 +36,31 @@ public struct HarborInteractiveShellView: View {
     }
 }
 
-/// Deterministic 3-pane layout sharing the exact same subviews for offscreen snapshot capture.
-public struct HarborSnapshotShellView: View {
-    @Bindable var store: HelmWorkspaceStore
-    public let horizonPingOverride: Bool
+struct HarborWorkspaceColumnsView: View {
+    let store: HelmWorkspaceStore
 
-    public init(store: HelmWorkspaceStore, horizonPingOverride: Bool = false) {
-        self.store = store
-        self.horizonPingOverride = horizonPingOverride
-    }
+    var body: some View {
+        GeometryReader { geometry in
+            let compact = geometry.size.width < 1_100
+            HStack(spacing: 0) {
+                ProjectSidebarView(store: store)
+                    .frame(width: compact ? 210 : 252)
 
-    public var body: some View {
-        HStack(spacing: 0) {
-            ProjectSidebarView(store: store)
+                Rectangle()
+                    .fill(HelmSurface.line)
+                    .frame(width: 1)
 
-            Rectangle()
-                .fill(HelmSurface.line)
-                .frame(width: 1)
+                ProjectCanvasView(store: store)
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
 
-            ProjectCanvasView(store: store, horizonPingOverride: horizonPingOverride)
-                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-
-            if store.isInspectorVisible && store.selectedProject != nil {
-                DetailInspectorView(store: store)
+                if store.isInspectorVisible && store.selectedProject != nil {
+                    DetailInspectorView(store: store)
+                        .frame(width: compact ? 330 : 380)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
             }
         }
-        .frame(width: 1280, height: 800)
         .background(HelmSurface.canvas)
     }
 }

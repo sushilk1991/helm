@@ -110,6 +110,9 @@ public enum HelmCLIRunner {
         case "create":
             let name = try requireFlag("name", in: flags)
             let goal = try requireFlag("goal", in: flags)
+            guard !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ControlPlaneError.invalidInput("Project goal cannot be empty.")
+            }
             let workspace = try requireFlag("workspace", in: flags)
             let trustPolicy: SandboxTrustPolicy
             if let rawTrust = flags.values["trust-policy"] {

@@ -66,7 +66,8 @@ public struct AgentWorkerRunner: Sendable {
         stepIndex: Int,
         maxTurns: Int,
         allowHumanDecisionTool: Bool = false,
-        effectiveCapabilitiesOverride: Set<AgentCapability>? = nil
+        effectiveCapabilitiesOverride: Set<AgentCapability>? = nil,
+        onProgress: (@Sendable () -> Void)? = nil
     ) async -> WorkerOutcome {
         let effectiveCaps = effectiveCapabilitiesOverride ?? agent.capabilities
         let boundedMaxTurns = max(1, maxTurns)
@@ -267,6 +268,7 @@ public struct AgentWorkerRunner: Sendable {
 
         var turn = 0
         while turn < boundedMaxTurns {
+            onProgress?()
             if Task.isCancelled {
                 await closeActiveBrowserSession()
                 return .retryableError(
@@ -328,8 +330,17 @@ public struct AgentWorkerRunner: Sendable {
                 workingDirectory: project.workspaceRoot
             )
 
-            // Execute LLM call raced against stepTimeoutSeconds
+            // Execute LLM call raced against stepTimeoutSeconds while keeping coordinator heartbeat alive
             let startedAt = Date()
+            let heartbeatTask: Task<Void, Never>? = onProgress.map { beat in
+                Task {
+                    while !Task.isCancelled {
+                        beat()
+                        try? await Task.sleep(for: .seconds(15))
+                    }
+                }
+            }
+            defer { heartbeatTask?.cancel() }
             let response: LLMResponse
             do {
                 response = try await LLMTimeoutRace.completeWithTimeout(
@@ -337,7 +348,10 @@ public struct AgentWorkerRunner: Sendable {
                     request: request,
                     timeoutSeconds: project.budgetPolicy.stepTimeoutSeconds
                 )
+                heartbeatTask?.cancel()
+                onProgress?()
             } catch is CancellationError {
+                heartbeatTask?.cancel()
                 await closeActiveBrowserSession()
                 return .retryableError(
                     toolName: "cancelled",
@@ -579,6 +593,7 @@ public struct AgentWorkerRunner: Sendable {
             var turnTranscriptLines: [String] = []
 
             for (callIndex, call) in nonCompletingCalls.enumerated() {
+                onProgress?()
                 if Task.isCancelled {
                     await closeActiveBrowserSession()
                     return .retryableError(

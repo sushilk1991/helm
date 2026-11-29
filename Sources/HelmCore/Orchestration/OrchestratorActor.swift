@@ -254,11 +254,12 @@ public actor OrchestratorActor {
         // Phase 1: Goal Decomposition (if no goal tasks exist; ignore prior chat turns)
         var tasks = try await database.listTasks(projectID: projectID)
         let goalTasks = tasks.filter { $0.taskKind == .goal }
+        let isChatOnlyRun = goalTasks.isEmpty && project.goal.isEmpty && effectiveSimulatedCondition == nil
         if effectiveSimulatedCondition == .cycle && !goalTasks.isEmpty {
             try await triggerSimulatedCycleHold(project: project, agentID: agents.first?.id)
             return try await buildReport(projectID: projectID, status: .held, stepsExecuted: 1)
         }
-        if goalTasks.isEmpty {
+        if goalTasks.isEmpty && !isChatOnlyRun {
             let decomposedTasks = try await decomposeGoal(project: project, agents: agents, registry: effectiveRegistry)
             tasks.append(contentsOf: decomposedTasks)
             if decomposedTasks.isEmpty {
@@ -273,6 +274,12 @@ public actor OrchestratorActor {
 
         // If any task was previously left in blocked whose deps are already done, promote to queued
         tasks = try await promoteReadyBlockedTasks(tasks)
+        let chatTasksToSettle = isChatOnlyRun ? Set(tasks.lazy.filter {
+            switch $0.status {
+            case .queued, .blocked, .running, .needsHuman: true
+            case .done, .failed, .cancelled, .outcomeUnknown: false
+            }
+        }.map(\.id)) : []
 
         // Phase 2: Two-Phase Event-Driven TaskGroup Execution (Zero Polling)
         let workerRunner = AgentWorkerRunner(
@@ -327,8 +334,8 @@ public actor OrchestratorActor {
                         let snapshotTask = item.task
                         let snapshotAgent = item.agent
                         let stepForCall = item.stepIndex
-                        let capOverride: Set<AgentCapability>? = (snapshotTask.taskKind == .chat && Self.resolveChatChannel(for: snapshotTask) == .crew) ? crewCapabilities : nil
-                        group.addTask {
+                        let capOverride: Set<AgentCapability>? = (snapshotTask.taskKind == .chat && snapshotTask.conversationChannel == .crew) ? crewCapabilities : nil
+                        group.addTask { [deadMansSwitch] in
                             let outcome = await workerRunner.executeAttempt(
                                 project: project,
                                 agent: snapshotAgent,
@@ -336,7 +343,8 @@ public actor OrchestratorActor {
                                 stepIndex: stepForCall,
                                 maxTurns: 12,
                                 allowHumanDecisionTool: allowAskHuman,
-                                effectiveCapabilitiesOverride: capOverride
+                                effectiveCapabilitiesOverride: capOverride,
+                                onProgress: { deadMansSwitch.beat() }
                             )
                             return (snapshotTask.id, outcome)
                         }
@@ -427,28 +435,29 @@ public actor OrchestratorActor {
                                     trustLevel: .orchestratorVerified
                                 ))
 
-                                if task.taskKind == .chat {
-                                    let channel = Self.resolveChatChannel(for: task)
-                                    let existingChannelMessages = try await database.listChatMessages(
+                                let targetChannel = task.conversationChannel
+                                let existingChannelMessages = try await database.listChatMessages(
+                                    projectID: projectID,
+                                    channel: targetChannel,
+                                    limit: 200
+                                )
+                                if !existingChannelMessages.contains(where: { $0.relatedTaskID == task.id && $0.senderKind != .user }) {
+                                    let assignedAgent = agentsByID[task.assignedAgentID]
+                                    let replySenderKind: ChatSenderKind = (assignedAgent?.role == .orchestrator) ? .orchestrator : .agent
+                                    let chatBody = (task.taskKind == .goal)
+                                        ? "\(task.title)\n\(effectiveSummary)"
+                                        : effectiveSummary
+                                    let replyMessage = ChatMessage(
                                         projectID: projectID,
-                                        channel: channel,
-                                        limit: 200
+                                        channelKind: targetChannel,
+                                        senderKind: replySenderKind,
+                                        senderAgentID: task.assignedAgentID,
+                                        senderName: assignedAgent?.name ?? "Agent",
+                                        content: chatBody,
+                                        referencedFiles: artifactPaths,
+                                        relatedTaskID: task.id
                                     )
-                                    if !existingChannelMessages.contains(where: { $0.relatedTaskID == task.id && $0.senderKind != .user }) {
-                                        let assignedAgent = agentsByID[task.assignedAgentID]
-                                        let replySenderKind: ChatSenderKind = (assignedAgent?.role == .orchestrator) ? .orchestrator : .agent
-                                        let replyMessage = ChatMessage(
-                                            projectID: projectID,
-                                            channelKind: channel,
-                                            senderKind: replySenderKind,
-                                            senderAgentID: task.assignedAgentID,
-                                            senderName: assignedAgent?.name ?? "Agent",
-                                            content: effectiveSummary,
-                                            referencedFiles: artifactPaths,
-                                            relatedTaskID: task.id
-                                        )
-                                        try await database.insertChatMessage(replyMessage)
-                                    }
+                                    try await database.insertChatMessage(replyMessage)
                                 }
 
                                 if sharedWrites.isEmpty {
@@ -566,8 +575,8 @@ public actor OrchestratorActor {
                                 let snapshotTask = item.task
                                 let snapshotAgent = item.agent
                                 let stepForCall = item.stepIndex
-                                let capOverride: Set<AgentCapability>? = (snapshotTask.taskKind == .chat && Self.resolveChatChannel(for: snapshotTask) == .crew) ? crewCapabilities : nil
-                                group.addTask {
+                                let capOverride: Set<AgentCapability>? = (snapshotTask.taskKind == .chat && snapshotTask.conversationChannel == .crew) ? crewCapabilities : nil
+                                group.addTask { [deadMansSwitch] in
                                     let outcome = await workerRunner.executeAttempt(
                                         project: project,
                                         agent: snapshotAgent,
@@ -575,7 +584,8 @@ public actor OrchestratorActor {
                                         stepIndex: stepForCall,
                                         maxTurns: 12,
                                         allowHumanDecisionTool: allowAskHuman,
-                                        effectiveCapabilitiesOverride: capOverride
+                                        effectiveCapabilitiesOverride: capOverride,
+                                        onProgress: { deadMansSwitch.beat() }
                                     )
                                     return (snapshotTask.id, outcome)
                                 }
@@ -591,29 +601,31 @@ public actor OrchestratorActor {
         }
 
         let finalTasks = try await database.listTasks(projectID: projectID)
-        let finalGoalTasks = finalTasks.filter { $0.taskKind == .goal }
+        let settledTasks = finalTasks.filter {
+            isChatOnlyRun ? chatTasksToSettle.contains($0.id) : $0.taskKind == .goal
+        }
         let openExceptions = try await database.listExceptions(projectID: projectID, openOnly: true)
 
         let finalOutcome: RunOutcomeStatus
         if !openExceptions.isEmpty || anyHoldTriggered {
             try await database.updateProjectStatus(id: projectID, status: .held)
             finalOutcome = .held
-        } else if !finalGoalTasks.isEmpty && finalGoalTasks.allSatisfy({ $0.status == .done }) {
+        } else if (isChatOnlyRun || !settledTasks.isEmpty) && settledTasks.allSatisfy({ $0.status == .done }) {
             try await database.updateProjectStatus(id: projectID, status: .completed)
             try await database.appendEvent(RunEvent(
                 projectID: projectID,
                 kind: .projectCompleted,
-                summary: "Project '\(project.name)' completed all \(finalGoalTasks.count) tasks.",
+                summary: "Project '\(project.name)' completed all \(settledTasks.count) tasks.",
                 trustLevel: .orchestratorVerified
             ))
             finalOutcome = .completed
         } else if hitMaxSteps {
             try await database.updateProjectStatus(id: projectID, status: .paused)
             finalOutcome = .maxStepsReached
-        } else if finalGoalTasks.contains(where: { $0.status == .failed || $0.status == .outcomeUnknown }) {
+        } else if settledTasks.contains(where: { $0.status == .failed || $0.status == .outcomeUnknown }) {
             try await database.updateProjectStatus(id: projectID, status: .failed)
             finalOutcome = .failed
-        } else if finalGoalTasks.contains(where: {
+        } else if settledTasks.contains(where: {
             $0.status == .cancelled || $0.status == .blocked || $0.status == .needsHuman || $0.status == .queued || $0.status == .running
         }) || project.status == .paused {
             try await database.updateProjectStatus(id: projectID, status: .paused)
@@ -1390,20 +1402,4 @@ public actor OrchestratorActor {
         }
     }
 
-    private static func resolveChatChannel(for task: DelegatedTask) -> ChatChannelKind {
-        for rawLine in task.instructions.split(whereSeparator: \.isNewline) {
-            let trimmedLine = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedLine.hasPrefix("Channel:") {
-                let key = String(trimmedLine.dropFirst("Channel:".count))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if let parsed = ChatChannelKind(channelKey: key) {
-                    return parsed
-                }
-            }
-        }
-        if task.title.hasPrefix("Crew Chat:") {
-            return .crew
-        }
-        return .direct(agentID: task.assignedAgentID)
-    }
 }

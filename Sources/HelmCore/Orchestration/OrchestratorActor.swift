@@ -1052,14 +1052,79 @@ public actor OrchestratorActor {
             """
 
         case .crew:
-            let coordinator = agents.first(where: { $0.role == .orchestrator }) ?? agents[0]
-            targetAgent = coordinator
-            effectiveCaps = agents.reduce(into: Set<AgentCapability>()) { $0.formUnion($1.capabilities) }
-            replySenderKind = coordinator.role == .orchestrator ? .orchestrator : .agent
             let rosterLines = agents.map { a in
                 let caps = a.capabilities.map(\.rawValue).sorted().joined(separator: ",")
                 return "- \(a.name) (\(a.role.rawValue), caps: [\(caps)]): \(a.goal)"
             }.joined(separator: "\n")
+
+            // @mention routing: specific tagged agents answer directly (in parallel
+            // when several are tagged); otherwise keep coordinator routing unchanged.
+            let mentionedIDs = incoming.mentionedAgentIDs.isEmpty
+                ? parseMentionedAgentIDs(in: incoming.content, agents: agents)
+                : incoming.mentionedAgentIDs
+            let mentionedTargets = mentionedIDs.compactMap { id in agents.first(where: { $0.id == id }) }
+            if !mentionedTargets.isEmpty {
+                func mentionedInstructions(for agent: AgentProfile) -> String {
+                    """
+                    CREW_CHAT
+                    Channel: crew
+                    Project: \(project.name)
+                    Goal: \(project.goal)
+                    Workspace: \(project.workspaceRoot.path)
+                    MentionedAgent: \(agent.name)
+                    CrewRoster:
+                    \(rosterLines)
+                    ReferencedFiles: \(incoming.referencedFiles.joined(separator: ", "))
+                    RecentChatHistory:
+                    \(recentTranscript)
+                    UserMessage: \(incoming.content)
+                    """
+                }
+                if mentionedTargets.count == 1, let only = mentionedTargets.first {
+                    return try await executeSingleChatTarget(
+                        project: project,
+                        agents: agents,
+                        incoming: incoming,
+                        workerRunner: workerRunner,
+                        targetAgent: only,
+                        effectiveCaps: nil,
+                        taskTitle: "Crew Chat (@\(only.name)): \(String(incoming.content.prefix(64)))",
+                        taskInstructions: mentionedInstructions(for: only),
+                        replySenderKind: only.role == .orchestrator ? .orchestrator : .agent
+                    )
+                }
+                return try await withThrowingTaskGroup(of: (Int, [ChatMessage]).self) { group in
+                    for (index, agent) in mentionedTargets.enumerated() {
+                        let instructions = mentionedInstructions(for: agent)
+                        let title = "Crew Chat (@\(agent.name)): \(String(incoming.content.prefix(64)))"
+                        let senderKind: ChatSenderKind = agent.role == .orchestrator ? .orchestrator : .agent
+                        group.addTask {
+                            let replies = try await self.executeSingleChatTarget(
+                                project: project,
+                                agents: agents,
+                                incoming: incoming,
+                                workerRunner: workerRunner,
+                                targetAgent: agent,
+                                effectiveCaps: nil,
+                                taskTitle: title,
+                                taskInstructions: instructions,
+                                replySenderKind: senderKind
+                            )
+                            return (index, replies)
+                        }
+                    }
+                    var ordered: [(Int, [ChatMessage])] = []
+                    for try await pair in group {
+                        ordered.append(pair)
+                    }
+                    return ordered.sorted { $0.0 < $1.0 }.flatMap(\.1)
+                }
+            }
+
+            let coordinator = agents.first(where: { $0.role == .orchestrator }) ?? agents[0]
+            targetAgent = coordinator
+            effectiveCaps = agents.reduce(into: Set<AgentCapability>()) { $0.formUnion($1.capabilities) }
+            replySenderKind = coordinator.role == .orchestrator ? .orchestrator : .agent
             taskTitle = "Crew Chat: \(String(incoming.content.prefix(64)))"
             taskInstructions = """
             CREW_CHAT
@@ -1076,6 +1141,30 @@ public actor OrchestratorActor {
             """
         }
 
+        return try await executeSingleChatTarget(
+            project: project,
+            agents: agents,
+            incoming: incoming,
+            workerRunner: workerRunner,
+            targetAgent: targetAgent,
+            effectiveCaps: effectiveCaps,
+            taskTitle: taskTitle,
+            taskInstructions: taskInstructions,
+            replySenderKind: replySenderKind
+        )
+    }
+
+    private func executeSingleChatTarget(
+        project: Project,
+        agents: [AgentProfile],
+        incoming: ChatMessage,
+        workerRunner: AgentWorkerRunner,
+        targetAgent: AgentProfile,
+        effectiveCaps: Set<AgentCapability>?,
+        taskTitle: String,
+        taskInstructions: String,
+        replySenderKind: ChatSenderKind
+    ) async throws -> [ChatMessage] {
         var chatTask = DelegatedTask(
             projectID: projectID,
             assignedAgentID: targetAgent.id,

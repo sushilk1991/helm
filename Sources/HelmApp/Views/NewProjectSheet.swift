@@ -5,6 +5,7 @@ import SwiftUI
 
 public struct NewProjectSheet: View {
     @Bindable var store: HelmWorkspaceStore
+    @Environment(\.helmTextScale) private var textScale
     @Environment(\.dismiss) private var dismiss
 
     @State private var workspacePath: String = ""
@@ -40,7 +41,7 @@ public struct NewProjectSheet: View {
                         .font(.title3.weight(.bold))
                         .foregroundStyle(HelmInk.primary)
                     Text("Pick a local folder to start chatting with your project agent. Add more specialists anytime.")
-                        .font(.caption)
+                        .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
                 }
             }
@@ -50,18 +51,18 @@ public struct NewProjectSheet: View {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Text("Repository or Workspace Folder")
-                            .font(.caption.weight(.semibold))
+                            .font(HelmType.label(textScale, weight: .semibold))
                             .foregroundStyle(HelmInk.secondary)
                         Spacer()
                         if !resolvedName.isEmpty {
                             Text("Project: \(resolvedName)")
-                                .font(.caption.weight(.medium))
+                                .font(HelmType.label(textScale, weight: .medium))
                                 .foregroundStyle(HelmAccent.primary)
                         }
                     }
                     HStack(spacing: 8) {
                         TextField("/path/to/your-repo", text: $workspacePath)
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(HelmType.code(textScale))
                             .textFieldStyle(.roundedBorder)
                             .onChange(of: workspacePath) { _, newPath in
                                 if !didManuallyEditName {
@@ -83,7 +84,7 @@ public struct NewProjectSheet: View {
                 // 2. Goal (optional)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Goal (optional)")
-                        .font(.caption.weight(.semibold))
+                        .font(HelmType.label(textScale, weight: .semibold))
                         .foregroundStyle(HelmInk.secondary)
                     TextField("Optional project brief — or just jump straight into chat…", text: $goal, axis: .vertical)
                         .lineLimit(2...4)
@@ -94,7 +95,7 @@ public struct NewProjectSheet: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Display Name (optional)")
-                            .font(.caption.weight(.semibold))
+                            .font(HelmType.label(textScale, weight: .semibold))
                             .foregroundStyle(HelmInk.muted)
                         TextField("Auto-filled from folder", text: $name)
                             .textFieldStyle(.roundedBorder)
@@ -106,7 +107,7 @@ public struct NewProjectSheet: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("AI Provider")
-                            .font(.caption.weight(.semibold))
+                            .font(HelmType.label(textScale, weight: .semibold))
                             .foregroundStyle(HelmInk.muted)
                         Picker("AI Provider", selection: $backend) {
                             ForEach(LLMBackendKind.allCases, id: \.self) { kind in
@@ -119,7 +120,7 @@ public struct NewProjectSheet: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Lead Personality")
-                            .font(.caption.weight(.semibold))
+                            .font(HelmType.label(textScale, weight: .semibold))
                             .foregroundStyle(HelmInk.muted)
                         Picker("Lead Personality", selection: $leadPersonality) {
                             ForEach(AgentPersonality.allCases, id: \.self) { p in
@@ -134,7 +135,7 @@ public struct NewProjectSheet: View {
                 // 4. Optional Extra Agents
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Extra Agents (optional — Compass is included by default)")
-                        .font(.caption.weight(.semibold))
+                        .font(HelmType.label(textScale, weight: .semibold))
                         .foregroundStyle(HelmInk.secondary)
 
                     HStack(spacing: 8) {
@@ -151,10 +152,10 @@ public struct NewProjectSheet: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                        .font(.caption)
+                                        .font(HelmType.meta(textScale))
                                         .foregroundStyle(selected ? HelmAccent.primary : HelmInk.muted)
                                     Text(role.displayName)
-                                        .font(.caption.weight(.medium))
+                                        .font(HelmType.label(textScale, weight: .medium))
                                         .foregroundStyle(selected ? HelmInk.primary : HelmInk.secondary)
                                 }
                                 .padding(.horizontal, 10)
@@ -177,7 +178,7 @@ public struct NewProjectSheet: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("Workspace Access & Sandbox Policy")
-                            .font(.caption.weight(.semibold))
+                            .font(HelmType.label(textScale, weight: .semibold))
                             .foregroundStyle(HelmInk.secondary)
                         Spacer()
                         Picker("Sandbox Policy", selection: $sandboxTrustPolicy) {
@@ -189,14 +190,14 @@ public struct NewProjectSheet: View {
                         .frame(width: 190)
                     }
                     Text(sandboxTrustPolicy.summary)
-                        .font(.caption)
+                        .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.muted)
                 }
             }
 
             if let validationError {
                 Text(validationError)
-                    .font(.callout)
+                    .font(HelmType.body(textScale))
                     .foregroundStyle(HelmSemantic.critical)
             }
 

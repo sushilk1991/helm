@@ -89,6 +89,36 @@ public enum WorkspaceSecondaryTab: String, CaseIterable, Identifiable, Sendable 
     public var id: String { rawValue }
 }
 
+/// Which full-width canvas the main column shows for the selected project.
+public enum ProjectCanvasMode: String, CaseIterable, Identifiable, Sendable {
+    case chat = "Team Chat"
+    case routines = "Routines"
+    case tasks = "Tasks"
+    case memory = "Memory"
+
+    public var id: String { rawValue }
+}
+
+public enum HelmTextSizePreset: String, CaseIterable, Identifiable, Sendable {
+    case standard = "Default (100%)"
+    case larger = "Larger (115%)"
+    case extraLarge = "Extra Large (130%)"
+
+    public var id: String { rawValue }
+
+    public var scale: Double {
+        switch self {
+        case .standard: return 1.00
+        case .larger: return 1.15
+        case .extraLarge: return 1.30
+        }
+    }
+
+    public static func preset(for scale: Double) -> HelmTextSizePreset? {
+        allCases.first { abs($0.scale - scale) < 0.001 }
+    }
+}
+
 public struct ChatSendOutcome: Sendable, Equatable {
     public let succeeded: Bool
     public let didPersistUserMessage: Bool
@@ -116,8 +146,19 @@ public final class HelmWorkspaceStore {
 
     public var selectedProjectID: UUID?
     public var selectedAgentID: UUID?
+    /// Legacy mirror of the removed right-hand drawer. Kept so existing callers/tests keep compiling;
+    /// layout no longer reads it — see `canvasMode` and `showAgentConfigSheet`.
     public var isInspectorVisible: Bool = false
     public var inspectorTab: InspectorTab = .agent
+    public var canvasMode: ProjectCanvasMode = .chat
+    public var showAgentConfigSheet: Bool = false
+    public var textScale: Double = 1.0 {
+        didSet {
+            let clamped = Self.clampTextScale(textScale)
+            if clamped != textScale { textScale = clamped }
+            UserDefaults.standard.set(textScale, forKey: Self.textScaleKey)
+        }
+    }
     public var secondaryTab: WorkspaceSecondaryTab = .liveWork
     public var activeChatChannelByProject: [UUID: ChatChannelKind] = [:]
     public var workFeedFilterAgentIDByProject: [UUID: UUID?] = [:]
@@ -163,6 +204,8 @@ public final class HelmWorkspaceStore {
     public var lastChatSendOutcomeByProject: [UUID: ChatSendOutcome] = [:]
     public var chatNavigationNonce: Int = 0
     public var workFeedByProject: [UUID: [AgentWorkEntry]] = [:]
+    public var routinesByProject: [UUID: [ProjectRoutine]] = [:]
+    public var routineRunsByRoutine: [UUID: [RoutineRunRecord]] = [:]
     public var latestBrowserObservationByProject: [UUID: BrowserObservation] = [:]
     public var latestExecutionResultByProject: [UUID: ExecutionResult] = [:]
     public var horizonPingCounterByProject: [UUID: Int] = [:]
@@ -170,6 +213,7 @@ public final class HelmWorkspaceStore {
     public let virtualizationAvailable: Bool = EntitlementChecker.isVirtualizationAvailable()
 
     private var pollingTask: Task<Void, Never>?
+    private var routineSchedulerTask: Task<Void, Never>?
     private var pendingStartProjectIDs: Set<UUID> = []
     private var pollingGraceDeadline: Date?
     private var lastSteadyEventIDByProject: [UUID: UUID] = [:]
@@ -179,6 +223,7 @@ public final class HelmWorkspaceStore {
     private var exactIDPendingMessageIDs: Set<UUID> = []
     private var sendingChannelCounts: [String: Int] = [:]
 
+    private static let textScaleKey = "helm.v1.textScale"
     private static let onboardingKey = "helm.v1.onboardingCompleted"
     private static let defaultBackendKey = "helm.v1.defaultBackend"
     private static let apiBaseURLKey = "helm.v1.apiBaseURL"
@@ -212,6 +257,52 @@ public final class HelmWorkspaceStore {
             environment: ["HELM_DISABLE_AUTH_PROBE": "1"]
         )
         self.forcedReduceMotion = forcedReduceMotion
+        let savedScale = UserDefaults.standard.double(forKey: Self.textScaleKey)
+        self.textScale = savedScale > 0 ? Self.clampTextScale(savedScale) : 1.0
+    }
+
+    // MARK: - Text Size
+
+    public static func clampTextScale(_ value: Double) -> Double {
+        min(1.40, max(0.85, (value * 100).rounded() / 100))
+    }
+
+    public func increaseTextScale() {
+        textScale = Self.clampTextScale(textScale + 0.10)
+    }
+
+    public func decreaseTextScale() {
+        textScale = Self.clampTextScale(textScale - 0.10)
+    }
+
+    public func resetTextScale() {
+        textScale = 1.0
+    }
+
+    public func setTextScalePreset(_ preset: HelmTextSizePreset) {
+        textScale = preset.scale
+    }
+
+    public var textSizePreset: HelmTextSizePreset? {
+        HelmTextSizePreset.preset(for: textScale)
+    }
+
+    // MARK: - Canvas Navigation
+
+    public func showProjectCanvas(_ mode: ProjectCanvasMode) {
+        canvasMode = mode
+        switch mode {
+        case .chat:
+            secondaryTab = .liveWork
+        case .routines:
+            secondaryTab = .liveWork
+        case .tasks:
+            secondaryTab = .tasks
+            inspectorTab = .tasks
+        case .memory:
+            secondaryTab = .memory
+            inspectorTab = .activity
+        }
     }
 
     public static func makeLive(
@@ -275,6 +366,11 @@ public final class HelmWorkspaceStore {
     public var selectedProjectAgents: [AgentProfile] {
         guard let project = selectedProject else { return [] }
         return controlPlane.agentsByProject[project.id] ?? []
+    }
+
+    public var selectedProjectRoutines: [ProjectRoutine] {
+        guard let project = selectedProject else { return [] }
+        return routinesByProject[project.id] ?? controlPlane.routinesByProject[project.id] ?? []
     }
 
     public var selectedProjectTasks: [DelegatedTask] {
@@ -637,6 +733,7 @@ public final class HelmWorkspaceStore {
         settleHelmCounter += 1
         await resumeProjectsAfterUpdateIfNeeded()
         ensurePollingState()
+        startRoutineSchedulerIfNeeded()
         updateManager.startPeriodicChecks()
     }
 
@@ -714,6 +811,7 @@ public final class HelmWorkspaceStore {
                 }
             }
 
+            routinesByProject[projectID] = (try? await controlPlane.listRoutines(projectID: projectID)) ?? routinesByProject[projectID] ?? []
             sharedStateByProject[projectID] = shared
             eventsByProject[projectID] = events
             artifactsByProject[projectID] = artifacts
@@ -813,6 +911,8 @@ public final class HelmWorkspaceStore {
             }
         }
         activeChatChannelByProject[project.id] = resolved
+        canvasMode = .chat
+        secondaryTab = .liveWork
         chatErrorByProject[project.id] = nil
         chatNavigationNonce += 1
         let projectID = project.id
@@ -833,6 +933,7 @@ public final class HelmWorkspaceStore {
         if openInspector {
             inspectorTab = .agent
             isInspectorVisible = true
+            showAgentConfigSheet = true
         }
     }
 
@@ -858,18 +959,38 @@ public final class HelmWorkspaceStore {
     }
 
     public func openTaskInWorkspace(_ taskID: UUID) {
-        secondaryTab = .tasks
-        inspectorTab = .tasks
+        showProjectCanvas(.tasks)
         isInspectorVisible = true
         selectTask(taskID)
     }
 
+    /// Legacy drawer entry point, now routed to the full-width canvas or the agent sheet.
     public func openDrawer(tab: InspectorTab) {
-        if isInspectorVisible && inspectorTab == tab {
-            isInspectorVisible = false
-        } else {
-            inspectorTab = tab
-            isInspectorVisible = true
+        switch tab {
+        case .agent:
+            if let agent = selectedAgent {
+                inspectAgent(agent.id)
+            } else {
+                inspectorTab = .agent
+                isInspectorVisible = true
+                showAgentConfigSheet = true
+            }
+        case .tasks:
+            if canvasMode == .tasks {
+                showProjectCanvas(.chat)
+                isInspectorVisible = false
+            } else {
+                showProjectCanvas(.tasks)
+                isInspectorVisible = true
+            }
+        case .activity:
+            if canvasMode == .memory {
+                showProjectCanvas(.chat)
+                isInspectorVisible = false
+            } else {
+                showProjectCanvas(.memory)
+                isInspectorVisible = true
+            }
         }
     }
 
@@ -897,9 +1018,12 @@ public final class HelmWorkspaceStore {
         selectedAgentID = agentID
         inspectorTab = .agent
         isInspectorVisible = true
+        showAgentConfigSheet = true
     }
 
     public func stopPollingForTermination() {
+        routineSchedulerTask?.cancel()
+        routineSchedulerTask = nil
         pollingTask?.cancel()
         pollingTask = nil
         pendingStartProjectIDs.removeAll()
@@ -1125,6 +1249,9 @@ public final class HelmWorkspaceStore {
         }
 
         chatErrorByProject[targetProjectID] = nil
+        let optimisticMentions: [UUID] = (targetChannel == .crew)
+            ? parseMentionedAgentIDs(in: trimmed, agents: controlPlane.agentsByProject[targetProjectID] ?? [])
+            : []
         let optimistic = ChatMessage(
             projectID: targetProjectID,
             channelKind: targetChannel,
@@ -1132,7 +1259,8 @@ public final class HelmWorkspaceStore {
             senderName: "You",
             content: trimmed,
             referencedFiles: referencedFiles,
-            relatedTaskID: relatedTaskID
+            relatedTaskID: relatedTaskID,
+            mentionedAgentIDs: optimisticMentions
         )
         var baselineIDs = Set((chatMessagesByProject[targetProjectID] ?? []).map(\.id))
         if let cpMessages = controlPlane.chatMessagesByProject[targetProjectID] {
@@ -1311,4 +1439,75 @@ public final class HelmWorkspaceStore {
             bannerErrorMessage = error.localizedDescription
         }
     }
+    // MARK: - Routines & Background Scheduler
+
+    public func startRoutineSchedulerIfNeeded() {
+        guard routineSchedulerTask == nil else { return }
+        guard !CommandLine.arguments.contains("--headless") else { return }
+        routineSchedulerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled else { break }
+                await self?.runDueRoutinesTick()
+            }
+        }
+    }
+
+    /// Runs each due enabled routine once. `runRoutineNow` advances `nextRunAt`
+    /// past now, so a sleeping Mac catches up with a single run per routine.
+    public func runDueRoutinesTick(now: Date = Date()) async {
+        for project in controlPlane.projects {
+            guard !Task.isCancelled else { return }
+            let routines = (try? await controlPlane.listRoutines(projectID: project.id)) ?? []
+            routinesByProject[project.id] = routines
+            for routine in routines where routine.isEnabled {
+                guard let next = routine.nextRunAt, next <= now else { continue }
+                _ = try? await controlPlane.runRoutineNow(routineID: routine.id)
+                routinesByProject[project.id] = (try? await controlPlane.listRoutines(projectID: project.id)) ?? routinesByProject[project.id] ?? []
+            }
+        }
+    }
+
+    public func refreshRoutines(projectID: UUID? = nil) async {
+        guard let id = projectID ?? selectedProject?.id else { return }
+        if let list = try? await controlPlane.listRoutines(projectID: id) {
+            routinesByProject[id] = list
+        }
+    }
+
+    public func refreshRoutineRuns(routineID: UUID) async {
+        if let runs = try? await controlPlane.listRoutineRuns(routineID: routineID, limit: 20) {
+            routineRunsByRoutine[routineID] = runs
+        }
+    }
+
+    @discardableResult
+    public func createRoutine(_ routine: ProjectRoutine) async throws -> ProjectRoutine {
+        let created = try await controlPlane.createRoutine(routine)
+        await refreshRoutines(projectID: created.projectID)
+        return created
+    }
+
+    @discardableResult
+    public func updateRoutine(_ routine: ProjectRoutine) async throws -> ProjectRoutine {
+        let updated = try await controlPlane.updateRoutine(routine)
+        await refreshRoutines(projectID: updated.projectID)
+        return updated
+    }
+
+    public func deleteRoutine(id: UUID, projectID: UUID? = nil) async throws {
+        try await controlPlane.deleteRoutine(id: id)
+        routineRunsByRoutine.removeValue(forKey: id)
+        await refreshRoutines(projectID: projectID)
+    }
+
+    @discardableResult
+    public func runRoutineNow(routineID: UUID) async throws -> RoutineRunRecord {
+        let run = try await controlPlane.runRoutineNow(routineID: routineID)
+        await refreshRoutines(projectID: run.projectID)
+        await refreshRoutineRuns(routineID: routineID)
+        await refreshProjectDetails(projectID: run.projectID, notifyExceptions: false)
+        return run
+    }
+
 }

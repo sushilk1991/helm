@@ -175,12 +175,17 @@ public struct AgentWorkerRunner: Sendable {
             )
             : baseAgentPrompt
 
+        let executionLane: String = (project.sandboxTrustPolicy == .sandboxed)
+            ? "Isolated Sandbox/VM workspace"
+            : "Host macOS workspace at \(project.workspaceRoot.path)"
+
         let systemPrompt = """
         \(resolvedBasePrompt)
 
         [Runtime Workspace & Autonomy Directives]
         - Project: \(project.name)
         - Attached Workspace Folder: \(project.workspaceRoot.path)
+        - Execution Lane: \(executionLane)
         - Trust Policy: \(project.sandboxTrustPolicy.rawValue)
         - Workspace-First Discovery: Inspect the attached workspace directly using list_workspace_files, search_workspace, and read_workspace_file before making assumptions.
         - Autonomous Completion: Execute steps iteratively using tool outputs until the objective is finished, then call complete_task with a clear summary. Do not stall waiting for routine path, file, or URL clarifications that you can discover from the workspace or shared memory.
@@ -361,19 +366,24 @@ public struct AgentWorkerRunner: Sendable {
             } catch let err as LLMProviderError {
                 await closeActiveBrowserSession()
                 if case .timeout(let sec) = err {
+                    let elapsedText = String(format: "%.1f", sec)
+                    let budgetText = String(format: "%.0f", project.budgetPolicy.stepTimeoutSeconds)
+                    let lastActivity = turnTranscript
+                        .split(separator: "\n").last.map(String.init) ?? "awaiting model response (turn \(turn + 1)/\(boundedMaxTurns))"
+                    let diagnostic = "Phase: LLM turn · Backend: \(agent.backend.rawValue) · Lane: \(executionLane) · Elapsed: \(elapsedText)s (step budget \(budgetText)s) · Agent '\(agent.name)' on '\(task.title)' · Last activity: \(lastActivity)"
                     await recordWorkEntry(
                         projectID: project.id,
                         agent: agent,
                         task: task,
                         stepNumber: turn * 10,
                         phase: .failed,
-                        summary: "Agent step timed out after \(Int(sec))s"
+                        summary: "Agent step timed out after \(Int(sec))s — \(diagnostic)"
                     )
                     return .hold(
                         kind: .stall,
                         severity: .critical,
                         title: "Agent Step Timed Out",
-                        summary: "Agent '\(agent.name)' exceeded step timeout (\(Int(sec))s) on '\(task.title)'.",
+                        summary: diagnostic,
                         options: ["retry", "redirect", "abort"]
                     )
                 }
@@ -446,7 +456,7 @@ public struct AgentWorkerRunner: Sendable {
                     kind: .stall,
                     severity: .critical,
                     title: "Agent Step Timed Out",
-                    summary: "Step duration \(String(format: "%.2f", elapsed))s exceeded budget.",
+                    summary: "Phase: LLM turn · Backend: \(agent.backend.rawValue) · Lane: \(executionLane) · Elapsed: \(String(format: "%.1f", elapsed))s (step budget \(String(format: "%.0f", project.budgetPolicy.stepTimeoutSeconds))s) · Agent '\(agent.name)' on '\(task.title)' · Step duration exceeded budget.",
                     options: ["retry", "abort"]
                 )
             }
@@ -1042,11 +1052,17 @@ public struct AgentWorkerRunner: Sendable {
                                 }
                             }
                         }
+                        // Honest lane routing: Workspace Direct / Trusted run host-native
+                        // (Seatbelt) so macOS paths, git, gh, and swift behave natively.
+                        // Sandboxed keeps VM-preferred routing (nil) with Seatbelt fallback.
+                        let preferredMode: IsolationMode? = (project.sandboxTrustPolicy == .sandboxed)
+                            ? nil
+                            : .seatbeltSandbox
                         let req = ExecutionRequest(
                             projectID: project.id,
                             workspacePath: project.workspaceRoot,
                             command: cmd,
-                            preferredMode: project.sandboxTrustPolicy == .sandboxed ? .seatbeltSandbox : nil,
+                            preferredMode: preferredMode,
                             timeoutSeconds: project.budgetPolicy.stepTimeoutSeconds,
                             environment: sandboxEnv
                         )
@@ -1066,7 +1082,7 @@ public struct AgentWorkerRunner: Sendable {
                             }
                             if res.timedOut || res.exitCode != 0 {
                                 let msg = res.timedOut
-                                    ? "Sandbox command timed out after \(String(format: "%.2f", req.timeoutSeconds))s (exit \(res.exitCode)): \(res.stderr)"
+                                    ? "Phase: Shell command · Backend: \(agent.backend.rawValue) · Lane: \(executionLane) · Elapsed: \(String(format: "%.1f", req.timeoutSeconds))s (step budget \(String(format: "%.0f", project.budgetPolicy.stepTimeoutSeconds))s, exit \(res.exitCode)) · Command: \(cmd) · \(res.stderr)"
                                     : "Sandbox exited \(res.exitCode): \(res.stderr)"
                                 let check = await stallDetector.recordToolFailure(
                                     agentID: agent.id,

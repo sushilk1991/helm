@@ -32,6 +32,7 @@ public final class HelmControlPlane: Sendable {
     public private(set) var tasksByProject: [UUID: [DelegatedTask]] = [:]
     public private(set) var chatMessagesByProject: [UUID: [ChatMessage]] = [:]
     public private(set) var workFeedByProject: [UUID: [AgentWorkEntry]] = [:]
+    public private(set) var routinesByProject: [UUID: [ProjectRoutine]] = [:]
 
     public var chatDispatchHook: ChatDispatchHook?
 
@@ -524,6 +525,7 @@ public final class HelmControlPlane: Sendable {
         senderName: String? = nil,
         referencedFiles: [String] = [],
         relatedTaskID: UUID? = nil,
+        mentionedAgentIDs: [UUID] = [],
         messageID: UUID = UUID()
     ) async throws -> ChatMessage {
         let overrideHook: ChatDispatchHook? = (chatDispatchHook == nil && senderKind == .user)
@@ -538,6 +540,7 @@ public final class HelmControlPlane: Sendable {
             senderName: senderName,
             referencedFiles: referencedFiles,
             relatedTaskID: relatedTaskID,
+            mentionedAgentIDs: mentionedAgentIDs,
             dispatchHookOverride: overrideHook,
             messageID: messageID
         )
@@ -597,6 +600,7 @@ public final class HelmControlPlane: Sendable {
         senderName: String? = nil,
         referencedFiles: [String] = [],
         relatedTaskID: UUID? = nil,
+        mentionedAgentIDs: [UUID] = [],
         messageID: UUID = UUID()
     ) async throws -> ChatMessage {
         try await sendChatMessageImpl(
@@ -608,6 +612,7 @@ public final class HelmControlPlane: Sendable {
             senderName: senderName,
             referencedFiles: referencedFiles,
             relatedTaskID: relatedTaskID,
+            mentionedAgentIDs: mentionedAgentIDs,
             dispatchHookOverride: nil,
             messageID: messageID
         )
@@ -622,6 +627,7 @@ public final class HelmControlPlane: Sendable {
         senderName: String?,
         referencedFiles: [String],
         relatedTaskID: UUID?,
+        mentionedAgentIDs: [UUID] = [],
         dispatchHookOverride: ChatDispatchHook?,
         messageID: UUID = UUID()
     ) async throws -> ChatMessage {
@@ -659,6 +665,15 @@ public final class HelmControlPlane: Sendable {
             )
         }
 
+        let resolvedMentions: [UUID]
+        if !mentionedAgentIDs.isEmpty {
+            resolvedMentions = mentionedAgentIDs.filter { id in agents.contains(where: { $0.id == id }) }
+        } else if channel == .crew {
+            resolvedMentions = parseMentionedAgentIDs(in: trimmedContent, agents: agents)
+        } else {
+            resolvedMentions = []
+        }
+
         let message = ChatMessage(
             id: messageID,
             projectID: projectID,
@@ -668,7 +683,8 @@ public final class HelmControlPlane: Sendable {
             senderName: resolvedSenderName,
             content: trimmedContent,
             referencedFiles: referencedFiles,
-            relatedTaskID: relatedTaskID
+            relatedTaskID: relatedTaskID,
+            mentionedAgentIDs: resolvedMentions
         )
         try await database.insertChatMessage(message)
         self.chatMessagesByProject[projectID] = try await database.listChatMessages(
@@ -832,6 +848,7 @@ public final class HelmControlPlane: Sendable {
             self.openExceptionsByProject[project.id] = try await database.listExceptions(projectID: project.id, openOnly: true)
             self.chatMessagesByProject[project.id] = try await database.listChatMessages(projectID: project.id, channel: nil, limit: 200)
             self.workFeedByProject[project.id] = try await database.listAgentWorkEntries(projectID: project.id, agentID: nil, limit: 200)
+            self.routinesByProject[project.id] = try await database.listRoutines(projectID: project.id)
         }
     }
 
@@ -863,6 +880,7 @@ public final class HelmControlPlane: Sendable {
         self.openExceptionsByProject[projectID] = try await database.listExceptions(projectID: projectID, openOnly: true)
         self.chatMessagesByProject[projectID] = try await database.listChatMessages(projectID: projectID, channel: nil, limit: 200)
         self.workFeedByProject[projectID] = try await database.listAgentWorkEntries(projectID: projectID, agentID: nil, limit: 200)
+        self.routinesByProject[projectID] = try await database.listRoutines(projectID: projectID)
     }
 
     private static func validateAndPrepareWorkspace(_ workspaceRoot: URL) throws {
@@ -894,4 +912,196 @@ public final class HelmControlPlane: Sendable {
             throw ControlPlaneError.unwritableWorkspace("\(path): \(error.localizedDescription)")
         }
     }
+    // MARK: - Routines
+
+    @discardableResult
+    public func createRoutine(_ routine: ProjectRoutine) async throws -> ProjectRoutine {
+        guard try await database.fetchProject(id: routine.projectID) != nil else {
+            throw ControlPlaneError.projectNotFound(routine.projectID)
+        }
+        var routine = routine
+        routine.title = routine.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        routine.prompt = routine.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !routine.title.isEmpty else {
+            throw ControlPlaneError.invalidInput("Routine title cannot be empty.")
+        }
+        guard !routine.prompt.isEmpty else {
+            throw ControlPlaneError.invalidInput("Routine prompt cannot be empty.")
+        }
+        let agents = try await database.listAgents(projectID: routine.projectID)
+        routine.targetAgentIDs = routine.targetAgentIDs.filter { id in agents.contains(where: { $0.id == id }) }
+        if routine.isEnabled, routine.nextRunAt == nil {
+            routine.nextRunAt = routine.schedule.nextFireDate(after: Date())
+        }
+        try await database.insertRoutine(routine)
+        try await database.appendEvent(RunEvent(
+            projectID: routine.projectID,
+            kind: .sharedStateWritten,
+            summary: "Created routine '\(routine.title)' (\(routine.schedule.humanDisplayString))",
+            trustLevel: .humanAuthoritative
+        ))
+        try await refreshSnapshots(projectID: routine.projectID)
+        return routine
+    }
+
+    @discardableResult
+    public func updateRoutine(_ routine: ProjectRoutine) async throws -> ProjectRoutine {
+        guard let existing = try await database.fetchRoutine(id: routine.id) else {
+            throw HelmDatabaseError.notFound("Routine \(routine.id.uuidString)")
+        }
+        var routine = routine
+        routine.title = routine.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        routine.prompt = routine.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !routine.title.isEmpty else {
+            throw ControlPlaneError.invalidInput("Routine title cannot be empty.")
+        }
+        guard !routine.prompt.isEmpty else {
+            throw ControlPlaneError.invalidInput("Routine prompt cannot be empty.")
+        }
+        let agents = try await database.listAgents(projectID: existing.projectID)
+        routine.targetAgentIDs = routine.targetAgentIDs.filter { id in agents.contains(where: { $0.id == id }) }
+        // Recompute the next fire when the schedule or enabled flag changes.
+        if routine.schedule != existing.schedule || routine.isEnabled != existing.isEnabled {
+            routine.nextRunAt = routine.isEnabled ? routine.schedule.nextFireDate(after: Date()) : nil
+        }
+        routine.updatedAt = Date()
+        try await database.updateRoutine(routine)
+        try await refreshSnapshots(projectID: existing.projectID)
+        return routine
+    }
+
+    public func deleteRoutine(id: UUID) async throws {
+        guard let existing = try await database.fetchRoutine(id: id) else {
+            throw HelmDatabaseError.notFound("Routine \(id.uuidString)")
+        }
+        try await database.deleteRoutine(id: id)
+        try await refreshSnapshots(projectID: existing.projectID)
+    }
+
+    public func listRoutines(projectID: UUID) async throws -> [ProjectRoutine] {
+        guard try await database.fetchProject(id: projectID) != nil else {
+            throw ControlPlaneError.projectNotFound(projectID)
+        }
+        let list = try await database.listRoutines(projectID: projectID)
+        self.routinesByProject[projectID] = list
+        return list
+    }
+
+    public func listRoutineRuns(routineID: UUID, limit: Int = 20) async throws -> [RoutineRunRecord] {
+        try await database.listRoutineRuns(routineID: routineID, limit: limit)
+    }
+
+    @discardableResult
+    public func runRoutineNow(routineID: UUID) async throws -> RoutineRunRecord {
+        guard var routine = try await database.fetchRoutine(id: routineID) else {
+            throw HelmDatabaseError.notFound("Routine \(routineID.uuidString)")
+        }
+        guard let project = try await database.fetchProject(id: routine.projectID) else {
+            throw ControlPlaneError.projectNotFound(routine.projectID)
+        }
+        let agents = try await database.listAgents(projectID: project.id)
+        let targets = routine.targetAgentIDs.filter { id in agents.contains(where: { $0.id == id }) }
+
+        var run = RoutineRunRecord(routineID: routine.id, projectID: project.id, status: "running", summary: "Running \(routine.title)…")
+        try await database.insertRoutineRun(run)
+
+        let startedAt = run.startedAt
+        do {
+            _ = try await sendChatMessageAndWait(
+                projectID: project.id,
+                channel: .crew,
+                content: routine.prompt,
+                senderKind: .user,
+                senderName: "Routine · \(routine.title)",
+                mentionedAgentIDs: targets
+            )
+            let messages = try await database.listChatMessages(projectID: project.id, channel: .crew, limit: 50)
+            let replies = messages.filter { $0.createdAt >= startedAt && $0.senderKind != .user }
+            let summaryBody = replies.isEmpty
+                ? "Routine dispatched to Team Chat."
+                : replies.map { "\($0.senderName): \(String($0.content.prefix(280)))" }.joined(separator: "\n\n")
+            let receiptPath = try Self.writeRoutineReceipt(
+                routine: routine,
+                project: project,
+                status: "completed",
+                summary: summaryBody,
+                startedAt: startedAt,
+                agentNames: targets.compactMap { id in agents.first(where: { $0.id == id })?.name }
+            )
+            run.completedAt = Date()
+            run.status = "completed"
+            run.summary = summaryBody
+            run.receiptRelativePath = receiptPath
+            try await database.updateRoutineRun(run)
+
+            routine.lastRunAt = startedAt
+            routine.lastRunStatus = "completed"
+            routine.lastRunSummary = String(summaryBody.prefix(500))
+            routine.nextRunAt = routine.isEnabled ? routine.schedule.nextFireDate(after: Date()) : nil
+            routine.updatedAt = Date()
+            try await database.updateRoutine(routine)
+            try await refreshSnapshots(projectID: project.id)
+            return run
+        } catch {
+            let failureSummary = error.localizedDescription
+            let receiptPath = try? Self.writeRoutineReceipt(
+                routine: routine,
+                project: project,
+                status: "failed",
+                summary: failureSummary,
+                startedAt: startedAt,
+                agentNames: targets.compactMap { id in agents.first(where: { $0.id == id })?.name }
+            )
+            run.completedAt = Date()
+            run.status = "failed"
+            run.summary = failureSummary
+            run.receiptRelativePath = receiptPath
+            try? await database.updateRoutineRun(run)
+            routine.lastRunAt = startedAt
+            routine.lastRunStatus = "failed"
+            routine.lastRunSummary = String(failureSummary.prefix(500))
+            routine.nextRunAt = routine.isEnabled ? routine.schedule.nextFireDate(after: Date()) : nil
+            routine.updatedAt = Date()
+            try? await database.updateRoutine(routine)
+            try? await refreshSnapshots(projectID: project.id)
+            throw error
+        }
+    }
+
+    private static func writeRoutineReceipt(
+        routine: ProjectRoutine,
+        project: Project,
+        status: String,
+        summary: String,
+        startedAt: Date,
+        agentNames: [String]
+    ) throws -> String {
+        let relativePath = ".helm/routines/\(routine.receiptSlug).md"
+        let dir = project.workspaceRoot.appendingPathComponent(".helm/routines", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let formatter = ISO8601DateFormatter()
+        let agentsLine = agentNames.isEmpty ? "Team Chat (coordinator)" : agentNames.joined(separator: ", ")
+        let nextLine = routine.schedule.nextFireDate(after: Date()).map { formatter.string(from: $0) } ?? "—"
+        let body = """
+        # \(routine.title)
+
+        - **Project:** \(project.name)
+        - **Schedule:** \(routine.schedule.humanDisplayString)
+        - **Agents:** \(agentsLine)
+        - **Last run:** \(formatter.string(from: startedAt))
+        - **Status:** \(status)
+        - **Next run:** \(nextLine)
+
+        ## Prompt
+
+        \(routine.prompt)
+
+        ## Latest Result
+
+        \(summary)
+        """
+        try body.write(to: dir.appendingPathComponent("\(routine.receiptSlug).md"), atomically: true, encoding: .utf8)
+        return relativePath
+    }
+
 }

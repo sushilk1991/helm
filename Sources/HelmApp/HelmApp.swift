@@ -37,6 +37,39 @@ struct HelmSwiftUIApp: App {
         }
         .defaultSize(width: 1280, height: 800)
         .commands {
+            CommandGroup(after: .toolbar) {
+                Button("Increase Text Size") {
+                    store.increaseTextScale()
+                }
+                .keyboardShortcut("=", modifiers: .command)
+
+                Button("Decrease Text Size") {
+                    store.decreaseTextScale()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+
+                Button("Actual Text Size") {
+                    store.resetTextScale()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+
+                Divider()
+
+                Menu("Text Size") {
+                    ForEach(HelmTextSizePreset.allCases) { preset in
+                        Button {
+                            store.setTextScalePreset(preset)
+                        } label: {
+                            if store.textSizePreset == preset {
+                                Label(preset.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(preset.rawValue)
+                            }
+                        }
+                    }
+                }
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("New Project") {
                     store.showNewProjectSheet = true
@@ -83,12 +116,24 @@ struct HelmSwiftUIApp: App {
                 .keyboardShortcut("a", modifiers: [.command, .shift])
                 .disabled(store.selectedProject == nil)
 
-                Button("Toggle Inspector") {
-                    withAnimation(HelmMotion.state) {
-                        store.isInspectorVisible.toggle()
+                Button("Configure Agent…") {
+                    if let agent = store.selectedAgent {
+                        store.inspectAgent(agent.id)
                     }
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(store.selectedProject == nil || store.selectedAgent == nil)
+
+                Button("Show Tasks") {
+                    store.showProjectCanvas(.tasks)
+                }
+                .keyboardShortcut("t", modifiers: [.command, .option])
+                .disabled(store.selectedProject == nil)
+
+                Button("Show Memory") {
+                    store.showProjectCanvas(.memory)
+                }
+                .keyboardShortcut("m", modifiers: [.command, .option])
                 .disabled(store.selectedProject == nil)
 
                 Divider()
@@ -108,13 +153,11 @@ struct HelmSwiftUIApp: App {
                     }
                     Divider()
                     Button("Verify Isolated Sandbox") {
-                        store.isInspectorVisible = true
-                        store.inspectorTab = .activity
+                        store.showProjectCanvas(.memory)
                         Task { await store.runQuickSandboxCheck(command: "pwd && uname -s && echo helm-sandbox-ok") }
                     }
                     Button("Verify Headless Browser + OCR") {
-                        store.isInspectorVisible = true
-                        store.inspectorTab = .activity
+                        store.showProjectCanvas(.memory)
                         Task {
                             await store.runQuickBrowserCheck(
                                 url: "data:text/html,<html><body><h1>HELM%20BROWSER%20OK</h1></body></html>"

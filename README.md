@@ -1,6 +1,6 @@
 # Helm
 
-Helm 0.3.0 is a local-first macOS workspace for chatting with AI agents attached to a project folder. Start in **Team Chat** or select an agent in the sidebar for a private conversation. Completed work shows inline steps and linked tasks. The optional drawer contains agent prompts, tasks, memory, and logs.
+Helm 0.4.0 is a local-first macOS workspace for chatting with AI agents attached to a project folder. Start in **Team Chat** or select an agent in the sidebar for a private conversation. Completed work shows inline steps and linked tasks. The optional drawer contains agent prompts, tasks, memory, and logs.
 
 - **Projects** start with Compass, the coordinating agent. Add specialists from the sidebar or enter a project goal to run work in the background. Holds appear in chat for review.
 - **Settings** has three tabs for CLI accounts, sandbox and VM configuration, and updates. The sidebar also checks for GitHub releases.
@@ -8,7 +8,7 @@ Helm 0.3.0 is a local-first macOS workspace for chatting with AI agents attached
 
 ## Install
 
-Download the latest published Apple Silicon installer from [GitHub Releases](https://github.com/sushilk1991/helm/releases/latest) and drag Helm into Applications. Helm requires macOS 15 or later. Apple Foundation Models requires macOS 26 or later and a supported Mac. The v0.3.0 installer is named `Helm-0.3.0-arm64.dmg`.
+Download the latest published Apple Silicon installer from [GitHub Releases](https://github.com/sushilk1991/helm/releases/latest) and drag Helm into Applications. Helm requires macOS 15 or later. Apple Foundation Models requires macOS 26 or later and a supported Mac. The v0.4.0 installer is named `Helm-0.4.0-arm64.dmg`.
 
 ## Build and test
 

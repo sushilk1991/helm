@@ -1,7 +1,42 @@
 import Foundation
 
 public enum HelmDatabaseSchema {
-    public static let currentVersion: Int32 = 4
+    public static let currentVersion: Int32 = 5
+
+    public static let migrationV5SQL: String = """
+    ALTER TABLE chat_messages ADD COLUMN mentioned_agent_ids_json TEXT NOT NULL DEFAULT '[]';
+
+    CREATE TABLE IF NOT EXISTS project_routines (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        target_agent_ids_json TEXT NOT NULL DEFAULT '[]',
+        schedule_json TEXT NOT NULL,
+        is_enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at REAL,
+        next_run_at REAL,
+        last_run_status TEXT,
+        last_run_summary TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_routines_project_next
+        ON project_routines(project_id, next_run_at);
+
+    CREATE TABLE IF NOT EXISTS routine_runs (
+        id TEXT PRIMARY KEY,
+        routine_id TEXT NOT NULL REFERENCES project_routines(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        started_at REAL NOT NULL,
+        completed_at REAL,
+        status TEXT NOT NULL DEFAULT 'running',
+        summary TEXT NOT NULL DEFAULT '',
+        receipt_relative_path TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_routine_runs_routine_started
+        ON routine_runs(routine_id, started_at DESC);
+    """
 
     public static let migrationV4SQL: String = """
     ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'goal';

@@ -266,6 +266,7 @@ struct M3WorkspaceUITests {
         #expect(store.activeWorkEntriesForSelectedChannel.compactMap(\.taskID) == [tasks[2].id])
         #expect(!store.isInspectorVisible)
         store.openTaskInWorkspace(tasks[2].id)
+        #expect(store.canvasMode == .tasks)
         #expect(store.isInspectorVisible && store.inspectorTab == .tasks)
         #expect(store.selectedTask?.id == tasks[2].id)
         #expect(store.selectedChatChannel == directChannel)
@@ -369,6 +370,10 @@ struct M3WorkspaceUITests {
             "helm_dark_inspector_direct_reduce_motion.png",
             "helm_light_tasks_navigable_reduce_motion.png",
             "helm_dark_tasks_navigable_reduce_motion.png",
+            "helm_light_large_text_reduce_motion.png",
+            "helm_dark_large_text_reduce_motion.png",
+            "helm_light_routines_reduce_motion.png",
+            "helm_dark_routines_reduce_motion.png",
         ]
         for name in expected1280x800 {
             let url = outDir.appendingPathComponent(name)
@@ -382,6 +387,10 @@ struct M3WorkspaceUITests {
         let darkSteadyLum = try pngDimensionsAndMeanLuminance(at: outDir.appendingPathComponent("helm_dark_steady_reduce_motion.png")).meanLuminance
         #expect(lightSteadyLum > darkSteadyLum)
 
+        let lightRoutinesLum = try pngDimensionsAndMeanLuminance(at: outDir.appendingPathComponent("helm_light_routines_reduce_motion.png")).meanLuminance
+        let darkRoutinesLum = try pngDimensionsAndMeanLuminance(at: outDir.appendingPathComponent("helm_dark_routines_reduce_motion.png")).meanLuminance
+        #expect(lightRoutinesLum > darkRoutinesLum)
+
         let steadyData = try Data(contentsOf: outDir.appendingPathComponent("helm_dark_steady_reduce_motion.png"))
         let excData = try Data(contentsOf: outDir.appendingPathComponent("helm_dark_exception_reduce_motion.png"))
         #expect(steadyData != excData)
@@ -393,6 +402,12 @@ struct M3WorkspaceUITests {
         #expect(lightSettingsDims.width == 720 && lightSettingsDims.height == 660)
         #expect(darkSettingsDims.width == 720 && darkSettingsDims.height == 660)
         #expect(lightSettingsDims.meanLuminance > darkSettingsDims.meanLuminance)
+
+        let lightSheet = try pngDimensionsAndMeanLuminance(at: outDir.appendingPathComponent("helm_light_agent_sheet_reduce_motion.png"))
+        let darkSheet = try pngDimensionsAndMeanLuminance(at: outDir.appendingPathComponent("helm_dark_agent_sheet_reduce_motion.png"))
+        #expect(lightSheet.width == 560 && lightSheet.height == 660)
+        #expect(darkSheet.width == 560 && darkSheet.height == 660)
+        #expect(lightSheet.meanLuminance > darkSheet.meanLuminance)
     }
 
     @Test("R5: Preserved CLIAuthManager profile modes & sandbox forwarding toggle cleanly")

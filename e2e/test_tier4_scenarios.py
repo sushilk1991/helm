@@ -683,7 +683,7 @@ class Tier4EndToEndScenarioTests(E2ETestCase):
             for p in std_pngs:
                 shutil.copy2(p, export_dir / p.name)
             for p in rm_pngs:
-                shutil.copy2(p, export_dir / f"reduce_motion_{p.name}")
+                shutil.copy2(p, export_dir / p.name)
 
     def test_T4_E2E_06_adversarial_injection_hung_endpoint_and_runaway_defense(self) -> None:
         """T4-E2E-06: Prompt injection, /passkey refusal, /slow deadline, and runaway sandbox defense."""

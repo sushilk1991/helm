@@ -78,6 +78,7 @@ public enum HeadlessSnapshotRunner {
 
         for variant in variants {
             let view = HarborWorkspaceColumnsView(store: variant.store)
+                .environment(\.helmTextScale, CGFloat(variant.store.textScale))
                 .environment(\.helmReduceMotion, reduceMotion)
                 .environment(\.helmWindowOccluded, false)
                 .preferredColorScheme(variant.isDark ? .dark : .light)
@@ -95,6 +96,7 @@ public enum HeadlessSnapshotRunner {
         if ProcessInfo.processInfo.environment["HELM_SNAPSHOT_SETTINGS"] == "1" {
             for isDark in [true, false] {
                 let settingsView = SettingsSheetView(store: steadyStore)
+                    .environment(\.helmTextScale, CGFloat(steadyStore.textScale))
                     .environment(\.helmReduceMotion, reduceMotion)
                     .environment(\.helmWindowOccluded, false)
                     .preferredColorScheme(isDark ? .dark : .light)
@@ -108,26 +110,41 @@ public enum HeadlessSnapshotRunner {
             }
         }
 
-        // Optional M3 extra visual QA captures (1-on-1 direct chat + editable System Prompt inspector; navigable Tasks detail)
+        // Extra visual QA captures: direct chat, Tasks canvas, large text, agent sheet.
         if ProcessInfo.processInfo.environment["HELM_SNAPSHOT_EXTRA"] == "1" {
-            let inspectorDirectStore = try await buildSeededStore(withException: false, reduceMotion: reduceMotion)
-            inspectorDirectStore.selectAgent(agentCoderID, openDirectChat: true, openInspector: true)
+            let directStore = try await buildSeededStore(withException: false, reduceMotion: reduceMotion)
+            directStore.selectAgent(agentCoderID, openDirectChat: true, openInspector: false)
 
             let tasksStore = try await buildSeededStore(withException: false, reduceMotion: reduceMotion)
             tasksStore.openTaskInWorkspace(task2ID)
 
+            let largeTextStore = try await buildSeededStore(withException: false, reduceMotion: reduceMotion)
+            largeTextStore.textScale = 1.25
+
+            let agentSheetStore = try await buildSeededStore(withException: false, reduceMotion: reduceMotion)
+            agentSheetStore.inspectAgent(agentCoderID)
+
+            let routinesStore = try await buildSeededStore(withException: false, reduceMotion: reduceMotion)
+            routinesStore.showProjectCanvas(.routines)
+            await routinesStore.refreshRoutines(projectID: proj1ID)
+
             let standard = CGSize(width: 1280, height: 800)
             let minimum = CGSize(width: 980, height: 640)
             let extras: [(filename: String, store: HelmWorkspaceStore, isDark: Bool, size: CGSize)] = [
-                ("helm_dark_inspector_direct\(suffix).png", inspectorDirectStore, true, standard),
-                ("helm_light_inspector_direct\(suffix).png", inspectorDirectStore, false, standard),
+                ("helm_dark_inspector_direct\(suffix).png", directStore, true, standard),
+                ("helm_light_inspector_direct\(suffix).png", directStore, false, standard),
                 ("helm_dark_tasks_navigable\(suffix).png", tasksStore, true, standard),
                 ("helm_light_tasks_navigable\(suffix).png", tasksStore, false, standard),
                 ("helm_dark_compact_tasks\(suffix).png", tasksStore, true, minimum),
                 ("helm_light_compact_tasks\(suffix).png", tasksStore, false, minimum),
+                ("helm_dark_large_text\(suffix).png", largeTextStore, true, standard),
+                ("helm_light_large_text\(suffix).png", largeTextStore, false, standard),
+                ("helm_dark_routines\(suffix).png", routinesStore, true, standard),
+                ("helm_light_routines\(suffix).png", routinesStore, false, standard),
             ]
             for extra in extras {
                 let view = HarborWorkspaceColumnsView(store: extra.store)
+                    .environment(\.helmTextScale, CGFloat(extra.store.textScale))
                     .environment(\.helmReduceMotion, reduceMotion)
                     .environment(\.helmWindowOccluded, false)
                     .preferredColorScheme(extra.isDark ? .dark : .light)
@@ -138,6 +155,24 @@ public enum HeadlessSnapshotRunner {
                     to: snapshotDirectory.appendingPathComponent(extra.filename)
                 )
             }
+
+            for isDark in [true, false] {
+                let sheetView = DetailInspectorView(store: agentSheetStore)
+                    .environment(\.helmTextScale, CGFloat(agentSheetStore.textScale))
+                    .environment(\.helmReduceMotion, reduceMotion)
+                    .environment(\.helmWindowOccluded, false)
+                    .preferredColorScheme(isDark ? .dark : .light)
+                let name = isDark ? "helm_dark_agent_sheet\(suffix).png" : "helm_light_agent_sheet\(suffix).png"
+                try renderOffscreenPNG(
+                    rootView: sheetView,
+                    size: CGSize(width: 560, height: 660),
+                    isDark: isDark,
+                    to: snapshotDirectory.appendingPathComponent(name)
+                )
+            }
+
+            // Restore the persisted default so the large-text capture does not leak into later runs.
+            largeTextStore.resetTextScale()
         }
     }
 
@@ -317,8 +352,8 @@ public enum HeadlessSnapshotRunner {
                 channelKind: .crew,
                 senderKind: .user,
                 senderName: "You",
-                content: "Audit Sources/Telemetry, run the benchmark suite, and verify the staging health portal.",
-                referencedFiles: ["Sources/Telemetry/Schema.swift", "Package.swift"],
+                content: "Audit Sources/Telemetry and run the benchmark suite.",
+                referencedFiles: ["Sources/Telemetry/Schema.swift"],
                 createdAt: fixedEpoch.addingTimeInterval(5)
             ),
             ChatMessage(
@@ -328,7 +363,7 @@ public enum HeadlessSnapshotRunner {
                 senderKind: .orchestrator,
                 senderAgentID: agentOrchID,
                 senderName: "Compass",
-                content: "Chart verified 3 schema invariants in docs/telemetry-schema.md. Forge is executing the benchmark suite now, with Lookout queued next.",
+                content: "Chart verified 3 schema invariants. Forge is running the benchmark suite now.",
                 referencedFiles: ["docs/telemetry-schema.md"],
                 relatedTaskID: task1ID,
                 createdAt: fixedEpoch.addingTimeInterval(22)
@@ -342,7 +377,19 @@ public enum HeadlessSnapshotRunner {
                 senderName: "Forge",
                 content: withException
                     ? "Paused at boundary check: writing outside harbor-telemetry-pipeline requires your explicit redirect or approval."
-                    : "62/62 core tests passed in 148 ms. Finishing throughput assertions in Tests/TelemetryTests.swift.",
+                    : """
+                    ## Benchmark suite complete
+
+                    All **62 core tests** passed in 148 ms with *zero* regressions — deterministic `TelemetryEnvelope` seeds keep reruns stable.
+
+                    - Locked fixture seeds in `Tests/TelemetryTests.swift`
+                    - Added **p95 latency** assertions (14.2 ms)
+
+                    ```swift
+                    let report = try Benchmark.run(seed: 42)
+                    #expect(report.p95Milliseconds < 20)
+                    ```
+                    """,
                 referencedFiles: ["Tests/TelemetryTests.swift"],
                 relatedTaskID: task2ID,
                 createdAt: fixedEpoch.addingTimeInterval(42)
@@ -374,6 +421,77 @@ public enum HeadlessSnapshotRunner {
         for msg in chatMessages {
             try await db.insertChatMessage(msg)
         }
+
+        // Realistic @mention exchange in Team Chat (Forge answers directly).
+        let mentionMessages: [ChatMessage] = [
+            ChatMessage(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000806")!,
+                projectID: proj1ID,
+                channelKind: .crew,
+                senderKind: .user,
+                senderName: "You",
+                content: "@Forge re-run the benchmark suite and confirm p95 stayed under 20 ms.",
+                mentionedAgentIDs: [agentCoderID],
+                createdAt: fixedEpoch.addingTimeInterval(48)
+            ),
+            ChatMessage(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000807")!,
+                projectID: proj1ID,
+                channelKind: .crew,
+                senderKind: .agent,
+                senderAgentID: agentCoderID,
+                senderName: "Forge",
+                content: "Re-ran `TelemetryTests` end to end — p95 held at 14.2 ms with zero regressions.",
+                referencedFiles: ["Tests/TelemetryTests.swift"],
+                relatedTaskID: task2ID,
+                createdAt: fixedEpoch.addingTimeInterval(54)
+            ),
+        ]
+        for msg in mentionMessages {
+            try await db.insertChatMessage(msg)
+        }
+
+        // Two realistic routines for the Routines canvas snapshots.
+        let routine1 = ProjectRoutine(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000000A01")!,
+            projectID: proj1ID,
+            title: "Daily Growth & Star Audit",
+            prompt: "Audit repository growth signals, summarize new stars and contributor activity, and post a concise digest.",
+            targetAgentIDs: [agentResearcherID],
+            schedule: .daily(hour: 9, minute: 0),
+            isEnabled: true,
+            lastRunAt: fixedEpoch.addingTimeInterval(-3600),
+            lastRunStatus: "completed",
+            lastRunSummary: "Chart: 3 new stars, 2 first-time contributors; no anomalies.",
+            createdAt: fixedEpoch,
+            updatedAt: fixedEpoch
+        )
+        let routine2 = ProjectRoutine(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000000A02")!,
+            projectID: proj1ID,
+            title: "Weekly Test & Dependency Sweep",
+            prompt: "Run the full test suite, check for outdated dependencies, and file a summary with any failures.",
+            targetAgentIDs: [agentCoderID],
+            schedule: .weekly(weekday: 2, hour: 8, minute: 30),
+            isEnabled: true,
+            lastRunStatus: nil,
+            lastRunSummary: nil,
+            createdAt: fixedEpoch.addingTimeInterval(10),
+            updatedAt: fixedEpoch.addingTimeInterval(10)
+        )
+        for routine in [routine1, routine2] {
+            try await db.insertRoutine(routine)
+        }
+        try await db.insertRoutineRun(RoutineRunRecord(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000000B01")!,
+            routineID: routine1.id,
+            projectID: proj1ID,
+            startedAt: fixedEpoch.addingTimeInterval(-3600),
+            completedAt: fixedEpoch.addingTimeInterval(-3540),
+            status: "completed",
+            summary: "Chart: 3 new stars, 2 first-time contributors; no anomalies.",
+            receiptRelativePath: ".helm/routines/daily-growth-star-audit.md"
+        ))
 
         let workEntries: [AgentWorkEntry] = [
             AgentWorkEntry(
@@ -536,6 +654,8 @@ public enum HeadlessSnapshotRunner {
         store.selectProject(proj1ID)
         store.selectedAgentID = withException ? agentCoderID : agentOrchID
         store.isInspectorVisible = false
+        store.showAgentConfigSheet = false
+        store.canvasMode = .chat
         store.secondaryTab = .liveWork
 
         store.latestExecutionResultByProject[proj1ID] = ExecutionResult(

@@ -31,16 +31,67 @@ public enum HelmSurface {
     public static let lineStrong = Color.adaptive(lightHex: 0x121826, darkHex: 0xFFFFFF, lightAlpha: 0.14, darkAlpha: 0.14)
     public static let specularTop = Color.adaptive(lightHex: 0xFFFFFF, darkHex: 0xFFFFFF, lightAlpha: 0.80, darkAlpha: 0.06)
     public static let hoverWash = Color.adaptive(lightHex: 0x1D2430, darkHex: 0xF2F4F7, lightAlpha: 0.04, darkAlpha: 0.05)
-    public static let selectedWash = Color.adaptive(lightHex: 0x2454B8, darkHex: 0x5B8DEF, lightAlpha: 0.09, darkAlpha: 0.14)
+    public static let selectedWash = Color.adaptive(lightHex: 0x2454B8, darkHex: 0x5B8DEF, lightAlpha: 0.15, darkAlpha: 0.14)
     public static let cardShadow = Color.adaptive(lightHex: 0x0F172A, darkHex: 0x000000, lightAlpha: 0.06, darkAlpha: 0.35)
+    /// Crisp inline-code chip fill — clearly visible on both alabaster and obsidian canvases.
+    public static let inlineCodeBackground = Color.adaptive(lightHex: 0x121826, darkHex: 0xFFFFFF, lightAlpha: 0.09, darkAlpha: 0.13)
 }
 
 // MARK: - Typography Ink
 
 public enum HelmInk {
     public static let primary = Color.adaptive(lightHex: 0x161B26, darkHex: 0xF3F5F8)
-    public static let secondary = Color.adaptive(lightHex: 0x526072, darkHex: 0x99A5B8)
-    public static let muted = Color.adaptive(lightHex: 0x5F6B7C, darkHex: 0x8793A5)
+    // Tuned for WCAG AA (>= 4.5:1) on both the light alabaster and dark obsidian canvases.
+    public static let secondary = Color.adaptive(lightHex: 0x46536A, darkHex: 0xA9B5C6)
+    public static let muted = Color.adaptive(lightHex: 0x4F5D73, darkHex: 0x99A6B9)
+}
+
+// MARK: - Editorial Typography Scale
+
+public enum HelmType {
+    /// 20pt bold rounded — page / sheet display titles.
+    public static func display(_ scale: CGFloat = 1.0) -> Font {
+        .system(size: 20 * scale, weight: .bold, design: .rounded)
+    }
+
+    /// 16pt semibold — section headings.
+    public static func heading(_ scale: CGFloat = 1.0) -> Font {
+        .system(size: 16 * scale, weight: .semibold)
+    }
+
+    /// 15pt regular — chat prose & primary reading text (pair with `bodyLineSpacing`).
+    public static func body(_ scale: CGFloat = 1.0) -> Font {
+        .system(size: 15 * scale, weight: .regular)
+    }
+
+    public static let bodyLineSpacing: CGFloat = 4
+
+    /// 13.5pt medium/semibold — control & row labels.
+    public static func label(_ scale: CGFloat = 1.0, weight: Font.Weight = .medium) -> Font {
+        .system(size: 13.5 * scale, weight: weight)
+    }
+
+    /// 13pt regular — metadata, timestamps, secondary detail (never below 13pt for main text).
+    public static func meta(_ scale: CGFloat = 1.0, weight: Font.Weight = .regular) -> Font {
+        .system(size: 13 * scale, weight: weight)
+    }
+
+    /// 13.5pt monospaced — code, paths, diagnostics.
+    public static func code(_ scale: CGFloat = 1.0, weight: Font.Weight = .regular) -> Font {
+        .system(size: 13.5 * scale, weight: weight, design: .monospaced)
+    }
+}
+
+private struct HelmTextScaleKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 1.0
+}
+
+public extension EnvironmentValues {
+    /// User-adjustable text scale (0.85...1.40). Multiply HelmType sizes by this value.
+    var helmTextScale: CGFloat {
+        get { self[HelmTextScaleKey.self] }
+        set { self[HelmTextScaleKey.self] = newValue }
+    }
 }
 
 // MARK: - Brand Accents
@@ -184,16 +235,46 @@ public extension View {
     }
 }
 
-// MARK: - Native Control Styles (crisp, tactile, hover-reactive)
+// MARK: - Subtle Accent-Tinted Button (emphatic but not primary-filled)
 
-public struct HelmPrimaryButtonStyle: ButtonStyle {
+public struct HelmTintedButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.helmTextScale) private var textScale
 
     public init() {}
 
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.callout.weight(.semibold))
+            .font(HelmType.label(textScale, weight: .semibold))
+            .foregroundStyle(isEnabled ? HelmAccent.primary : HelmInk.muted)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                    .fill(configuration.isPressed
+                        ? HelmAccent.primary.opacity(0.18)
+                        : HelmAccent.primarySoft)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                    .strokeBorder(HelmAccent.primary.opacity(0.22), lineWidth: 0.9)
+            )
+            .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
+            .animation(HelmMotion.micro, value: configuration.isPressed)
+    }
+}
+
+// MARK: - Native Control Styles (crisp, tactile, hover-reactive)
+
+public struct HelmPrimaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.helmTextScale) private var textScale
+
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(HelmType.label(textScale, weight: .semibold))
             .foregroundStyle(isEnabled ? Color.white : HelmInk.muted)
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
@@ -215,12 +296,13 @@ public struct HelmPrimaryButtonStyle: ButtonStyle {
 
 public struct HelmSecondaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.helmTextScale) private var textScale
 
     public init() {}
 
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.callout.weight(.medium))
+            .font(HelmType.label(textScale, weight: .medium))
             .foregroundStyle(isEnabled ? HelmInk.primary : HelmInk.muted)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)

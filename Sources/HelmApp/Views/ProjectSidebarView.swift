@@ -6,6 +6,7 @@ public struct ProjectSidebarView: View {
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.helmReduceMotion) private var forcedReduceMotion
+    @Environment(\.helmTextScale) private var textScale
 
     @State private var isHoveringUpdateIcon: Bool = false
     @State private var hoveredAgentRowID: UUID?
@@ -34,7 +35,7 @@ public struct ProjectSidebarView: View {
                     settleTrigger: store.settleHelmCounter
                 )
                 Text("Helm")
-                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .font(.system(size: 15 * textScale, weight: .bold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
 
                 Spacer(minLength: 0)
@@ -50,7 +51,7 @@ public struct ProjectSidebarView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Projects")
-                        .font(.caption.weight(.semibold))
+                        .font(HelmType.label(textScale, weight: .semibold))
                         .foregroundStyle(HelmInk.secondary)
                         .padding(.horizontal, 14)
                         .padding(.top, 14)
@@ -59,10 +60,10 @@ public struct ProjectSidebarView: View {
                     if store.projects.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("No projects yet")
-                                .font(.caption.weight(.medium))
+                                .font(HelmType.label(textScale, weight: .medium))
                                 .foregroundStyle(HelmInk.secondary)
                             Text("Add a local folder to start chatting with agents.")
-                                .font(.caption2)
+                                .font(HelmType.meta(textScale))
                                 .foregroundStyle(HelmInk.muted)
                         }
                         .padding(.horizontal, 14)
@@ -93,9 +94,11 @@ public struct ProjectSidebarView: View {
                         store.showNewProjectSheet = true
                     } label: {
                         Label("New Project", systemImage: "plus")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity, alignment: .center)
                     }
-                    .buttonStyle(HelmPrimaryButtonStyle())
+                    .buttonStyle(HelmSecondaryButtonStyle())
 
                     Button {
                         store.openSettings()
@@ -113,12 +116,16 @@ public struct ProjectSidebarView: View {
                         .fill(HelmSemantic.steady)
                         .frame(width: 6, height: 6)
                     Text(store.virtualizationAvailable ? "Apple VM Ready" : "Sandbox Ready")
-                        .font(.caption)
+                        .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
-                    Spacer(minLength: 0)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
                     Text("v\(updater.currentVersionString)")
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(HelmType.code(textScale))
                         .foregroundStyle(HelmInk.muted)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
             .padding(14)
@@ -142,12 +149,12 @@ public struct ProjectSidebarView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: isSelected ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(HelmType.meta(textScale, weight: .semibold))
                         .foregroundStyle(HelmInk.muted)
                         .frame(width: 10)
 
                     Image(systemName: isSelected ? "folder.fill" : "folder")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(HelmType.meta(textScale, weight: .medium))
                         .foregroundStyle(isSelected ? HelmAccent.primary : HelmInk.secondary)
 
                     Text(project.name)
@@ -170,7 +177,6 @@ public struct ProjectSidebarView: View {
                             .help("Working")
                     }
                 }
-                .help(project.name)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(
@@ -181,44 +187,55 @@ public struct ProjectSidebarView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(project.workspaceRoot.path)
+            .help("\(project.name) — \(project.workspaceRoot.path)")
 
             // Expanded Channels & Agents for Selected Project
             if isSelected {
                 VStack(alignment: .leading, spacing: 2) {
-                    // Team Chat Row
-                    let isTeamSelected = activeChannel == .crew
-                    Button {
+                    // Project views: Team Chat / Tasks / Memory
+                    sidebarProjectViewRow(
+                        title: "Team Chat",
+                        systemImage: "bubble.left.and.bubble.right",
+                        isSelected: store.canvasMode == .chat && activeChannel == .crew,
+                        badge: nil
+                    ) {
                         store.selectChatChannel(.crew)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "bubble.left.and.bubble.right")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(isTeamSelected ? HelmAccent.primary : HelmInk.secondary)
-                                .frame(width: 20, height: 20)
-
-                            Text("Team Chat")
-                                .font(.caption.weight(isTeamSelected ? .semibold : .medium))
-                                .foregroundStyle(isTeamSelected ? HelmInk.primary : HelmInk.secondary)
-                                .lineLimit(1)
-
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.leading, 22)
-                        .padding(.trailing, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
-                                .fill(isTeamSelected ? HelmSurface.selectedWash : Color.clear)
-                        )
-                        .padding(.horizontal, 8)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+
+                    sidebarProjectViewRow(
+                        title: "Routines",
+                        systemImage: "clock.arrow.circlepath",
+                        isSelected: store.canvasMode == .routines,
+                        badge: (store.routinesByProject[project.id] ?? store.controlPlane.routinesByProject[project.id] ?? []).filter(\.isEnabled).count
+                    ) {
+                        store.showProjectCanvas(.routines)
+                        Task { await store.refreshRoutines(projectID: project.id) }
+                    }
+
+                    sidebarProjectViewRow(
+                        title: "Tasks",
+                        systemImage: "checklist",
+                        isSelected: store.canvasMode == .tasks,
+                        badge: (store.controlPlane.tasksByProject[project.id] ?? []).count
+                    ) {
+                        store.showProjectCanvas(.tasks)
+                    }
+
+                    sidebarProjectViewRow(
+                        title: "Memory",
+                        systemImage: "brain",
+                        isSelected: store.canvasMode == .memory,
+                        badge: nil
+                    ) {
+                        store.showProjectCanvas(.memory)
+                    }
 
                     // Individual Agents (1-on-1 Chat)
                     ForEach(agents) { agent in
-                        sidebarAgentRow(agent, isActive: activeChannel == .direct(agentID: agent.id))
+                        sidebarAgentRow(
+                            agent,
+                            isActive: store.canvasMode == .chat && activeChannel == .direct(agentID: agent.id)
+                        )
                     }
 
                     // + Add Agent Row
@@ -227,12 +244,12 @@ public struct ProjectSidebarView: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "plus")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(HelmType.meta(textScale, weight: .semibold))
                                 .foregroundStyle(HelmInk.muted)
                                 .frame(width: 20, height: 20)
 
                             Text("Add Agent")
-                                .font(.caption.weight(.medium))
+                                .font(HelmType.label(textScale, weight: .medium))
                                 .foregroundStyle(HelmInk.muted)
 
                             Spacer(minLength: 0)
@@ -250,6 +267,51 @@ public struct ProjectSidebarView: View {
                 .padding(.bottom, 6)
             }
         }
+    }
+
+    private func sidebarProjectViewRow(
+        title: String,
+        systemImage: String,
+        isSelected: Bool,
+        badge: Int?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(HelmType.meta(textScale, weight: .medium))
+                    .foregroundStyle(isSelected ? HelmAccent.primary : HelmInk.secondary)
+                    .frame(width: 20, height: 20)
+
+                Text(title)
+                    .font(HelmType.label(textScale, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? HelmInk.primary : HelmInk.secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 0)
+
+                if let badge, badge > 0 {
+                    Text("\(badge)")
+                        .font(HelmType.meta(textScale, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? HelmAccent.primary : HelmInk.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(HelmSurface.well, in: Capsule())
+                }
+            }
+            .padding(.leading, 22)
+            .padding(.trailing, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                    .fill(isSelected ? HelmSurface.selectedWash : Color.clear)
+            )
+            .overlay { sidebarSelectionIndicator(isSelected) }
+            .padding(.horizontal, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func sidebarAgentRow(_ agent: AgentProfile, isActive: Bool) -> some View {
@@ -274,11 +336,11 @@ public struct ProjectSidebarView: View {
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(agent.name)
-                            .font(.caption.weight(isActive ? .semibold : .medium))
+                            .font(HelmType.label(textScale, weight: isActive ? .semibold : .medium))
                             .foregroundStyle(isActive ? HelmInk.primary : HelmInk.secondary)
                             .lineLimit(1)
                         Text(agent.backend.displayName)
-                            .font(.system(size: 10))
+                            .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.muted)
                             .lineLimit(1)
                     }
@@ -288,7 +350,9 @@ public struct ProjectSidebarView: View {
                     if isWorking {
                         Circle()
                             .fill(HelmSemantic.steady)
-                            .frame(width: 6, height: 6)
+                            .frame(width: 7, height: 7)
+                            .overlay(Circle().strokeBorder(HelmSemantic.steady.opacity(0.35), lineWidth: 2).scaleEffect(1.6))
+                            .help("Working")
                     } else if agent.activityState == .exception {
                         Circle()
                             .fill(HelmSemantic.attention)
@@ -299,14 +363,14 @@ public struct ProjectSidebarView: View {
             }
             .buttonStyle(.plain)
 
-            if isHovered || (store.isInspectorVisible && store.inspectorTab == .agent && store.selectedAgent?.id == agent.id) {
+            if isHovered || (store.showAgentConfigSheet && store.selectedAgent?.id == agent.id) {
                 Button {
                     withAnimation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state) {
                         store.inspectAgent(agent.id)
                     }
                 } label: {
                     Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(HelmType.meta(textScale, weight: .medium))
                         .foregroundStyle(HelmInk.secondary)
                         .frame(width: 20, height: 20)
                 }
@@ -321,9 +385,25 @@ public struct ProjectSidebarView: View {
             RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
                 .fill(isActive ? HelmSurface.selectedWash : (isHovered ? HelmSurface.elevated.opacity(0.45) : Color.clear))
         )
+        .overlay { sidebarSelectionIndicator(isActive) }
         .padding(.horizontal, 8)
         .onHover { hovering in
             hoveredAgentRowID = hovering ? agent.id : (hoveredAgentRowID == agent.id ? nil : hoveredAgentRowID)
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarSelectionIndicator(_ isSelected: Bool) -> some View {
+        if isSelected {
+            RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                .strokeBorder(HelmAccent.primary.opacity(0.45), lineWidth: 1)
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(HelmAccent.primary)
+                        .frame(width: 3, height: 18)
+                        .padding(.leading, 4)
+                }
+                .allowsHitTesting(false)
         }
     }
 
@@ -354,7 +434,7 @@ public struct ProjectSidebarView: View {
                             .foregroundStyle(HelmAccent.primary)
                     } else if isChecking {
                         Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(HelmType.meta(textScale, weight: .semibold))
                             .foregroundStyle(HelmAccent.primary)
                             .rotationEffect(.degrees(effectiveReduceMotion ? 0 : spinAngle))
                     } else if isUpToDate {
@@ -452,10 +532,10 @@ public struct ProjectSidebarView: View {
                 CompassHelmLogo(size: 26, style: .emblem)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Helm Updates")
-                        .font(.callout.weight(.semibold))
+                        .font(HelmType.label(textScale, weight: .semibold))
                         .foregroundStyle(HelmInk.primary)
                     Text("Current version v\(updater.currentVersionString)")
-                        .font(.caption)
+                        .font(HelmType.meta(textScale))
                         .monospacedDigit()
                         .foregroundStyle(HelmInk.secondary)
                 }
@@ -467,7 +547,7 @@ public struct ProjectSidebarView: View {
             switch updater.state {
             case .idle:
                 Text("Check GitHub Releases for signed & notarized updates.")
-                    .font(.caption)
+                    .font(HelmType.meta(textScale))
                     .foregroundStyle(HelmInk.secondary)
 
             case .checking:
@@ -475,7 +555,7 @@ public struct ProjectSidebarView: View {
                     ProgressView()
                         .controlSize(.small)
                     Text("Checking GitHub Releases…")
-                        .font(.caption)
+                        .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
                 }
 
@@ -485,10 +565,10 @@ public struct ProjectSidebarView: View {
                         .foregroundStyle(HelmSemantic.steady)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("You're up to date")
-                            .font(.callout.weight(.medium))
+                            .font(HelmType.label(textScale, weight: .medium))
                             .foregroundStyle(HelmInk.primary)
                         Text("Checked \(checkedAt, format: .dateTime.hour().minute())")
-                            .font(.caption)
+                            .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.muted)
                     }
                 }
@@ -497,7 +577,7 @@ public struct ProjectSidebarView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Helm v\(release.version.displayString) Available")
-                            .font(.callout.weight(.semibold))
+                            .font(HelmType.label(textScale, weight: .semibold))
                             .foregroundStyle(HelmAccent.primary)
                         Spacer()
                         MetadataTag("Notarized")
@@ -505,7 +585,7 @@ public struct ProjectSidebarView: View {
                     if !release.notes.isEmpty {
                         ScrollView {
                             Text(release.notes)
-                                .font(.caption)
+                                .font(HelmType.meta(textScale))
                                 .foregroundStyle(HelmInk.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -517,11 +597,11 @@ public struct ProjectSidebarView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("Downloading v\(release.version.displayString)…")
-                            .font(.caption.weight(.semibold))
+                            .font(HelmType.label(textScale, weight: .semibold))
                             .foregroundStyle(HelmInk.primary)
                         Spacer()
                         Text("\(Int(progress * 100))%")
-                            .font(.caption)
+                            .font(HelmType.meta(textScale))
                             .monospacedDigit()
                             .foregroundStyle(HelmInk.secondary)
                     }
@@ -532,10 +612,10 @@ public struct ProjectSidebarView: View {
             case .waitingForIdle(let release):
                 VStack(alignment: .leading, spacing: 6) {
                     Label("v\(release.version.displayString) Downloaded & Verified", systemImage: "checkmark.shield.fill")
-                        .font(.caption.weight(.semibold))
+                        .font(HelmType.label(textScale, weight: .semibold))
                         .foregroundStyle(HelmSemantic.steady)
                     Text("Waiting for \(updater.activeRunningProjectCount) active project(s) to finish before restarting—no running agents will be interrupted.")
-                        .font(.caption)
+                        .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
                 }
 
@@ -544,17 +624,17 @@ public struct ProjectSidebarView: View {
                     ProgressView()
                         .controlSize(.small)
                     Text("Checkpointing active state & installing v\(release.version.displayString)…")
-                        .font(.caption)
+                        .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
                 }
 
             case .failed(let message):
                 VStack(alignment: .leading, spacing: 4) {
                     Label("Update check failed", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.semibold))
+                        .font(HelmType.label(textScale, weight: .semibold))
                         .foregroundStyle(HelmSemantic.attention)
                     Text(message)
-                        .font(.caption)
+                        .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
                         .lineLimit(3)
                 }
@@ -562,7 +642,7 @@ public struct ProjectSidebarView: View {
 
             if case .available = updater.state, updater.activeRunningProjectCount > 0 {
                 Text("\(updater.activeRunningProjectCount) project(s) currently running. Updating checkpoints state to SQLite and auto-resumes on relaunch, or waits until idle.")
-                    .font(.system(size: 10))
+                    .font(HelmType.meta(textScale))
                     .foregroundStyle(HelmInk.muted)
             }
 
@@ -632,14 +712,14 @@ public struct ProjectSidebarView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "sparkles")
-                    .font(.caption.weight(.semibold))
+                    .font(HelmType.label(textScale, weight: .semibold))
                     .foregroundStyle(HelmAccent.primary)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Update v\(release.version.displayString)")
-                        .font(.caption.weight(.semibold))
+                        .font(HelmType.label(textScale, weight: .semibold))
                         .foregroundStyle(HelmInk.primary)
                     Text(bannerSubtitle)
-                        .font(.system(size: 10))
+                        .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
                 }
                 Spacer(minLength: 0)
@@ -659,7 +739,7 @@ public struct ProjectSidebarView: View {
                         Task { await updater.downloadAndInstall(release, deferUntilIdle: false) }
                     } label: {
                         Text("Restart Now")
-                            .font(.caption.weight(.semibold))
+                            .font(HelmType.label(textScale, weight: .semibold))
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(HelmPrimaryButtonStyle())
@@ -678,7 +758,7 @@ public struct ProjectSidebarView: View {
                             Task { await updater.downloadAndInstall(release, deferUntilIdle: false) }
                         } label: {
                             Text("Safe Update")
-                                .font(.caption.weight(.semibold))
+                                .font(HelmType.label(textScale, weight: .semibold))
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(HelmPrimaryButtonStyle())
@@ -688,7 +768,7 @@ public struct ProjectSidebarView: View {
                         Task { await updater.downloadAndInstall(release, deferUntilIdle: false) }
                     } label: {
                         Label("Update & Restart", systemImage: "arrow.down.circle.fill")
-                            .font(.caption.weight(.semibold))
+                            .font(HelmType.label(textScale, weight: .semibold))
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(HelmPrimaryButtonStyle())

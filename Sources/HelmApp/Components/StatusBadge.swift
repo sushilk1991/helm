@@ -4,6 +4,7 @@ import SwiftUI
 // MARK: - Semantic Status Badge (Always Color + Symbol + Label)
 
 public struct StatusPill: View {
+    @Environment(\.helmTextScale) private var textScale
     public let label: String
     public let symbol: String
     public let color: Color
@@ -17,21 +18,16 @@ public struct StatusPill: View {
     }
 
     public var body: some View {
-        HStack(spacing: HelmSpace.xs) {
-            Image(systemName: symbol)
-                .font(.system(size: 10, weight: .semibold))
+        // Non-interactive status reads as a quiet dot + colored text, never a button-like pill.
+        HStack(spacing: HelmSpace.s) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
             Text(label)
-                .font(.caption.weight(.medium))
+                .font(HelmType.meta(textScale, weight: .medium))
                 .lineLimit(1)
         }
         .foregroundStyle(color)
-        .padding(.horizontal, HelmSpace.s)
-        .padding(.vertical, 3)
-        .background(background, in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(color.opacity(0.22), lineWidth: 0.75)
-        )
         .fixedSize(horizontal: true, vertical: false)
     }
 }
@@ -255,6 +251,7 @@ public struct TrustLevelBadge: View {
 }
 
 public struct MetadataTag: View {
+    @Environment(\.helmTextScale) private var textScale
     public let text: String
     public var monospaced: Bool = false
 
@@ -265,7 +262,7 @@ public struct MetadataTag: View {
 
     public var body: some View {
         Text(text)
-            .font(monospaced ? .system(size: 11, weight: .medium, design: .monospaced) : .caption.weight(.medium))
+            .font(monospaced ? HelmType.code(textScale, weight: .medium) : HelmType.meta(textScale, weight: .medium))
             .foregroundStyle(HelmInk.secondary)
             .padding(.horizontal, HelmSpace.s)
             .padding(.vertical, 2)

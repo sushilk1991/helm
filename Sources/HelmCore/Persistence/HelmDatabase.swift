@@ -104,6 +104,9 @@ public actor HelmDatabase {
                     if lockedVersion < 4 {
                         try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV4SQL)
                     }
+                    if lockedVersion < 5 {
+                        try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV5SQL)
+                    }
                     try Self.execRaw(on: opened, sql: "PRAGMA user_version = \(HelmDatabaseSchema.currentVersion);")
                 }
                 try Self.execRaw(on: opened, sql: "COMMIT;")
@@ -764,8 +767,9 @@ public actor HelmDatabase {
         let sql = """
         INSERT INTO chat_messages (
             id, project_id, channel_key, sender_kind, sender_agent_id,
-            sender_name, content, referenced_files_json, related_task_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            sender_name, content, referenced_files_json, related_task_id, created_at,
+            mentioned_agent_ids_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -779,13 +783,14 @@ public actor HelmDatabase {
         try bindText(stmt, index: 8, value: filesJSON)
         try bindOptionalText(stmt, index: 9, value: message.relatedTaskID?.uuidString)
         try bindDouble(stmt, index: 10, value: message.createdAt.timeIntervalSince1970)
+        try bindText(stmt, index: 11, value: try encodeJSONString(message.mentionedAgentIDs))
         try stepDone(stmt)
     }
 
     public func fetchChatMessage(id: UUID) throws -> ChatMessage? {
         let sql = """
         SELECT id, project_id, channel_key, sender_kind, sender_agent_id,
-               sender_name, content, referenced_files_json, related_task_id, created_at
+               sender_name, content, referenced_files_json, related_task_id, created_at, mentioned_agent_ids_json
         FROM chat_messages
         WHERE id = ?;
         """
@@ -809,10 +814,10 @@ public actor HelmDatabase {
         if channel != nil {
             sql = """
             SELECT id, project_id, channel_key, sender_kind, sender_agent_id,
-                   sender_name, content, referenced_files_json, related_task_id, created_at
+                   sender_name, content, referenced_files_json, related_task_id, created_at, mentioned_agent_ids_json
             FROM (
                 SELECT rowid AS _ord, id, project_id, channel_key, sender_kind, sender_agent_id,
-                       sender_name, content, referenced_files_json, related_task_id, created_at
+                       sender_name, content, referenced_files_json, related_task_id, created_at, mentioned_agent_ids_json
                 FROM chat_messages
                 WHERE project_id = ? AND channel_key = ?
                 ORDER BY created_at DESC, rowid DESC
@@ -823,10 +828,10 @@ public actor HelmDatabase {
         } else {
             sql = """
             SELECT id, project_id, channel_key, sender_kind, sender_agent_id,
-                   sender_name, content, referenced_files_json, related_task_id, created_at
+                   sender_name, content, referenced_files_json, related_task_id, created_at, mentioned_agent_ids_json
             FROM (
                 SELECT rowid AS _ord, id, project_id, channel_key, sender_kind, sender_agent_id,
-                       sender_name, content, referenced_files_json, related_task_id, created_at
+                       sender_name, content, referenced_files_json, related_task_id, created_at, mentioned_agent_ids_json
                 FROM chat_messages
                 WHERE project_id = ?
                 ORDER BY created_at DESC, rowid DESC
@@ -1634,7 +1639,14 @@ public actor HelmDatabase {
             throw HelmDatabaseError.invalidData("Malformed project row")
         }
         let wsURL = URL(string: wsStr) ?? URL(fileURLWithPath: wsStr)
-        let budget = try decodeJSONString(BudgetPolicy.self, from: budgetJSON)
+        var budget = try decodeJSONString(BudgetPolicy.self, from: budgetJSON)
+        // Legacy migration: projects persisted with the exact old 120s/180s defaults
+        // are transparently upgraded to the current 600s/900s defaults. Any custom
+        // budget (tests, tuned values) is left completely untouched.
+        if budget.stepTimeoutSeconds == 120 && budget.coordinatorStallSeconds == 180 {
+            budget.stepTimeoutSeconds = 600
+            budget.coordinatorStallSeconds = 900
+        }
         let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6))
         let updatedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7))
         let trustPolicy = columnText(stmt, index: 8).flatMap(SandboxTrustPolicy.init(rawValue:))
@@ -1876,6 +1888,9 @@ public actor HelmDatabase {
         let referencedFiles = try decodeJSONString([String].self, from: filesJSON)
         let relatedTaskID = columnText(stmt, index: 8).flatMap(UUID.init(uuidString:))
         let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 9))
+        let mentionedAgentIDs: [UUID] = (try? columnText(stmt, index: 10).map {
+            try decodeJSONString([UUID].self, from: $0)
+        }) ?? []
         return ChatMessage(
             id: id,
             projectID: projectID,
@@ -1886,6 +1901,7 @@ public actor HelmDatabase {
             content: content,
             referencedFiles: referencedFiles,
             relatedTaskID: relatedTaskID,
+            mentionedAgentIDs: mentionedAgentIDs,
             createdAt: createdAt
         )
     }
@@ -1928,6 +1944,219 @@ public actor HelmDatabase {
             touchedFiles: touchedFiles,
             artifactPaths: artifactPaths,
             createdAt: createdAt
+        )
+    }
+
+    // MARK: - Routines
+
+    public func insertRoutine(_ routine: ProjectRoutine) throws {
+        let sql = """
+        INSERT INTO project_routines (
+            id, project_id, title, prompt, target_agent_ids_json, schedule_json,
+            is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: routine.id.uuidString)
+        try bindText(stmt, index: 2, value: routine.projectID.uuidString)
+        try bindText(stmt, index: 3, value: routine.title)
+        try bindText(stmt, index: 4, value: routine.prompt)
+        try bindText(stmt, index: 5, value: try encodeJSONString(routine.targetAgentIDs))
+        try bindText(stmt, index: 6, value: try encodeJSONString(routine.schedule))
+        try bindInt(stmt, index: 7, value: routine.isEnabled ? 1 : 0)
+        try bindOptionalDouble(stmt, index: 8, value: routine.lastRunAt?.timeIntervalSince1970)
+        try bindOptionalDouble(stmt, index: 9, value: routine.nextRunAt?.timeIntervalSince1970)
+        try bindOptionalText(stmt, index: 10, value: routine.lastRunStatus)
+        try bindOptionalText(stmt, index: 11, value: routine.lastRunSummary)
+        try bindDouble(stmt, index: 12, value: routine.createdAt.timeIntervalSince1970)
+        try bindDouble(stmt, index: 13, value: routine.updatedAt.timeIntervalSince1970)
+        try stepDone(stmt)
+    }
+
+    public func updateRoutine(_ routine: ProjectRoutine) throws {
+        let sql = """
+        UPDATE project_routines SET
+            title = ?, prompt = ?, target_agent_ids_json = ?, schedule_json = ?,
+            is_enabled = ?, last_run_at = ?, next_run_at = ?, last_run_status = ?,
+            last_run_summary = ?, updated_at = ?
+        WHERE id = ?;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: routine.title)
+        try bindText(stmt, index: 2, value: routine.prompt)
+        try bindText(stmt, index: 3, value: try encodeJSONString(routine.targetAgentIDs))
+        try bindText(stmt, index: 4, value: try encodeJSONString(routine.schedule))
+        try bindInt(stmt, index: 5, value: routine.isEnabled ? 1 : 0)
+        try bindOptionalDouble(stmt, index: 6, value: routine.lastRunAt?.timeIntervalSince1970)
+        try bindOptionalDouble(stmt, index: 7, value: routine.nextRunAt?.timeIntervalSince1970)
+        try bindOptionalText(stmt, index: 8, value: routine.lastRunStatus)
+        try bindOptionalText(stmt, index: 9, value: routine.lastRunSummary)
+        try bindDouble(stmt, index: 10, value: routine.updatedAt.timeIntervalSince1970)
+        try bindText(stmt, index: 11, value: routine.id.uuidString)
+        try stepDone(stmt)
+        if sqlite3_changes(box.db) == 0 {
+            throw HelmDatabaseError.notFound("Routine \(routine.id.uuidString)")
+        }
+    }
+
+    public func deleteRoutine(id: UUID) throws {
+        let stmt = try prepare("DELETE FROM project_routines WHERE id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: id.uuidString)
+        try stepDone(stmt)
+        if sqlite3_changes(box.db) == 0 {
+            throw HelmDatabaseError.notFound("Routine \(id.uuidString)")
+        }
+    }
+
+    public func fetchRoutine(id: UUID) throws -> ProjectRoutine? {
+        let sql = """
+        SELECT id, project_id, title, prompt, target_agent_ids_json, schedule_json,
+               is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
+               created_at, updated_at
+        FROM project_routines WHERE id = ?;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: id.uuidString)
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return nil }
+        guard rc == SQLITE_ROW else {
+            throw HelmDatabaseError.stepFailed(code: rc, message: lastErrorMessage())
+        }
+        return try decodeRoutineRow(stmt)
+    }
+
+    public func listRoutines(projectID: UUID) throws -> [ProjectRoutine] {
+        let sql = """
+        SELECT id, project_id, title, prompt, target_agent_ids_json, schedule_json,
+               is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
+               created_at, updated_at
+        FROM project_routines WHERE project_id = ? ORDER BY created_at ASC;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: projectID.uuidString)
+        var out: [ProjectRoutine] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else {
+                throw HelmDatabaseError.stepFailed(code: rc, message: lastErrorMessage())
+            }
+            out.append(try decodeRoutineRow(stmt))
+        }
+        return out
+    }
+
+    public func insertRoutineRun(_ run: RoutineRunRecord) throws {
+        let sql = """
+        INSERT INTO routine_runs (
+            id, routine_id, project_id, started_at, completed_at, status, summary, receipt_relative_path
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: run.id.uuidString)
+        try bindText(stmt, index: 2, value: run.routineID.uuidString)
+        try bindText(stmt, index: 3, value: run.projectID.uuidString)
+        try bindDouble(stmt, index: 4, value: run.startedAt.timeIntervalSince1970)
+        try bindOptionalDouble(stmt, index: 5, value: run.completedAt?.timeIntervalSince1970)
+        try bindText(stmt, index: 6, value: run.status)
+        try bindText(stmt, index: 7, value: run.summary)
+        try bindOptionalText(stmt, index: 8, value: run.receiptRelativePath)
+        try stepDone(stmt)
+    }
+
+    public func updateRoutineRun(_ run: RoutineRunRecord) throws {
+        let sql = """
+        UPDATE routine_runs SET completed_at = ?, status = ?, summary = ?, receipt_relative_path = ?
+        WHERE id = ?;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        try bindOptionalDouble(stmt, index: 1, value: run.completedAt?.timeIntervalSince1970)
+        try bindText(stmt, index: 2, value: run.status)
+        try bindText(stmt, index: 3, value: run.summary)
+        try bindOptionalText(stmt, index: 4, value: run.receiptRelativePath)
+        try bindText(stmt, index: 5, value: run.id.uuidString)
+        try stepDone(stmt)
+        if sqlite3_changes(box.db) == 0 {
+            throw HelmDatabaseError.notFound("Routine run \(run.id.uuidString)")
+        }
+    }
+
+    public func listRoutineRuns(routineID: UUID, limit: Int = 20) throws -> [RoutineRunRecord] {
+        let sql = """
+        SELECT id, routine_id, project_id, started_at, completed_at, status, summary, receipt_relative_path
+        FROM routine_runs WHERE routine_id = ? ORDER BY started_at DESC LIMIT ?;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: routineID.uuidString)
+        try bindInt(stmt, index: 2, value: max(0, limit))
+        var out: [RoutineRunRecord] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else {
+                throw HelmDatabaseError.stepFailed(code: rc, message: lastErrorMessage())
+            }
+            out.append(try decodeRoutineRunRow(stmt))
+        }
+        return out
+    }
+
+    private func decodeRoutineRow(_ stmt: OpaquePointer) throws -> ProjectRoutine {
+        guard
+            let idStr = columnText(stmt, index: 0), let id = UUID(uuidString: idStr),
+            let projStr = columnText(stmt, index: 1), let projectID = UUID(uuidString: projStr),
+            let title = columnText(stmt, index: 2),
+            let prompt = columnText(stmt, index: 3),
+            let targetsJSON = columnText(stmt, index: 4),
+            let scheduleJSON = columnText(stmt, index: 5)
+        else {
+            throw HelmDatabaseError.invalidData("Malformed project_routines row")
+        }
+        return ProjectRoutine(
+            id: id,
+            projectID: projectID,
+            title: title,
+            prompt: prompt,
+            targetAgentIDs: try decodeJSONString([UUID].self, from: targetsJSON),
+            schedule: try decodeJSONString(RoutineScheduleKind.self, from: scheduleJSON),
+            isEnabled: sqlite3_column_int64(stmt, 6) != 0,
+            lastRunAt: columnOptionalDouble(stmt, index: 7).map(Date.init(timeIntervalSince1970:)),
+            nextRunAt: columnOptionalDouble(stmt, index: 8).map(Date.init(timeIntervalSince1970:)),
+            lastRunStatus: columnText(stmt, index: 9),
+            lastRunSummary: columnText(stmt, index: 10),
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 11)),
+            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 12))
+        )
+    }
+
+    private func decodeRoutineRunRow(_ stmt: OpaquePointer) throws -> RoutineRunRecord {
+        guard
+            let idStr = columnText(stmt, index: 0), let id = UUID(uuidString: idStr),
+            let routineStr = columnText(stmt, index: 1), let routineID = UUID(uuidString: routineStr),
+            let projStr = columnText(stmt, index: 2), let projectID = UUID(uuidString: projStr),
+            let status = columnText(stmt, index: 5),
+            let summary = columnText(stmt, index: 6)
+        else {
+            throw HelmDatabaseError.invalidData("Malformed routine_runs row")
+        }
+        return RoutineRunRecord(
+            id: id,
+            routineID: routineID,
+            projectID: projectID,
+            startedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3)),
+            completedAt: columnOptionalDouble(stmt, index: 4).map(Date.init(timeIntervalSince1970:)),
+            status: status,
+            summary: summary,
+            receiptRelativePath: columnText(stmt, index: 7)
         )
     }
 }

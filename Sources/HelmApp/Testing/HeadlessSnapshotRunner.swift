@@ -128,6 +128,26 @@ public enum HeadlessSnapshotRunner {
             routinesStore.showProjectCanvas(.routines)
             await routinesStore.refreshRoutines(projectID: proj1ID)
 
+            let exceptionDrawerStore = try await buildSeededStore(withException: true, reduceMotion: reduceMotion)
+            let stallAlert = ExceptionAlert(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000502")!,
+                projectID: proj1ID,
+                taskID: task3ID,
+                agentID: agentBrowserID,
+                kind: .stall,
+                severity: .critical,
+                title: "Agent Step Timed Out",
+                summary: "Agent 'Lookout' exceeded step timeout (600s) while reading the staging health dashboard.",
+                diagnosticSummary: "Agent 'Lookout' exceeded step timeout (600s) on 'Read staging health dashboard via Vision OCR' while running browser_act under Workspace Direct.",
+                suggestedOptions: ["retry", "redirect", "abort"],
+                dedupKey: "demo-stall-002",
+                status: .open,
+                createdAt: fixedEpoch.addingTimeInterval(65)
+            )
+            _ = try await exceptionDrawerStore.controlPlane.database.upsertOpenException(stallAlert)
+            await exceptionDrawerStore.refreshProjectDetails(projectID: proj1ID, notifyExceptions: false)
+            exceptionDrawerStore.showExceptionsDrawer = true
+
             let standard = CGSize(width: 1280, height: 800)
             let minimum = CGSize(width: 980, height: 640)
             let extras: [(filename: String, store: HelmWorkspaceStore, isDark: Bool, size: CGSize)] = [
@@ -141,6 +161,9 @@ public enum HeadlessSnapshotRunner {
                 ("helm_light_large_text\(suffix).png", largeTextStore, false, standard),
                 ("helm_dark_routines\(suffix).png", routinesStore, true, standard),
                 ("helm_light_routines\(suffix).png", routinesStore, false, standard),
+                ("helm_dark_exception_drawer\(suffix).png", exceptionDrawerStore, true, standard),
+                ("helm_light_exception_drawer\(suffix).png", exceptionDrawerStore, false, standard),
+                ("helm_dark_compact_exception_drawer\(suffix).png", exceptionDrawerStore, true, minimum),
             ]
             for extra in extras {
                 let view = HarborWorkspaceColumnsView(store: extra.store)

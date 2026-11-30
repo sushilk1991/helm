@@ -207,4 +207,84 @@ struct Phase1DesignTests {
         )
         #expect(ProjectCanvasView.requiredAuthProvider(for: nonAuthProviderFailure, backend: .codexCLI) == nil)
     }
+
+    @Test("Exception drawer state resets on project switch and selects a single clear primary action")
+    @MainActor
+    func exceptionDrawerAndPrimaryActionHierarchy() async throws {
+        let projectID = UUID()
+
+        let stallAlert = ExceptionAlert(
+            projectID: projectID,
+            kind: .stall,
+            severity: .critical,
+            title: "Agent Step Timed Out",
+            summary: "Timed out after 600s",
+            suggestedOptions: ["retry", "redirect", "abort"],
+            dedupKey: "stall:1"
+        )
+        #expect(ExceptionBannerView.primaryActionKind(for: stallAlert, requiredAuthProvider: nil) == .retry)
+
+        let approvalAlert = ExceptionAlert(
+            projectID: projectID,
+            kind: .humanDecision,
+            severity: .attention,
+            title: "Approve migration",
+            summary: "Ready to run schema migration",
+            suggestedOptions: ["approve", "redirect", "abort"],
+            dedupKey: "decision:1"
+        )
+        #expect(ExceptionBannerView.primaryActionKind(for: approvalAlert, requiredAuthProvider: nil) == .approve)
+
+        let authAlert = ExceptionAlert(
+            projectID: projectID,
+            kind: .providerFailure,
+            severity: .critical,
+            title: "CLI Sign-In Required",
+            summary: "Claude CLI not logged in (401)",
+            suggestedOptions: ["retry", "redirect", "abort"],
+            dedupKey: "auth:1"
+        )
+        #expect(ExceptionBannerView.primaryActionKind(for: authAlert, requiredAuthProvider: .claude) == .signIn)
+
+        let driftRedirectFirst = ExceptionAlert(
+            projectID: projectID,
+            kind: .drift,
+            severity: .attention,
+            title: "Boundary Drift: Out-of-Workspace Write Blocked",
+            summary: "Redirect Forge to keep files inside project.",
+            suggestedOptions: ["redirect", "retry", "abort"],
+            dedupKey: "drift:redirect-first"
+        )
+        #expect(ExceptionBannerView.primaryActionKind(for: driftRedirectFirst, requiredAuthProvider: nil) == .redirect)
+
+        let driftOnlyRedirect = ExceptionAlert(
+            projectID: projectID,
+            kind: .drift,
+            severity: .critical,
+            title: "Unauthorized Capability Request",
+            summary: "Blocked write",
+            suggestedOptions: ["redirect", "abort"],
+            dedupKey: "drift:2"
+        )
+        #expect(ExceptionBannerView.primaryActionKind(for: driftOnlyRedirect, requiredAuthProvider: nil) == .redirect)
+
+        let store = try makeStore()
+        let ws1 = FileManager.default.temporaryDirectory.appendingPathComponent("HelmDrawer1_\(UUID().uuidString)")
+        let ws2 = FileManager.default.temporaryDirectory.appendingPathComponent("HelmDrawer2_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: ws1, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: ws2, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: ws1)
+            try? FileManager.default.removeItem(at: ws2)
+            store.stopPollingForTermination()
+        }
+
+        try await store.createProject(name: "P1", goal: "Test drawer", workspaceRoot: ws1)
+        let firstID = try #require(store.selectedProjectID)
+        try await store.createProject(name: "P2", goal: "Test switch", workspaceRoot: ws2)
+        store.showExceptionsDrawer = true
+        #expect(store.showExceptionsDrawer)
+        store.selectProject(firstID)
+        #expect(!store.showExceptionsDrawer)
+    }
 }

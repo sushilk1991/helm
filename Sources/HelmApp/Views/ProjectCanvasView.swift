@@ -8,6 +8,7 @@ public struct ProjectCanvasView: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.helmReduceMotion) private var forcedReduceMotion
     @Environment(\.helmTextScale) private var textScale
+    @Environment(\.colorScheme) private var colorScheme
 
     private struct Conversation: Hashable {
         let projectID: UUID
@@ -17,7 +18,6 @@ public struct ProjectCanvasView: View {
     @State private var composerDrafts: [Conversation: String] = [:]
     @State private var expandedWorkTaskIDs: Set<UUID> = []
     @State private var isLiveWorkExpanded: Bool = false
-    @State private var isShowingExceptions = false
     @State private var dismissedExceptionIDs: Set<UUID> = []
     @State private var saveAsRoutineSeed: RoutineEditorSeed?
 
@@ -44,7 +44,7 @@ public struct ProjectCanvasView: View {
                     }
 
                     let visibleExceptions = store.selectedProjectOpenExceptions.filter { !dismissedExceptionIDs.contains($0.id) }
-                    if let firstAlert = visibleExceptions.first {
+                    if let firstAlert = visibleExceptions.first, !store.showExceptionsDrawer {
                         compactExceptionNotice(alert: firstAlert, extraCount: visibleExceptions.count - 1)
                     }
 
@@ -69,6 +69,18 @@ public struct ProjectCanvasView: View {
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 .background(HelmSurface.canvas)
+                .accessibilityHidden(store.showExceptionsDrawer)
+                .overlay {
+                    if store.showExceptionsDrawer {
+                        exceptionsOverlayDrawer(project: project)
+                    }
+                }
+                .animation(effectiveReduceMotion ? nil : .easeOut(duration: 0.2), value: store.showExceptionsDrawer)
+                .onChange(of: store.selectedProjectOpenExceptions.count) { _, newCount in
+                    if newCount == 0 && store.showExceptionsDrawer {
+                        store.showExceptionsDrawer = false
+                    }
+                }
                 .sheet(item: $saveAsRoutineSeed) { seed in
                     RoutineEditorSheet(store: store, projectID: project.id, seed: seed)
                         .environment(\.helmTextScale, textScale)
@@ -174,10 +186,7 @@ public struct ProjectCanvasView: View {
             if visibleAlerts.isEmpty && !allOpenAlerts.isEmpty {
                 Button {
                     dismissedExceptionIDs.removeAll()
-                    Task { @MainActor in
-                        await Task.yield()
-                        isShowingExceptions = true
-                    }
+                    openExceptionsDrawer()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -189,7 +198,7 @@ public struct ProjectCanvasView: View {
                     .fixedSize()
                 }
                 .buttonStyle(HelmSecondaryButtonStyle())
-                .help("Show open alerts requiring review")
+                .help("Open alerts review panel")
             }
 
             // Stop (only while running) — Tasks / Memory / Routines live in the sidebar.
@@ -378,9 +387,15 @@ public struct ProjectCanvasView: View {
                         .foregroundStyle(HelmInk.primary)
                         .lineLimit(1)
                     if extraCount > 0 {
-                        Text("+\(extraCount)")
-                            .font(HelmType.meta(textScale, weight: .semibold))
-                            .foregroundStyle(HelmSemantic.attention)
+                        Button {
+                            openExceptionsDrawer()
+                        } label: {
+                            Text("+\(extraCount)")
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                                .foregroundStyle(HelmSemantic.attention)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Review all \(extraCount + 1) open alerts")
                     }
                 }
                 Text(alert.summary)
@@ -399,20 +414,14 @@ public struct ProjectCanvasView: View {
                 .buttonStyle(HelmPrimaryButtonStyle())
 
                 Button("Review…") {
-                    isShowingExceptions = true
+                    openExceptionsDrawer()
                 }
                 .buttonStyle(HelmSecondaryButtonStyle())
-                .popover(isPresented: $isShowingExceptions, arrowEdge: .bottom) {
-                    exceptionReviewPopoverContent(extraCount: extraCount)
-                }
             } else {
                 Button("Review…") {
-                    isShowingExceptions = true
+                    openExceptionsDrawer()
                 }
                 .buttonStyle(HelmPrimaryButtonStyle())
-                .popover(isPresented: $isShowingExceptions, arrowEdge: .bottom) {
-                    exceptionReviewPopoverContent(extraCount: extraCount)
-                }
             }
 
             Button {
@@ -435,28 +444,152 @@ public struct ProjectCanvasView: View {
         }
     }
 
-    private func exceptionReviewPopoverContent(extraCount: Int) -> some View {
-        ScrollView {
-            VStack(spacing: 10) {
-                ForEach(store.selectedProjectOpenExceptions) { openAlert in
-                    ExceptionBannerView(
-                        alert: openAlert,
-                        offendingAgent: store.selectedProjectAgents.first { $0.id == openAlert.agentID },
-                        onResolve: { resolution in
-                            isShowingExceptions = false
-                            dismissedExceptionIDs.remove(openAlert.id)
-                            Task { await store.resolveException(openAlert, resolution: resolution) }
-                        },
-                        onInspectAgent: { agentID in
-                            isShowingExceptions = false
-                            store.inspectAgent(agentID)
+    private func openExceptionsDrawer() {
+        store.showExceptionsDrawer = true
+    }
+
+    private func closeExceptionsDrawer() {
+        store.showExceptionsDrawer = false
+    }
+
+    /// Right-hand slide-over overlay panel contained inside the workspace canvas — replaces
+    /// the floating macOS popover that overflowed the window edge.
+    private func exceptionsOverlayDrawer(project: Project) -> some View {
+        let openAlerts = store.selectedProjectOpenExceptions
+        return GeometryReader { geo in
+            let panelWidth = min(440, max(350, geo.size.width * 0.46))
+
+            ZStack(alignment: .trailing) {
+                Color.black
+                    .opacity(colorScheme == .dark ? 0.38 : 0.16)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        closeExceptionsDrawer()
+                    }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("Dismiss Needs Review panel")
+
+                VStack(spacing: 0) {
+                    // Pinned Drawer Header
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(HelmType.label(textScale, weight: .semibold))
+                            .foregroundStyle(HelmSemantic.attention)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 7) {
+                                Text("Needs Review")
+                                    .font(HelmType.heading(textScale))
+                                    .foregroundStyle(HelmInk.primary)
+                                if !openAlerts.isEmpty {
+                                    Text("\(openAlerts.count)")
+                                        .font(HelmType.meta(textScale, weight: .semibold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(HelmSemantic.attention)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(HelmSemantic.attentionSoft, in: Capsule())
+                                }
+                            }
+                            Text(project.name)
+                                .font(HelmType.meta(textScale))
+                                .foregroundStyle(HelmInk.secondary)
+                                .lineLimit(1)
+                                .help(project.name)
                         }
-                    )
+
+                        Spacer(minLength: 8)
+
+                        Button {
+                            closeExceptionsDrawer()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                                .foregroundStyle(HelmInk.secondary)
+                                .frame(width: 28, height: 28)
+                                .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                                        .strokeBorder(HelmSurface.line, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut(.escape, modifiers: [])
+                        .accessibilityLabel("Close Needs Review panel")
+                        .help("Close (Esc)")
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .background(HelmSurface.sidebar)
+
+                    Divider().overlay(HelmSurface.line)
+
+                    if openAlerts.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 28))
+                                .foregroundStyle(HelmSemantic.steady)
+                            Text("All clear")
+                                .font(HelmType.heading(textScale))
+                                .foregroundStyle(HelmInk.primary)
+                            Text("No alerts are waiting for your review.")
+                                .font(HelmType.meta(textScale))
+                                .foregroundStyle(HelmInk.secondary)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(24)
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 12) {
+                                ForEach(openAlerts) { openAlert in
+                                    let offendingAgent = store.selectedProjectAgents.first { $0.id == openAlert.agentID }
+                                    let alertBackend = offendingAgent?.backend ?? store.defaultBackend
+                                    let requiredAuth = Self.requiredAuthProvider(for: openAlert, backend: alertBackend)
+
+                                    ExceptionBannerView(
+                                        alert: openAlert,
+                                        offendingAgent: offendingAgent,
+                                        requiredAuthProvider: requiredAuth,
+                                        onResolve: { resolution in
+                                            dismissedExceptionIDs.remove(openAlert.id)
+                                            Task {
+                                                await store.resolveException(openAlert, resolution: resolution)
+                                            }
+                                        },
+                                        onInspectAgent: { agentID in
+                                            closeExceptionsDrawer()
+                                            store.inspectAgent(agentID)
+                                        },
+                                        onSignIn: { authProvider in
+                                            closeExceptionsDrawer()
+                                            store.openSettingsToAuth(highlighting: authProvider)
+                                        }
+                                    )
+                                }
+                            }
+                            .padding(16)
+                        }
+                    }
                 }
+                .frame(width: panelWidth)
+                .frame(maxHeight: .infinity)
+                .background(HelmSurface.sidebar)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(HelmSurface.lineStrong)
+                        .frame(width: 1)
+                }
+                .shadow(
+                    color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.14),
+                    radius: 24,
+                    x: -8,
+                    y: 0
+                )
+                .transition(effectiveReduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
             }
-            .padding(14)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
-        .frame(width: 480, height: extraCount == 0 ? 240 : 420)
     }
 
     private func compactBannerStrip(message: String, isError: Bool, onDismiss: @escaping () -> Void) -> some View {

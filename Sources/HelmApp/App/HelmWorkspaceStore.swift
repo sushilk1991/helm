@@ -152,6 +152,7 @@ public final class HelmWorkspaceStore {
     public var inspectorTab: InspectorTab = .agent
     public var canvasMode: ProjectCanvasMode = .chat
     public var showAgentConfigSheet: Bool = false
+    public var showExceptionsDrawer: Bool = false
     public var textScale: Double = 1.0 {
         didSet {
             let clamped = Self.clampTextScale(textScale)
@@ -890,6 +891,7 @@ public final class HelmWorkspaceStore {
             selectedAgentID = selectedProjectAgents.first?.id
         }
         selectedTaskID = nil
+        showExceptionsDrawer = false
         settleHelmCounter += 1
         Task {
             await refreshProjectDetails(projectID: id, notifyExceptions: false)

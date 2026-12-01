@@ -55,6 +55,20 @@ public enum HelmCLIRunner {
         }
 
         let tail = Array(rest.dropFirst())
+        // Security gate: scoped agent sessions (HELM_SESSION_TOKEN present) must NEVER
+        // be able to approve their own human holds or alter project trust policy.
+        let isScopedAgentCaller = !(environment["HELM_SESSION_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if isScopedAgentCaller {
+            if (group == "exceptions" && tail.first == "resolve")
+                || (group == "project" && tail.first == "update-trust") {
+                return CLIExecutionOutput(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: encodeErrorJSON("Forbidden: scoped agent sessions cannot approve human holds or modify project trust policy.")
+                )
+            }
+        }
+
         switch group {
         case "project":
             return try await handleProject(args: tail, dbPath: dbPath)

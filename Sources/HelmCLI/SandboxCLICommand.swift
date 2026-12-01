@@ -37,15 +37,15 @@ enum SandboxCLICommand {
             let preferredMode: IsolationMode?
             if let modeRaw = flags.values["mode"] {
                 switch modeRaw.lowercased() {
-                case "vm", "virtualizationvm":
-                    preferredMode = .virtualizationVM
+                case "native", "hostnative", "host":
+                    preferredMode = .hostNative
                 case "seatbelt", "seatbeltsandbox":
                     preferredMode = .seatbeltSandbox
                 default:
                     return CLIExecutionOutput(
                         exitCode: 2,
                         stdout: "",
-                        stderr: encodeErrorJSON("Invalid --mode '\(modeRaw)'. Expected vm|seatbelt.")
+                        stderr: encodeErrorJSON("Invalid --mode '\(modeRaw)'. Expected native|seatbelt.")
                     )
                 }
             } else {

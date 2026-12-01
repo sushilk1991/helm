@@ -107,6 +107,9 @@ public actor HelmDatabase {
                     if lockedVersion < 5 {
                         try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV5SQL)
                     }
+                    if lockedVersion < 6 {
+                        try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV6SQL)
+                    }
                     try Self.execRaw(on: opened, sql: "PRAGMA user_version = \(HelmDatabaseSchema.currentVersion);")
                 }
                 try Self.execRaw(on: opened, sql: "COMMIT;")
@@ -1523,7 +1526,9 @@ public actor HelmDatabase {
         return nil
     }
 
-    private func prepare(_ sql: String) throws -> OpaquePointer {
+    internal var dbHandle: OpaquePointer { box.db }
+
+    internal func prepare(_ sql: String) throws -> OpaquePointer {
         var stmt: OpaquePointer?
         let rc = sqlite3_prepare_v2(box.db, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK, let prepared = stmt else {
@@ -1532,7 +1537,7 @@ public actor HelmDatabase {
         return prepared
     }
 
-    private func stepDone(_ stmt: OpaquePointer) throws {
+    internal func stepDone(_ stmt: OpaquePointer) throws {
         let rc = sqlite3_step(stmt)
         if rc == SQLITE_DONE { return }
         if rc == SQLITE_CONSTRAINT {
@@ -1541,7 +1546,7 @@ public actor HelmDatabase {
         throw HelmDatabaseError.stepFailed(code: rc, message: lastErrorMessage())
     }
 
-    private func bindText(_ stmt: OpaquePointer, index: Int32, value: String) throws {
+    internal func bindText(_ stmt: OpaquePointer, index: Int32, value: String) throws {
         let rc = value.withCString { cStr in
             sqlite3_bind_text(stmt, index, cStr, -1, sqliteTransient)
         }
@@ -1550,7 +1555,7 @@ public actor HelmDatabase {
         }
     }
 
-    private func bindOptionalText(_ stmt: OpaquePointer, index: Int32, value: String?) throws {
+    internal func bindOptionalText(_ stmt: OpaquePointer, index: Int32, value: String?) throws {
         if let value {
             try bindText(stmt, index: index, value: value)
         } else {
@@ -1561,28 +1566,28 @@ public actor HelmDatabase {
         }
     }
 
-    private func bindInt(_ stmt: OpaquePointer, index: Int32, value: Int) throws {
+    internal func bindInt(_ stmt: OpaquePointer, index: Int32, value: Int) throws {
         let rc = sqlite3_bind_int64(stmt, index, Int64(value))
         guard rc == SQLITE_OK else {
             throw HelmDatabaseError.bindFailed(code: rc, message: lastErrorMessage())
         }
     }
 
-    private func bindInt64(_ stmt: OpaquePointer, index: Int32, value: Int64) throws {
+    internal func bindInt64(_ stmt: OpaquePointer, index: Int32, value: Int64) throws {
         let rc = sqlite3_bind_int64(stmt, index, value)
         guard rc == SQLITE_OK else {
             throw HelmDatabaseError.bindFailed(code: rc, message: lastErrorMessage())
         }
     }
 
-    private func bindDouble(_ stmt: OpaquePointer, index: Int32, value: Double) throws {
+    internal func bindDouble(_ stmt: OpaquePointer, index: Int32, value: Double) throws {
         let rc = sqlite3_bind_double(stmt, index, value)
         guard rc == SQLITE_OK else {
             throw HelmDatabaseError.bindFailed(code: rc, message: lastErrorMessage())
         }
     }
 
-    private func bindOptionalDouble(_ stmt: OpaquePointer, index: Int32, value: Double?) throws {
+    internal func bindOptionalDouble(_ stmt: OpaquePointer, index: Int32, value: Double?) throws {
         if let value {
             try bindDouble(stmt, index: index, value: value)
         } else {
@@ -1593,7 +1598,7 @@ public actor HelmDatabase {
         }
     }
 
-    private func columnText(_ stmt: OpaquePointer, index: Int32) -> String? {
+    internal func columnText(_ stmt: OpaquePointer, index: Int32) -> String? {
         guard sqlite3_column_type(stmt, index) != SQLITE_NULL,
               let cStr = sqlite3_column_text(stmt, index) else {
             return nil
@@ -1601,16 +1606,16 @@ public actor HelmDatabase {
         return String(cString: cStr)
     }
 
-    private func columnOptionalDouble(_ stmt: OpaquePointer, index: Int32) -> Double? {
+    internal func columnOptionalDouble(_ stmt: OpaquePointer, index: Int32) -> Double? {
         guard sqlite3_column_type(stmt, index) != SQLITE_NULL else { return nil }
         return sqlite3_column_double(stmt, index)
     }
 
-    private func lastErrorMessage() -> String {
+    internal func lastErrorMessage() -> String {
         String(cString: sqlite3_errmsg(box.db))
     }
 
-    private func encodeJSONString<T: Encodable>(_ value: T) throws -> String {
+    internal func encodeJSONString<T: Encodable>(_ value: T) throws -> String {
         let data = try encoder.encode(value)
         guard let str = String(data: data, encoding: .utf8) else {
             throw HelmDatabaseError.invalidData("Failed to encode UTF-8 JSON")
@@ -1618,7 +1623,7 @@ public actor HelmDatabase {
         return str
     }
 
-    private func decodeJSONString<T: Decodable>(_ type: T.Type, from str: String) throws -> T {
+    internal func decodeJSONString<T: Decodable>(_ type: T.Type, from str: String) throws -> T {
         guard let data = str.data(using: .utf8) else {
             throw HelmDatabaseError.invalidData("Invalid UTF-8 JSON")
         }
@@ -1954,8 +1959,8 @@ public actor HelmDatabase {
         INSERT INTO project_routines (
             id, project_id, title, prompt, target_agent_ids_json, schedule_json,
             is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
-            created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -1972,6 +1977,10 @@ public actor HelmDatabase {
         try bindOptionalText(stmt, index: 11, value: routine.lastRunSummary)
         try bindDouble(stmt, index: 12, value: routine.createdAt.timeIntervalSince1970)
         try bindDouble(stmt, index: 13, value: routine.updatedAt.timeIntervalSince1970)
+        try bindOptionalText(stmt, index: 14, value: routine.targetMachineID?.uuidString)
+        try bindText(stmt, index: 15, value: routine.triggerKind.rawValue)
+        try bindOptionalText(stmt, index: 16, value: routine.webhookToken)
+        try bindInt(stmt, index: 17, value: routine.isBot ? 1 : 0)
         try stepDone(stmt)
     }
 
@@ -1980,7 +1989,8 @@ public actor HelmDatabase {
         UPDATE project_routines SET
             title = ?, prompt = ?, target_agent_ids_json = ?, schedule_json = ?,
             is_enabled = ?, last_run_at = ?, next_run_at = ?, last_run_status = ?,
-            last_run_summary = ?, updated_at = ?
+            last_run_summary = ?, updated_at = ?, target_machine_id = ?,
+            trigger_kind = ?, webhook_token = ?, is_bot = ?
         WHERE id = ?;
         """
         let stmt = try prepare(sql)
@@ -1995,7 +2005,11 @@ public actor HelmDatabase {
         try bindOptionalText(stmt, index: 8, value: routine.lastRunStatus)
         try bindOptionalText(stmt, index: 9, value: routine.lastRunSummary)
         try bindDouble(stmt, index: 10, value: routine.updatedAt.timeIntervalSince1970)
-        try bindText(stmt, index: 11, value: routine.id.uuidString)
+        try bindOptionalText(stmt, index: 11, value: routine.targetMachineID?.uuidString)
+        try bindText(stmt, index: 12, value: routine.triggerKind.rawValue)
+        try bindOptionalText(stmt, index: 13, value: routine.webhookToken)
+        try bindInt(stmt, index: 14, value: routine.isBot ? 1 : 0)
+        try bindText(stmt, index: 15, value: routine.id.uuidString)
         try stepDone(stmt)
         if sqlite3_changes(box.db) == 0 {
             throw HelmDatabaseError.notFound("Routine \(routine.id.uuidString)")
@@ -2016,7 +2030,7 @@ public actor HelmDatabase {
         let sql = """
         SELECT id, project_id, title, prompt, target_agent_ids_json, schedule_json,
                is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
-               created_at, updated_at
+               created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot
         FROM project_routines WHERE id = ?;
         """
         let stmt = try prepare(sql)
@@ -2034,7 +2048,7 @@ public actor HelmDatabase {
         let sql = """
         SELECT id, project_id, title, prompt, target_agent_ids_json, schedule_json,
                is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
-               created_at, updated_at
+               created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot
         FROM project_routines WHERE project_id = ? ORDER BY created_at ASC;
         """
         let stmt = try prepare(sql)
@@ -2127,7 +2141,11 @@ public actor HelmDatabase {
             title: title,
             prompt: prompt,
             targetAgentIDs: try decodeJSONString([UUID].self, from: targetsJSON),
+            targetMachineID: columnText(stmt, index: 13).flatMap(UUID.init(uuidString:)),
             schedule: try decodeJSONString(RoutineScheduleKind.self, from: scheduleJSON),
+            triggerKind: columnText(stmt, index: 14).flatMap(RoutineTriggerKind.init(rawValue:)),
+            webhookToken: columnText(stmt, index: 15),
+            isBot: sqlite3_column_int64(stmt, 16) != 0,
             isEnabled: sqlite3_column_int64(stmt, 6) != 0,
             lastRunAt: columnOptionalDouble(stmt, index: 7).map(Date.init(timeIntervalSince1970:)),
             nextRunAt: columnOptionalDouble(stmt, index: 8).map(Date.init(timeIntervalSince1970:)),

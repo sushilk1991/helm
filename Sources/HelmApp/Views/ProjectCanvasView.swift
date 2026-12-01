@@ -31,7 +31,10 @@ public struct ProjectCanvasView: View {
 
     public var body: some View {
         Group {
-            if let project = store.selectedProject {
+            if store.canvasMode == .machines {
+                MachinesCanvasView(store: store)
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            } else if let project = store.selectedProject {
                 VStack(spacing: 0) {
                     slimHeaderBar(project: project)
 
@@ -46,6 +49,11 @@ public struct ProjectCanvasView: View {
                     let visibleExceptions = store.selectedProjectOpenExceptions.filter { !dismissedExceptionIDs.contains($0.id) }
                     if let firstAlert = visibleExceptions.first, !store.showExceptionsDrawer {
                         compactExceptionNotice(alert: firstAlert, extraCount: visibleExceptions.count - 1)
+                    }
+
+                    if store.showAdvancedActivity {
+                        advancedFleetActivityStrip(project: project)
+                        Divider().overlay(HelmSurface.line)
                     }
 
                     switch store.canvasMode {
@@ -64,6 +72,9 @@ public struct ProjectCanvasView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     case .memory:
                         memoryCanvasView(project: project)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    case .machines:
+                        MachinesCanvasView(store: store)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
@@ -91,6 +102,96 @@ public struct ProjectCanvasView: View {
         }
     }
 
+    // MARK: - Advanced Fleet Activity Strip (Hidden by Default — T3-Style Calm Default)
+
+    private func advancedFleetActivityStrip(project: Project) -> some View {
+        let live = store.activeLiveDispatches.filter { $0.projectID == project.id }.prefix(4)
+        let ledger = store.selectedProjectWorkLedger.suffix(4).reversed()
+        let mail = store.selectedProjectMail.suffix(3).reversed()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label("Fleet Activity & Shared Work Ledger", systemImage: "waveform.path.ecg")
+                    .font(HelmType.label(textScale, weight: .semibold))
+                    .foregroundStyle(HelmInk.primary)
+                Spacer()
+                Button {
+                    store.showProjectCanvas(.machines)
+                } label: {
+                    Label("\(store.onlineMachineCount) Machine\(store.onlineMachineCount == 1 ? "" : "s") Online", systemImage: "network")
+                        .font(HelmType.meta(textScale, weight: .medium))
+                        .foregroundStyle(HelmAccent.primary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if live.isEmpty && ledger.isEmpty && mail.isEmpty {
+                Text("No live sessions or teammate work recorded yet. Send a message in Team Chat or delegate across machines to see live progress here.")
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(HelmInk.muted)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(live)) { item in
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(item.isRunning ? HelmSemantic.steady : HelmInk.muted)
+                                .frame(width: 6, height: 6)
+                            Text(item.machineName)
+                                .font(HelmType.code(textScale))
+                                .foregroundStyle(HelmAccent.primary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(HelmAccent.primarySoft, in: Capsule())
+                            Text(item.agentName)
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                                .foregroundStyle(HelmInk.primary)
+                            Text(item.latestStep)
+                                .font(HelmType.meta(textScale))
+                                .foregroundStyle(HelmInk.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                    }
+
+                    ForEach(Array(ledger)) { entry in
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle")
+                                .font(HelmType.meta(textScale))
+                                .foregroundStyle(HelmSemantic.steady)
+                            Text("\(entry.agentName) · \(entry.machineName)")
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                                .foregroundStyle(HelmInk.primary)
+                            Text(entry.summary)
+                                .font(HelmType.meta(textScale))
+                                .foregroundStyle(HelmInk.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                    }
+
+                    ForEach(Array(mail)) { msg in
+                        HStack(spacing: 8) {
+                            Image(systemName: "envelope")
+                                .font(HelmType.meta(textScale))
+                                .foregroundStyle(HelmAccent.primary)
+                            Text("\(msg.fromAgentName) → \(msg.toAgentName):")
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                                .foregroundStyle(HelmInk.primary)
+                            Text(msg.body)
+                                .font(HelmType.meta(textScale))
+                                .foregroundStyle(HelmInk.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(HelmSurface.well.opacity(0.65))
+    }
+
     // MARK: - Slim 1-Row Header
 
     private func slimHeaderBar(project: Project) -> some View {
@@ -105,12 +206,12 @@ public struct ProjectCanvasView: View {
 
         return HStack(spacing: 10) {
             if store.canvasMode == .routines {
-                Image(systemName: "clock.arrow.circlepath")
+                Image(systemName: "bolt.horizontal.circle")
                     .font(HelmType.label(textScale, weight: .semibold))
                     .foregroundStyle(HelmAccent.primary)
                     .frame(width: 28, height: 28)
                     .background(HelmAccent.primarySoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                Text("Routines")
+                Text("Automations & Bots")
                     .font(.system(size: 15 * textScale, weight: .semibold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
                 Text(project.name)
@@ -217,6 +318,28 @@ public struct ProjectCanvasView: View {
                 .buttonStyle(HelmSecondaryButtonStyle())
                 .help("Pause active autonomous work (⌘.)")
             }
+
+            Button {
+                withAnimation(effectiveReduceMotion ? nil : .easeOut(duration: 0.16)) {
+                    store.showAdvancedActivity.toggle()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: store.showAdvancedActivity ? "waveform.circle.fill" : "waveform.circle")
+                        .font(HelmType.meta(textScale, weight: .semibold))
+                    Text("Advanced")
+                        .font(HelmType.meta(textScale, weight: .medium))
+                }
+                .foregroundStyle(store.showAdvancedActivity ? HelmAccent.primary : HelmInk.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    (store.showAdvancedActivity ? HelmAccent.primarySoft : HelmSurface.well),
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Toggle Advanced view: live machine tasks, shared Work Ledger & agent mailbox")
 
             textSizeMenu
 

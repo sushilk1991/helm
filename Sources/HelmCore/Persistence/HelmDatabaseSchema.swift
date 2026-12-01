@@ -1,7 +1,96 @@
 import Foundation
 
 public enum HelmDatabaseSchema {
-    public static let currentVersion: Int32 = 5
+    public static let currentVersion: Int32 = 6
+
+    public static let migrationV6SQL: String = """
+    ALTER TABLE agents ADD COLUMN preferred_machine_id TEXT;
+    ALTER TABLE project_routines ADD COLUMN target_machine_id TEXT;
+    ALTER TABLE project_routines ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT 'schedule';
+    ALTER TABLE project_routines ADD COLUMN webhook_token TEXT;
+    ALTER TABLE project_routines ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE IF NOT EXISTS provider_threads (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        channel_key TEXT NOT NULL,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        machine_id TEXT,
+        backend_kind TEXT NOT NULL,
+        native_session_id TEXT NOT NULL,
+        last_synced_message_at REAL NOT NULL DEFAULT 0,
+        last_synced_ledger_seq INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (project_id, channel_key, agent_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS work_ledger (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+        agent_name TEXT NOT NULL,
+        machine_id TEXT,
+        machine_name TEXT NOT NULL DEFAULT 'This Mac',
+        task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+        summary TEXT NOT NULL,
+        touched_files_json TEXT NOT NULL DEFAULT '[]',
+        branch_name TEXT,
+        created_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_work_ledger_project_seq
+        ON work_ledger(project_id, seq);
+
+    CREATE TABLE IF NOT EXISTS agent_mailboxes (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        from_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+        from_agent_name TEXT NOT NULL,
+        to_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        to_agent_name TEXT NOT NULL,
+        body TEXT NOT NULL,
+        reply_to_id TEXT,
+        status TEXT NOT NULL DEFAULT 'unread' CHECK (status IN ('unread','delivered','replied')),
+        created_at REAL NOT NULL,
+        delivered_at REAL
+    );
+    CREATE INDEX IF NOT EXISTS idx_mailboxes_target_status
+        ON agent_mailboxes(project_id, to_agent_id, status, created_at);
+
+    CREATE TABLE IF NOT EXISTS dispatch_outbox (
+        id TEXT PRIMARY KEY,
+        dispatch_id TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        machine_id TEXT,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','dispatched','completed','failed','fenced')),
+        attempt INTEGER NOT NULL DEFAULT 1,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_outbox_machine_status
+        ON dispatch_outbox(machine_id, status, created_at);
+
+    CREATE TABLE IF NOT EXISTS machines (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        hostname TEXT NOT NULL,
+        tailscale_ip TEXT,
+        os_name TEXT NOT NULL DEFAULT 'macOS',
+        role TEXT NOT NULL DEFAULT 'remote' CHECK (role IN ('local','remote')),
+        pairing_code TEXT NOT NULL,
+        auth_token TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'pairing' CHECK (status IN ('online','offline','pairing')),
+        capabilities_json TEXT NOT NULL DEFAULT '[]',
+        harnesses_json TEXT NOT NULL DEFAULT '[]',
+        default_workspace_root TEXT,
+        active_task_summary TEXT,
+        last_seen_at REAL,
+        created_at REAL NOT NULL
+    );
+    """
 
     public static let migrationV5SQL: String = """
     ALTER TABLE chat_messages ADD COLUMN mentioned_agent_ids_json TEXT NOT NULL DEFAULT '[]';

@@ -69,7 +69,7 @@ public struct PiCLIProvider: LLMProvider, Sendable {
         }
         args.append(combinedPrompt)
 
-        var processEnv = ProcessInfo.processInfo.environment
+        var processEnv = ProcessRunner.sanitizedEnvironment()
         processEnv["PATH"] = CLIAuthService.augmentedPATH(from: processEnv["PATH"])
         if processEnv["PI_CODING_AGENT_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
            let helmDir = processEnv["HELM_PI_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),

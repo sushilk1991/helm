@@ -9,7 +9,9 @@ struct HelmCLI {
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         let output: CLIExecutionOutput
-        if SandboxCLICommand.handles(arguments: args) {
+        if AgentAndNodeCLICommand.handles(arguments: args) {
+            output = await AgentAndNodeCLICommand.run(arguments: args)
+        } else if SandboxCLICommand.handles(arguments: args) {
             output = await SandboxCLICommand.run(arguments: args)
         } else if BrowserCLICommand.handles(arguments: args) {
             output = await BrowserCLICommand.run(arguments: args)

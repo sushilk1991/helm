@@ -337,7 +337,7 @@ public struct OnboardingFlowView: View {
             HStack(spacing: 12) {
                 readinessChip(
                     ok: true,
-                    label: env.virtualizationAvailable ? "Apple Virtualization Ready" : "Seatbelt Sandbox Ready"
+                    label: "Native Execution & Seatbelt Ready"
                 )
                 readinessChip(
                     ok: env.chromeAvailable,

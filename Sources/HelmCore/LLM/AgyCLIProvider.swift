@@ -65,7 +65,7 @@ public struct AgyCLIProvider: LLMProvider, Sendable {
             args.append(contentsOf: ["--model", model])
         }
 
-        var processEnv = ProcessInfo.processInfo.environment
+        var processEnv = ProcessRunner.sanitizedEnvironment()
         processEnv["PATH"] = CLIAuthService.augmentedPATH(from: processEnv["PATH"])
 
         let output: ProcessOutput

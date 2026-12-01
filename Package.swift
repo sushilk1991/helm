@@ -18,8 +18,7 @@ let package = Package(
         ),
         .target(
             name: "HelmIsolation",
-            dependencies: ["HelmCore"],
-            linkerSettings: [.linkedLibrary("z")]
+            dependencies: ["HelmCore"]
         ),
         .target(
             name: "HelmBrowser",

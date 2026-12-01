@@ -13,14 +13,16 @@ public enum WorkerOutcome: Sendable {
 }
 
 public struct AgentWorkerRunner: Sendable {
-    private let database: HelmDatabase
+    internal let database: HelmDatabase
     private let sharedStateStore: SharedStateStore
     private let providerRegistry: LLMProviderRegistry
     private let sandboxExecutor: (any SandboxExecutor)?
     private let browserService: (any BrowserOCRService)?
     private let stallDetector: StallDetector
     private let driftDetector: DriftDetector
-    private let environment: [String: String]
+    internal let hubServer: HelmHubServer?
+    internal let onLiveStep: (@Sendable (UUID, String, String) -> Void)?
+    internal let environment: [String: String]
 
     public init(
         database: HelmDatabase,
@@ -30,6 +32,8 @@ public struct AgentWorkerRunner: Sendable {
         browserService: (any BrowserOCRService)? = nil,
         stallDetector: StallDetector,
         driftDetector: DriftDetector = DriftDetector(),
+        hubServer: HelmHubServer? = nil,
+        onLiveStep: (@Sendable (UUID, String, String) -> Void)? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         self.database = database
@@ -39,6 +43,8 @@ public struct AgentWorkerRunner: Sendable {
         self.browserService = browserService
         self.stallDetector = stallDetector
         self.driftDetector = driftDetector
+        self.hubServer = hubServer
+        self.onLiveStep = onLiveStep
         self.environment = environment
     }
 
@@ -157,6 +163,24 @@ public struct AgentWorkerRunner: Sendable {
                 title: "LLM Provider Unavailable",
                 summary: error.localizedDescription,
                 options: ["retry", "redirect", "abort"]
+            )
+        }
+
+        // 2c. Native Harness Mode for real CLI agents (Claude Code, Codex, Pi, Agy):
+        // Uses each harness's native tools, persistent session resume (ProviderThread),
+        // delta Work Ledger + Mailbox injection, live streaming, and scoped helmctl tools.
+        let isRealCLIProvider = (provider is ClaudeCLIProvider)
+            || (provider is CodexCLIProvider)
+            || (provider is PiCLIProvider)
+            || (provider is AgyCLIProvider)
+        if NativeHarnessRunner.supportsNativeHarness(agent.backend),
+           isRealCLIProvider,
+           environment["HELM_LEGACY_TOOL_LOOP"] != "1" {
+            return await executeNativeHarnessAttempt(
+                project: project,
+                agent: agent,
+                task: task,
+                onProgress: onProgress
             )
         }
 
@@ -1053,11 +1077,11 @@ public struct AgentWorkerRunner: Sendable {
                             }
                         }
                         // Honest lane routing: Workspace Direct / Trusted run host-native
-                        // (Seatbelt) so macOS paths, git, gh, and swift behave natively.
-                        // Sandboxed keeps VM-preferred routing (nil) with Seatbelt fallback.
+                        // so macOS paths, git, gh, and swift behave natively.
+                        // Sandboxed runs inside macOS Seatbelt confinement.
                         let preferredMode: IsolationMode? = (project.sandboxTrustPolicy == .sandboxed)
-                            ? nil
-                            : .seatbeltSandbox
+                            ? .seatbeltSandbox
+                            : .hostNative
                         let req = ExecutionRequest(
                             projectID: project.id,
                             workspacePath: project.workspaceRoot,

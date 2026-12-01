@@ -1,8 +1,8 @@
 import Foundation
 
 public enum IsolationMode: String, Codable, Sendable {
-    case virtualizationVM   // Primary: Alpine ARM64 VZLinuxBootLoader micro-VM
-    case seatbeltSandbox    // Fallback / macOS-native: /usr/bin/sandbox-exec + /bin/zsh
+    case hostNative         // Primary: direct host execution with full user toolchain & PATH
+    case seatbeltSandbox    // Confinement mode: /usr/bin/sandbox-exec + /bin/zsh
 }
 
 public struct ExecutionRequest: Codable, Sendable, Equatable {

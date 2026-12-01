@@ -8,20 +8,26 @@ public struct RoutineEditorSeed: Identifiable, Sendable {
     public var title: String
     public var prompt: String
     public var targetAgentIDs: [UUID]
+    public var targetMachineID: UUID?
     public var schedule: RoutineScheduleKind
+    public var triggerKind: RoutineTriggerKind
 
     public init(
         existingRoutineID: UUID? = nil,
         title: String = "",
         prompt: String = "",
         targetAgentIDs: [UUID] = [],
-        schedule: RoutineScheduleKind = .daily(hour: 9, minute: 0)
+        targetMachineID: UUID? = nil,
+        schedule: RoutineScheduleKind = .daily(hour: 9, minute: 0),
+        triggerKind: RoutineTriggerKind? = nil
     ) {
         self.existingRoutineID = existingRoutineID
         self.title = title
         self.prompt = prompt
         self.targetAgentIDs = targetAgentIDs
+        self.targetMachineID = targetMachineID
         self.schedule = schedule
+        self.triggerKind = triggerKind ?? (schedule == .manual ? .manual : .schedule)
     }
 
     public init(routine: ProjectRoutine) {
@@ -29,7 +35,9 @@ public struct RoutineEditorSeed: Identifiable, Sendable {
         self.title = routine.title
         self.prompt = routine.prompt
         self.targetAgentIDs = routine.targetAgentIDs
+        self.targetMachineID = routine.targetMachineID
         self.schedule = routine.schedule
+        self.triggerKind = routine.triggerKind
     }
 }
 
@@ -45,6 +53,7 @@ public struct RoutineEditorSheet: View {
         case daily = "Daily"
         case interval = "Every N Hours"
         case weekly = "Weekly"
+        case webhook = "Webhook / Bot"
         case manual = "Manual"
         var id: String { rawValue }
     }
@@ -52,6 +61,7 @@ public struct RoutineEditorSheet: View {
     @State private var title: String = ""
     @State private var prompt: String = ""
     @State private var selectedAgentIDs: Set<UUID> = []
+    @State private var selectedMachineID: UUID? = nil
     @State private var scheduleMode: ScheduleMode = .daily
     @State private var hour: Int = 9
     @State private var minute: Int = 0
@@ -75,6 +85,14 @@ public struct RoutineEditorSheet: View {
         case .daily: return .daily(hour: hour, minute: minute)
         case .interval: return .intervalHours(max(1, intervalHours))
         case .weekly: return .weekly(weekday: weekday, hour: hour, minute: minute)
+        case .webhook, .manual: return .manual
+        }
+    }
+
+    private var resolvedTriggerKind: RoutineTriggerKind {
+        switch scheduleMode {
+        case .daily, .interval, .weekly: return .schedule
+        case .webhook: return .webhook
         case .manual: return .manual
         }
     }
@@ -202,17 +220,35 @@ public struct RoutineEditorSheet: View {
                         case .interval:
                             Stepper("Every \(intervalHours) hour\(intervalHours == 1 ? "" : "s")", value: $intervalHours, in: 1...168)
                                 .font(HelmType.label(textScale, weight: .medium))
+                        case .webhook:
+                            Text("Generates a private Tailscale/local HTTP webhook endpoint with a bearer token so GitHub, Shortcuts, Telegram, or curl can fire this bot anytime.")
+                                .font(HelmType.meta(textScale))
+                                .foregroundStyle(HelmInk.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         case .manual:
                             Text("Runs only when you press Run Now.")
                                 .font(HelmType.meta(textScale))
                                 .foregroundStyle(HelmInk.secondary)
                         }
 
-                        if let next = resolvedSchedule.nextFireDate(after: Date()) {
+                        if resolvedTriggerKind == .schedule, let next = resolvedSchedule.nextFireDate(after: Date()) {
                             Text("Next run: \(next.formatted(date: .abbreviated, time: .shortened))")
                                 .font(HelmType.meta(textScale))
                                 .foregroundStyle(HelmInk.secondary)
                         }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Target Machine")
+                            .font(HelmType.label(textScale, weight: .semibold))
+                            .foregroundStyle(HelmInk.primary)
+                        Picker("Target Machine", selection: $selectedMachineID) {
+                            Text("Auto (Orchestrator decides)").tag(Optional<UUID>.none)
+                            ForEach(store.machines) { machine in
+                                Text("\(machine.name) (\(machine.osName))").tag(Optional(machine.id))
+                            }
+                        }
+                        .labelsHidden()
                     }
 
                     if let saveError {
@@ -277,15 +313,20 @@ public struct RoutineEditorSheet: View {
         title = seed.title
         prompt = seed.prompt
         selectedAgentIDs = Set(seed.targetAgentIDs)
-        switch seed.schedule {
-        case .daily(let h, let m):
-            scheduleMode = .daily; hour = h; minute = m
-        case .intervalHours(let n):
-            scheduleMode = .interval; intervalHours = n
-        case .weekly(let wd, let h, let m):
-            scheduleMode = .weekly; weekday = wd; hour = h; minute = m
-        case .manual:
-            scheduleMode = .manual
+        selectedMachineID = seed.targetMachineID
+        if seed.triggerKind == .webhook {
+            scheduleMode = .webhook
+        } else {
+            switch seed.schedule {
+            case .daily(let h, let m):
+                scheduleMode = .daily; hour = h; minute = m
+            case .intervalHours(let n):
+                scheduleMode = .interval; intervalHours = n
+            case .weekly(let wd, let h, let m):
+                scheduleMode = .weekly; weekday = wd; hour = h; minute = m
+            case .manual:
+                scheduleMode = .manual
+            }
         }
         // When editing, prefer the persisted routine values.
         if let existingID = seed.existingRoutineID,
@@ -293,11 +334,16 @@ public struct RoutineEditorSheet: View {
             title = existing.title
             prompt = existing.prompt
             selectedAgentIDs = Set(existing.targetAgentIDs)
-            switch existing.schedule {
-            case .daily(let h, let m): scheduleMode = .daily; hour = h; minute = m
-            case .intervalHours(let n): scheduleMode = .interval; intervalHours = n
-            case .weekly(let wd, let h, let m): scheduleMode = .weekly; weekday = wd; hour = h; minute = m
-            case .manual: scheduleMode = .manual
+            selectedMachineID = existing.targetMachineID
+            if existing.triggerKind == .webhook {
+                scheduleMode = .webhook
+            } else {
+                switch existing.schedule {
+                case .daily(let h, let m): scheduleMode = .daily; hour = h; minute = m
+                case .intervalHours(let n): scheduleMode = .interval; intervalHours = n
+                case .weekly(let wd, let h, let m): scheduleMode = .weekly; weekday = wd; hour = h; minute = m
+                case .manual: scheduleMode = .manual
+                }
             }
         }
     }
@@ -318,7 +364,13 @@ public struct RoutineEditorSheet: View {
                     existing.title = trimmedTitle
                     existing.prompt = trimmedPrompt
                     existing.targetAgentIDs = agents.map(\.id).filter { selectedAgentIDs.contains($0) }
+                    existing.targetMachineID = selectedMachineID
                     existing.schedule = resolvedSchedule
+                    existing.triggerKind = resolvedTriggerKind
+                    if resolvedTriggerKind == .webhook && (existing.webhookToken?.isEmpty ?? true) {
+                        existing.webhookToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+                    }
+                    existing.isBot = resolvedTriggerKind == .webhook || existing.isBot
                     _ = try await store.updateRoutine(existing)
                 } else {
                     let routine = ProjectRoutine(
@@ -326,7 +378,10 @@ public struct RoutineEditorSheet: View {
                         title: trimmedTitle,
                         prompt: trimmedPrompt,
                         targetAgentIDs: agents.map(\.id).filter { selectedAgentIDs.contains($0) },
+                        targetMachineID: selectedMachineID,
                         schedule: resolvedSchedule,
+                        triggerKind: resolvedTriggerKind,
+                        isBot: resolvedTriggerKind == .webhook,
                         isEnabled: true
                     )
                     _ = try await store.createRoutine(routine)

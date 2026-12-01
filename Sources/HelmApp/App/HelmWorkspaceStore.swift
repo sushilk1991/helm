@@ -29,7 +29,7 @@ public struct LocalEnvironmentStatus: Sendable, Equatable {
             supportsFM = false
         }
         return LocalEnvironmentStatus(
-            virtualizationAvailable: EntitlementChecker.isVirtualizationAvailable(),
+            virtualizationAvailable: false,
             chromeAvailable: chrome,
             claudeCLIAvailable: claude,
             codexCLIAvailable: codex,
@@ -89,12 +89,13 @@ public enum WorkspaceSecondaryTab: String, CaseIterable, Identifiable, Sendable 
     public var id: String { rawValue }
 }
 
-/// Which full-width canvas the main column shows for the selected project.
+/// Which full-width canvas the main column shows for the selected project (or fleet-wide Machines).
 public enum ProjectCanvasMode: String, CaseIterable, Identifiable, Sendable {
     case chat = "Team Chat"
-    case routines = "Routines"
+    case routines = "Automations"
     case tasks = "Tasks"
     case memory = "Memory"
+    case machines = "Machines"
 
     public var id: String { rawValue }
 }
@@ -153,6 +154,10 @@ public final class HelmWorkspaceStore {
     public var canvasMode: ProjectCanvasMode = .chat
     public var showAgentConfigSheet: Bool = false
     public var showExceptionsDrawer: Bool = false
+    /// Off by default so the workspace shows only what needs attention; toggling on reveals
+    /// live cross-machine session steps, shared Work Ledger, and teammate mailbox activity.
+    public var showAdvancedActivity: Bool = false
+    public var isConnectedAsRemoteNode: Bool = false
     public var textScale: Double = 1.0 {
         didSet {
             let clamped = Self.clampTextScale(textScale)
@@ -179,7 +184,7 @@ public final class HelmWorkspaceStore {
     public var agyCLIPath: String = ""
     public var piCLIPath: String = ""
     public var environmentStatus: LocalEnvironmentStatus = LocalEnvironmentStatus(
-        virtualizationAvailable: EntitlementChecker.isVirtualizationAvailable(),
+        virtualizationAvailable: false,
         chromeAvailable: false,
         claudeCLIAvailable: false,
         codexCLIAvailable: false,
@@ -211,7 +216,7 @@ public final class HelmWorkspaceStore {
     public var latestExecutionResultByProject: [UUID: ExecutionResult] = [:]
     public var horizonPingCounterByProject: [UUID: Int] = [:]
 
-    public let virtualizationAvailable: Bool = EntitlementChecker.isVirtualizationAvailable()
+    public let virtualizationAvailable: Bool = false
 
     private var pollingTask: Task<Void, Never>?
     private var routineSchedulerTask: Task<Void, Never>?
@@ -303,6 +308,8 @@ public final class HelmWorkspaceStore {
         case .memory:
             secondaryTab = .memory
             inspectorTab = .activity
+        case .machines:
+            break
         }
     }
 
@@ -736,6 +743,71 @@ public final class HelmWorkspaceStore {
         ensurePollingState()
         startRoutineSchedulerIfNeeded()
         updateManager.startPeriodicChecks()
+        Task {
+            await controlPlane.startHub()
+        }
+    }
+
+    // MARK: - Tailscale Machines & Fleet Helpers
+
+    public var machines: [MachineNode] {
+        controlPlane.machines
+    }
+
+    public var tailscaleStatus: TailscaleStatusSnapshot {
+        controlPlane.tailscaleStatus
+    }
+
+    public var onlineMachineCount: Int {
+        max(1, controlPlane.machines.filter { $0.status == .online }.count)
+    }
+
+    public var selectedProjectWorkLedger: [WorkLedgerEntry] {
+        guard let project = selectedProject else { return [] }
+        return controlPlane.workLedgerByProject[project.id] ?? []
+    }
+
+    public var selectedProjectMail: [AgentMailMessage] {
+        guard let project = selectedProject else { return [] }
+        return controlPlane.mailByProject[project.id] ?? []
+    }
+
+    public var activeLiveDispatches: [LiveDispatchActivity] {
+        controlPlane.liveActivities
+    }
+
+    public func refreshMachinesAndTailscale() async {
+        await controlPlane.refreshTailscaleAndMachines()
+    }
+
+    @discardableResult
+    public func addRemoteMachine(
+        name: String,
+        hostname: String,
+        tailscaleIP: String?,
+        osName: String
+    ) async throws -> MachineNode {
+        try await controlPlane.addRemoteMachine(
+            name: name,
+            hostname: hostname,
+            tailscaleIP: tailscaleIP,
+            osName: osName
+        )
+    }
+
+    public func deleteMachine(id: UUID) async throws {
+        try await controlPlane.deleteMachine(id: id)
+    }
+
+    public func connectThisMacToHub(hubURL: String, pairingCode: String) async throws {
+        let cfg = try await controlPlane.nodeClient.pair(hubURL: hubURL, pairingCode: pairingCode)
+        await controlPlane.nodeClient.startLoop(with: cfg)
+        isConnectedAsRemoteNode = true
+    }
+
+    public func disconnectFromRemoteHub() async {
+        await controlPlane.nodeClient.disconnect()
+        isConnectedAsRemoteNode = false
     }
 
     public func reloadAll() async {

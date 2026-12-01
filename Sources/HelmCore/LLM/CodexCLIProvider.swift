@@ -64,7 +64,7 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
             args.append(contentsOf: ["-m", model])
         }
 
-        var processEnv = ProcessInfo.processInfo.environment
+        var processEnv = ProcessRunner.sanitizedEnvironment()
         processEnv["PATH"] = CLIAuthService.augmentedPATH(from: processEnv["PATH"])
         if processEnv["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
            let helmDir = processEnv["HELM_CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),

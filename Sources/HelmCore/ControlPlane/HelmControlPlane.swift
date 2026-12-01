@@ -26,22 +26,31 @@ public final class HelmControlPlane: Sendable {
         _ controlPlane: HelmControlPlane
     ) async throws -> [ChatMessage]
 
-    public private(set) var projects: [Project] = []
-    public private(set) var openExceptionsByProject: [UUID: [ExceptionAlert]] = [:]
-    public private(set) var agentsByProject: [UUID: [AgentProfile]] = [:]
-    public private(set) var tasksByProject: [UUID: [DelegatedTask]] = [:]
-    public private(set) var chatMessagesByProject: [UUID: [ChatMessage]] = [:]
-    public private(set) var workFeedByProject: [UUID: [AgentWorkEntry]] = [:]
-    public private(set) var routinesByProject: [UUID: [ProjectRoutine]] = [:]
+    public internal(set) var projects: [Project] = []
+    public internal(set) var openExceptionsByProject: [UUID: [ExceptionAlert]] = [:]
+    public internal(set) var agentsByProject: [UUID: [AgentProfile]] = [:]
+    public internal(set) var tasksByProject: [UUID: [DelegatedTask]] = [:]
+    public internal(set) var chatMessagesByProject: [UUID: [ChatMessage]] = [:]
+    public internal(set) var workFeedByProject: [UUID: [AgentWorkEntry]] = [:]
+    public internal(set) var routinesByProject: [UUID: [ProjectRoutine]] = [:]
+    public internal(set) var machines: [MachineNode] = []
+    public internal(set) var tailscaleStatus: TailscaleStatusSnapshot = .unavailable
+    public internal(set) var workLedgerByProject: [UUID: [WorkLedgerEntry]] = [:]
+    public internal(set) var mailByProject: [UUID: [AgentMailMessage]] = [:]
+    public internal(set) var liveActivities: [LiveDispatchActivity] = []
+    public internal(set) var hubRunning: Bool = false
+    public internal(set) var hubPort: UInt16 = HelmHubServer.defaultPort
 
     public var chatDispatchHook: ChatDispatchHook?
 
     public let database: HelmDatabase
     public let sharedStateStore: SharedStateStore
-    private let providerRegistry: LLMProviderRegistry
-    private let sandboxExecutor: (any SandboxExecutor)?
-    private let browserService: (any BrowserOCRService)?
-    private let environment: [String: String]
+    public let hubServer: HelmHubServer
+    public let nodeClient: HelmNodeClient
+    internal let providerRegistry: LLMProviderRegistry
+    internal let sandboxExecutor: (any SandboxExecutor)?
+    internal let browserService: (any BrowserOCRService)?
+    internal let environment: [String: String]
     private var activeRunTasks: [UUID: Task<Void, Never>] = [:]
     private var runGenerationByProject: [UUID: UInt64] = [:]
     private var hasReconciledBoot: Bool = false
@@ -56,6 +65,8 @@ public final class HelmControlPlane: Sendable {
     ) {
         self.database = database
         self.sharedStateStore = SharedStateStore(database: database)
+        self.hubServer = HelmHubServer(database: database)
+        self.nodeClient = HelmNodeClient()
         self.providerRegistry = providerRegistry
         self.sandboxExecutor = sandboxExecutor
         self.browserService = browserService
@@ -436,6 +447,12 @@ public final class HelmControlPlane: Sendable {
             providerRegistry: providerRegistry,
             sandboxExecutor: sandboxExecutor,
             browserService: browserService,
+            hubServer: hubServer,
+            onLiveStep: { [weak self] dispatchID, machineName, step in
+                Task { @MainActor in
+                    self?.recordLiveStep(dispatchID: dispatchID, projectID: projectID, machineName: machineName, step: step)
+                }
+            },
             environment: environment
         )
         let report = try await orchestrator.run(maxSteps: maxSteps, simulatedCondition: simulatedCondition)
@@ -505,6 +522,12 @@ public final class HelmControlPlane: Sendable {
                 providerRegistry: controlPlane.providerRegistry,
                 sandboxExecutor: controlPlane.sandboxExecutor,
                 browserService: controlPlane.browserService,
+                hubServer: controlPlane.hubServer,
+                onLiveStep: { [weak controlPlane] dispatchID, machineName, step in
+                    Task { @MainActor in
+                        controlPlane?.recordLiveStep(dispatchID: dispatchID, projectID: project.id, machineName: machineName, step: step)
+                    }
+                },
                 environment: controlPlane.environment
             )
             return try await orchestrator.handleChatMessage(incoming)
@@ -849,7 +872,10 @@ public final class HelmControlPlane: Sendable {
             self.chatMessagesByProject[project.id] = try await database.listChatMessages(projectID: project.id, channel: nil, limit: 200)
             self.workFeedByProject[project.id] = try await database.listAgentWorkEntries(projectID: project.id, agentID: nil, limit: 200)
             self.routinesByProject[project.id] = try await database.listRoutines(projectID: project.id)
+            self.workLedgerByProject[project.id] = try await database.listWorkLedger(projectID: project.id, afterSeq: 0, limit: 60)
+            self.mailByProject[project.id] = try await database.listProjectMail(projectID: project.id, limit: 60)
         }
+        self.machines = try await database.listMachines()
     }
 
     private func reconcileBootIfNeeded() async throws {
@@ -881,6 +907,9 @@ public final class HelmControlPlane: Sendable {
         self.chatMessagesByProject[projectID] = try await database.listChatMessages(projectID: projectID, channel: nil, limit: 200)
         self.workFeedByProject[projectID] = try await database.listAgentWorkEntries(projectID: projectID, agentID: nil, limit: 200)
         self.routinesByProject[projectID] = try await database.listRoutines(projectID: projectID)
+        self.workLedgerByProject[projectID] = try await database.listWorkLedger(projectID: projectID, afterSeq: 0, limit: 60)
+        self.mailByProject[projectID] = try await database.listProjectMail(projectID: projectID, limit: 60)
+        self.machines = try await database.listMachines()
     }
 
     private static func validateAndPrepareWorkspace(_ workspaceRoot: URL) throws {

@@ -160,7 +160,7 @@ struct M1CorePersistenceTests {
         defer { if let verifyDB { sqlite3_close_v2(verifyDB) } }
         let rawVerify = try #require(verifyDB)
         #expect(try queryInt32(rawVerify, sql: "PRAGMA user_version;") == HelmDatabaseSchema.currentVersion)
-        #expect(HelmDatabaseSchema.currentVersion == 5)
+        #expect(HelmDatabaseSchema.currentVersion == 6)
 
         let projectDefaults = try tableDefaultValues(rawVerify, table: "projects")
         let trustDefault = try #require(projectDefaults["sandbox_trust_policy"] ?? nil)

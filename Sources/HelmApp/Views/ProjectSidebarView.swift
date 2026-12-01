@@ -87,8 +87,34 @@ public struct ProjectSidebarView: View {
 
             Divider().overlay(HelmSurface.line)
 
-            // Footer actions + subtle environment & version strip
+            // Footer actions + Machines entry + subtle Tailscale/version strip
             VStack(alignment: .leading, spacing: 10) {
+                Button {
+                    store.showProjectCanvas(.machines)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "network")
+                            .font(HelmType.meta(textScale, weight: .semibold))
+                            .foregroundStyle(store.canvasMode == .machines ? HelmAccent.primary : HelmInk.secondary)
+                            .frame(width: 18)
+                        Text("Machines")
+                            .font(HelmType.label(textScale, weight: store.canvasMode == .machines ? .semibold : .medium))
+                            .foregroundStyle(HelmInk.primary)
+                        Spacer(minLength: 4)
+                        Text("\(store.onlineMachineCount) online")
+                            .font(HelmType.meta(textScale))
+                            .foregroundStyle(HelmSemantic.steady)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                            .fill(store.canvasMode == .machines ? HelmAccent.primarySoft : HelmSurface.well.opacity(0.6))
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Connect & manage Tailscale machines")
+
                 HStack(spacing: 8) {
                     Button {
                         store.showNewProjectSheet = true
@@ -115,7 +141,7 @@ public struct ProjectSidebarView: View {
                     Circle()
                         .fill(HelmSemantic.steady)
                         .frame(width: 6, height: 6)
-                    Text(store.virtualizationAvailable ? "Apple VM Ready" : "Sandbox Ready")
+                    Text(store.tailscaleStatus.available ? "Tailscale Ready" : "Native Hub Ready")
                         .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
                         .lineLimit(1)
@@ -203,8 +229,8 @@ public struct ProjectSidebarView: View {
                     }
 
                     sidebarProjectViewRow(
-                        title: "Routines",
-                        systemImage: "clock.arrow.circlepath",
+                        title: "Automations",
+                        systemImage: "bolt.horizontal.circle",
                         isSelected: store.canvasMode == .routines,
                         badge: (store.routinesByProject[project.id] ?? store.controlPlane.routinesByProject[project.id] ?? []).filter(\.isEnabled).count
                     ) {

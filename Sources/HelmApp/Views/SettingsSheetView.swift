@@ -977,14 +977,12 @@ public struct SettingsSheetView: View {
             // 3 Metric Status Cards
             HStack(spacing: 12) {
                 sandboxMetricCard(
-                    icon: "cpu.fill",
-                    tint: store.virtualizationAvailable ? HelmSemantic.steady : HelmAccent.primary,
-                    title: "ARM64 Micro-VM",
-                    status: store.virtualizationAvailable ? "Virtualization Ready" : "Seatbelt Active",
-                    statusPositive: store.virtualizationAvailable,
-                    detail: store.virtualizationAvailable
-                        ? "Apple Virtualization.framework signed & available"
-                        : "Falling back to native macOS Seatbelt isolation"
+                    icon: "terminal.fill",
+                    tint: HelmSemantic.steady,
+                    title: "Host-Native Execution",
+                    status: "Active",
+                    statusPositive: true,
+                    detail: "Runs native CLIs & toolchains directly; offload heavy jobs to Tailscale machines"
                 )
 
                 sandboxMetricCard(

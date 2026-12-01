@@ -683,7 +683,7 @@ public enum HeadlessSnapshotRunner {
 
         store.latestExecutionResultByProject[proj1ID] = ExecutionResult(
             requestID: UUID(uuidString: "00000000-0000-0000-0000-000000000701")!,
-            modeUsed: .virtualizationVM,
+            modeUsed: .hostNative,
             exitCode: 0,
             stdout: "$ swift test --filter TelemetryTests\nTest Suite 'All tests' passed (62 tests, 0 failures)\nworkspace: /workspace (isolated)",
             stderr: "",

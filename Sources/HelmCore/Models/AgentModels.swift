@@ -307,6 +307,7 @@ public struct AgentProfile: Codable, Sendable, Identifiable, Equatable, Hashable
     public var capabilities: Set<AgentCapability>
     public var backend: LLMBackendKind
     public var modelOverride: String?
+    public var preferredMachineID: UUID?
     public var activityState: AgentActivityState
     public let characterSeed: AgentCharacterSeed
     public let createdAt: Date
@@ -324,6 +325,7 @@ public struct AgentProfile: Codable, Sendable, Identifiable, Equatable, Hashable
         capabilities: Set<AgentCapability> = [.readSharedState, .proposeSharedState],
         backend: LLMBackendKind = .claudeCLI,
         modelOverride: String? = nil,
+        preferredMachineID: UUID? = nil,
         activityState: AgentActivityState = .idle,
         characterSeed: AgentCharacterSeed? = nil,
         createdAt: Date = Date(),
@@ -349,6 +351,7 @@ public struct AgentProfile: Codable, Sendable, Identifiable, Equatable, Hashable
         self.capabilities = capabilities
         self.backend = backend
         self.modelOverride = modelOverride
+        self.preferredMachineID = preferredMachineID
         self.activityState = activityState
         self.characterSeed = characterSeed ?? AgentCharacterSeed(agentID: id, isOrchestrator: role == .orchestrator)
         self.createdAt = createdAt
@@ -377,7 +380,7 @@ public struct AgentProfile: Codable, Sendable, Identifiable, Equatable, Hashable
 
     private enum CodingKeys: String, CodingKey {
         case id, projectID, name, role, goal, personality, personalityNotes, systemPrompt
-        case capabilities, backend, modelOverride, activityState, characterSeed, createdAt, updatedAt
+        case capabilities, backend, modelOverride, preferredMachineID, activityState, characterSeed, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -408,6 +411,7 @@ public struct AgentProfile: Codable, Sendable, Identifiable, Equatable, Hashable
         self.capabilities = try c.decode(Set<AgentCapability>.self, forKey: .capabilities)
         self.backend = try c.decode(LLMBackendKind.self, forKey: .backend)
         self.modelOverride = try c.decodeIfPresent(String.self, forKey: .modelOverride)
+        self.preferredMachineID = try c.decodeIfPresent(UUID.self, forKey: .preferredMachineID)
         self.activityState = try c.decode(AgentActivityState.self, forKey: .activityState)
         self.characterSeed = try c.decodeIfPresent(AgentCharacterSeed.self, forKey: .characterSeed)
             ?? AgentCharacterSeed(agentID: id, isOrchestrator: role == .orchestrator)

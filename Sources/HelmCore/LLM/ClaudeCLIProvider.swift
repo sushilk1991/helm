@@ -58,7 +58,7 @@ public struct ClaudeCLIProvider: LLMProvider, Sendable {
             args.append(contentsOf: ["--model", model])
         }
 
-        var processEnv = ProcessInfo.processInfo.environment
+        var processEnv = ProcessRunner.sanitizedEnvironment()
         processEnv["PATH"] = CLIAuthService.augmentedPATH(from: processEnv["PATH"])
         if processEnv["CLAUDE_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
            let helmDir = processEnv["HELM_CLAUDE_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),

@@ -1,6 +1,6 @@
 # Helm
 
-Helm 0.4.1 is a local-first macOS workspace for chatting with AI agents attached to a project folder. Start in **Team Chat** (`@Agent` or `@all`), select an agent in the sidebar for a private conversation, or schedule recurring **Routines**. Completed work shows inline steps and linked tasks, while holds open in a contained slide-over review panel.
+Helm 0.5.0 is a local-first macOS multi-agent orchestrator for running native AI agent sessions (Claude Code, Codex, Pi) across the machines you own over Tailscale. Start in **Team Chat** (`@Agent` or `@all`), coordinate teammates via a shared **Work Ledger** and persistent **Mailboxes**, create scheduled or webhook-triggered **Automations & Bots**, and connect Macs, Linux boxes, or Windows PCs from the **Machines** view. Default views stay calm and attention-first; toggle **Advanced** anytime to inspect live cross-machine execution.
 
 - **Projects** start with Compass, the coordinating agent. Add specialists from the sidebar or enter a project goal to run work in the background. Holds appear in chat for review.
 - **Settings** has three tabs for CLI accounts, sandbox and VM configuration, and updates. The sidebar also checks for GitHub releases.
@@ -8,7 +8,7 @@ Helm 0.4.1 is a local-first macOS workspace for chatting with AI agents attached
 
 ## Install
 
-Download the latest published Apple Silicon installer from [GitHub Releases](https://github.com/sushilk1991/helm/releases/latest) and drag Helm into Applications. Helm requires macOS 15 or later. Apple Foundation Models requires macOS 26 or later and a supported Mac. The v0.4.1 installer is named `Helm-0.4.1-arm64.dmg`.
+Download the latest published Apple Silicon installer from [GitHub Releases](https://github.com/sushilk1991/helm/releases/latest) and drag Helm into Applications. Helm requires macOS 15 or later. Apple Foundation Models requires macOS 26 or later and a supported Mac. The v0.5.0 installer is named `Helm-0.5.0-arm64.dmg`.
 
 ## Build and test
 

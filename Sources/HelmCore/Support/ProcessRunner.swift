@@ -24,19 +24,40 @@ public enum ProcessRunnerError: Error, Sendable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .launchFailed(let msg): return "Failed to launch process: \(msg)"
-        case .timedOut(let seconds): return "Process timed out after \(seconds)s"
+        case .timedOut(let seconds): return "Process timed out after \(Int(seconds))s"
         }
     }
 }
 
 public enum ProcessRunner {
+    /// Strips Helm's internal API secrets from child CLI environments so agent bash commands cannot read them.
+    public static func sanitizedEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment,
+        extra: [String: String] = [:]
+    ) -> [String: String] {
+        var env = base
+        let sensitivePrefixes = ["HELM_LLM_API_KEY", "HELM_ADMIN_", "HELM_HUB_MASTER_"]
+        for key in Array(env.keys) {
+            if sensitivePrefixes.contains(where: { key.hasPrefix($0) }) {
+                env.removeValue(forKey: key)
+            }
+        }
+        for (k, v) in extra {
+            env[k] = v
+        }
+        return env
+    }
+
     public static func run(
         executableURL: URL,
         arguments: [String],
         currentDirectoryURL: URL? = nil,
         environment: [String: String]? = nil,
         stdinData: Data? = nil,
-        timeoutSeconds: TimeInterval = 60
+        timeoutSeconds: TimeInterval = 60,
+        idleTimeoutSeconds: TimeInterval? = nil,
+        onStdoutChunk: (@Sendable (Data) -> Void)? = nil,
+        onStderrChunk: (@Sendable (Data) -> Void)? = nil
     ) async throws -> ProcessOutput {
         let process = Process()
         process.executableURL = executableURL
@@ -65,15 +86,33 @@ public enum ProcessRunner {
             stdinPipe = nil
         }
 
-        let timedOutFlag = OSAllocatedUnfairLock(initialState: false)
-        let stdoutCollector = PipeCollector(pipe: stdoutPipe)
-        let stderrCollector = PipeCollector(pipe: stderrPipe)
+        let timedOutReason = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
+        let lastActivity = OSAllocatedUnfairLock<CFAbsoluteTime>(initialState: CFAbsoluteTimeGetCurrent())
+        let stdoutCollector = PipeCollector(pipe: stdoutPipe) { chunk in
+            lastActivity.withLock { $0 = CFAbsoluteTimeGetCurrent() }
+            onStdoutChunk?(chunk)
+        }
+        let stderrCollector = PipeCollector(pipe: stderrPipe) { chunk in
+            lastActivity.withLock { $0 = CFAbsoluteTimeGetCurrent() }
+            onStderrChunk?(chunk)
+        }
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let completed = OSAllocatedUnfairLock(initialState: false)
+                let watchdogTimer = OSAllocatedUnfairLock<DispatchSourceTimer?>(initialState: nil)
+
+                let stopWatchdog: @Sendable () -> Void = {
+                    let timer = watchdogTimer.withLock { t -> DispatchSourceTimer? in
+                        let existing = t
+                        t = nil
+                        return existing
+                    }
+                    timer?.cancel()
+                }
 
                 process.terminationHandler = { proc in
+                    stopWatchdog()
                     stdoutCollector.finish()
                     stderrCollector.finish()
                     let already = completed.withLock { done -> Bool in
@@ -82,9 +121,9 @@ public enum ProcessRunner {
                         return false
                     }
                     guard !already else { return }
-                    let didTimeout = timedOutFlag.withLock { $0 }
-                    if didTimeout {
-                        continuation.resume(throwing: ProcessRunnerError.timedOut(timeoutSeconds))
+                    let timedOutSec = timedOutReason.withLock { $0 }
+                    if let sec = timedOutSec {
+                        continuation.resume(throwing: ProcessRunnerError.timedOut(sec))
                     } else {
                         continuation.resume(returning: ProcessOutput(
                             exitCode: proc.terminationStatus,
@@ -98,6 +137,7 @@ public enum ProcessRunner {
                 do {
                     try process.run()
                 } catch {
+                    stopWatchdog()
                     stdoutCollector.finish()
                     stderrCollector.finish()
                     let already = completed.withLock { done -> Bool in
@@ -123,13 +163,35 @@ public enum ProcessRunner {
                     }
                 }
 
-                if timeoutSeconds > 0 {
-                    let deadline = DispatchTime.now() + timeoutSeconds
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: deadline) {
-                        guard process.isRunning else { return }
-                        timedOutFlag.withLock { $0 = true }
-                        terminateProcessTree(process)
+                // Hard wall-clock deadline + optional stream-idle watchdog
+                let startedAt = CFAbsoluteTimeGetCurrent()
+                if timeoutSeconds > 0 || (idleTimeoutSeconds ?? 0) > 0 {
+                    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                    timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+                    timer.setEventHandler {
+                        guard process.isRunning else {
+                            stopWatchdog()
+                            return
+                        }
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if timeoutSeconds > 0, (now - startedAt) >= timeoutSeconds {
+                            timedOutReason.withLock { $0 = timeoutSeconds }
+                            stopWatchdog()
+                            terminateProcessTree(process)
+                            return
+                        }
+                        if let idle = idleTimeoutSeconds, idle > 0 {
+                            let silentFor = now - lastActivity.withLock { $0 }
+                            if silentFor >= idle {
+                                timedOutReason.withLock { $0 = idle }
+                                stopWatchdog()
+                                terminateProcessTree(process)
+                                return
+                            }
+                        }
                     }
+                    watchdogTimer.withLock { $0 = timer }
+                    timer.resume()
                 }
             }
         } onCancel: {
@@ -157,12 +219,13 @@ private final class PipeCollector: @unchecked Sendable {
     private let eofSemaphore = DispatchSemaphore(value: 0)
     private let didSignal = OSAllocatedUnfairLock(initialState: false)
 
-    init(pipe: Pipe) {
+    init(pipe: Pipe, onChunk: (@Sendable (Data) -> Void)? = nil) {
         self.handle = pipe.fileHandleForReading
-        self.handle.readabilityHandler = { [buffer, eofSemaphore, didSignal] fileHandle in
+        self.handle.readabilityHandler = { [buffer, eofSemaphore, didSignal, onChunk] fileHandle in
             let chunk = fileHandle.availableData
             if !chunk.isEmpty {
                 buffer.withLock { $0.append(chunk) }
+                onChunk?(chunk)
             } else {
                 fileHandle.readabilityHandler = nil
                 let shouldSignal = didSignal.withLock { signaled -> Bool in
@@ -178,7 +241,7 @@ private final class PipeCollector: @unchecked Sendable {
     }
 
     func finish() {
-        _ = eofSemaphore.wait(timeout: .now() + 0.15)
+        _ = eofSemaphore.wait(timeout: .now() + 1.0)
         handle.readabilityHandler = nil
         let shouldSignal = didSignal.withLock { signaled -> Bool in
             if signaled { return false }

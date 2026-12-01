@@ -30,10 +30,10 @@ public struct RoutinesCanvasView: View {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Routines")
+                        Text("Automations & Bots")
                             .font(HelmType.display(textScale))
                             .foregroundStyle(HelmInk.primary)
-                        Text("Scheduled prompts for \(project.name). Due routines run automatically while Helm is open and post to Team Chat.")
+                        Text("Scheduled workflows and webhook-triggered bots for \(project.name). Run locally or target any connected Tailscale machine.")
                             .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -42,9 +42,51 @@ public struct RoutinesCanvasView: View {
                     Button {
                         editorSeed = RoutineEditorSeed(schedule: .daily(hour: 9, minute: 0))
                     } label: {
-                        Label("New Routine", systemImage: "plus")
+                        Label("New Automation", systemImage: "plus")
                     }
                     .buttonStyle(HelmPrimaryButtonStyle())
+                }
+
+                // 1-Click Bot Templates
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Quick-Start Bot Templates")
+                        .font(HelmType.label(textScale, weight: .semibold))
+                        .foregroundStyle(HelmInk.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(BotTemplate.builtIn) { template in
+                                Button {
+                                    editorSeed = RoutineEditorSeed(
+                                        title: template.title,
+                                        prompt: template.prompt,
+                                        schedule: template.schedule,
+                                        triggerKind: template.triggerKind
+                                    )
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: template.icon)
+                                                .foregroundStyle(HelmAccent.primary)
+                                            Text(template.title)
+                                                .font(HelmType.label(textScale, weight: .semibold))
+                                                .foregroundStyle(HelmInk.primary)
+                                                .lineLimit(1)
+                                        }
+                                        Text(template.subtitle)
+                                            .font(HelmType.meta(textScale))
+                                            .foregroundStyle(HelmInk.secondary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                    .padding(10)
+                                    .frame(width: 230, alignment: .leading)
+                                    .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
                 }
 
                 if let actionError {
@@ -127,9 +169,35 @@ public struct RoutinesCanvasView: View {
                             .font(HelmType.heading(textScale))
                             .foregroundStyle(HelmInk.primary)
                             .lineLimit(1)
-                        Label(routine.schedule.humanDisplayString, systemImage: "calendar")
-                            .font(HelmType.meta(textScale, weight: .medium))
-                            .foregroundStyle(HelmAccent.primary)
+                        Label(
+                            routine.triggerKind == .webhook ? "Webhook Bot" : routine.schedule.humanDisplayString,
+                            systemImage: routine.triggerKind == .webhook ? "bolt.horizontal.circle" : "calendar"
+                        )
+                        .font(HelmType.meta(textScale, weight: .medium))
+                        .foregroundStyle(HelmAccent.primary)
+                        if let mid = routine.targetMachineID,
+                           let machine = store.machines.first(where: { $0.id == mid }) {
+                            Label(machine.name, systemImage: "network")
+                                .font(HelmType.meta(textScale))
+                                .foregroundStyle(HelmInk.secondary)
+                        }
+                    }
+                    if routine.triggerKind == .webhook {
+                        HStack(spacing: 8) {
+                            Text(store.controlPlane.webhookURL(for: routine))
+                                .font(HelmType.code(textScale))
+                                .foregroundStyle(HelmInk.muted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(store.controlPlane.webhookCurlCommand(for: routine), forType: .string)
+                            } label: {
+                                Label("Copy Webhook curl", systemImage: "doc.on.doc")
+                                    .font(HelmType.meta(textScale, weight: .medium))
+                            }
+                            .buttonStyle(HelmSecondaryButtonStyle())
+                        }
                     }
                     Text(routine.prompt)
                         .font(HelmType.meta(textScale))

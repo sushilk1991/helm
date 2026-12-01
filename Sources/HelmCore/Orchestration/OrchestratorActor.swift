@@ -30,6 +30,8 @@ public actor OrchestratorActor {
     private let driftDetector: DriftDetector
     private let deadMansSwitch: DeadMansSwitch
     private let humanDecisionGate: HumanDecisionGate
+    private let hubServer: HelmHubServer?
+    private let onLiveStep: (@Sendable (UUID, String, String) -> Void)?
     private let maxConcurrentWorkers: Int
     private let environment: [String: String]
 
@@ -42,6 +44,8 @@ public actor OrchestratorActor {
         browserService: (any BrowserOCRService)? = nil,
         stallDetector: StallDetector = StallDetector(),
         driftDetector: DriftDetector = DriftDetector(),
+        hubServer: HelmHubServer? = nil,
+        onLiveStep: (@Sendable (UUID, String, String) -> Void)? = nil,
         maxConcurrentWorkers: Int = 4,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
@@ -55,6 +59,8 @@ public actor OrchestratorActor {
         self.driftDetector = driftDetector
         self.deadMansSwitch = DeadMansSwitch(projectID: projectID, database: database)
         self.humanDecisionGate = HumanDecisionGate(database: database)
+        self.hubServer = hubServer
+        self.onLiveStep = onLiveStep
         self.maxConcurrentWorkers = max(1, maxConcurrentWorkers)
         self.environment = environment
     }
@@ -290,6 +296,8 @@ public actor OrchestratorActor {
             browserService: browserService,
             stallDetector: stallDetector,
             driftDetector: driftDetector,
+            hubServer: hubServer,
+            onLiveStep: onLiveStep,
             environment: environment
         )
 
@@ -1022,6 +1030,8 @@ public actor OrchestratorActor {
             browserService: browserService,
             stallDetector: stallDetector,
             driftDetector: driftDetector,
+            hubServer: hubServer,
+            onLiveStep: onLiveStep,
             environment: environment
         )
 

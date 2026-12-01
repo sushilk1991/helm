@@ -80,13 +80,80 @@ public enum RoutineScheduleKind: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public enum RoutineTriggerKind: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case schedule
+    case manual
+    case webhook
+
+    public var displayName: String {
+        switch self {
+        case .schedule: return "Schedule"
+        case .manual: return "Manual"
+        case .webhook: return "Webhook / Bot"
+        }
+    }
+}
+
+public struct BotTemplate: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let title: String
+    public let subtitle: String
+    public let icon: String
+    public let prompt: String
+    public let schedule: RoutineScheduleKind
+    public let triggerKind: RoutineTriggerKind
+
+    public static let builtIn: [BotTemplate] = [
+        BotTemplate(
+            id: "daily-repo-brief",
+            title: "Daily Repo Brief Bot",
+            subtitle: "Summarizes git activity, open issues, and next priorities every morning.",
+            icon: "sun.max.fill",
+            prompt: "Inspect recent git commits, working tree changes, and open TODOs in this project. Post a concise morning brief with top 3 priorities and any blockers.",
+            schedule: .daily(hour: 9, minute: 0),
+            triggerKind: .schedule
+        ),
+        BotTemplate(
+            id: "build-watchdog",
+            title: "Build & Test Watcher Bot",
+            subtitle: "Runs the test suite periodically and flags regressions to Needs Review.",
+            icon: "checkmark.shield.fill",
+            prompt: "Run the project's build and test suite cleanly. If everything passes, post a 1-line green summary. If anything fails, diagnose the root cause and propose a fix.",
+            schedule: .intervalHours(6),
+            triggerKind: .schedule
+        ),
+        BotTemplate(
+            id: "research-digest",
+            title: "Weekly Research Digest Bot",
+            subtitle: "Scans dependencies, competitor notes, or docs and updates shared memory.",
+            icon: "sparkles.rectangle.stack.fill",
+            prompt: "Review the project roadmap and shared memory. Produce a crisp weekly digest of key insights, risks, and recommended next moves.",
+            schedule: .weekly(weekday: 2, hour: 9, minute: 0),
+            triggerKind: .schedule
+        ),
+        BotTemplate(
+            id: "webhook-bot",
+            title: "Webhook / External Trigger Bot",
+            subtitle: "Fires on demand from GitHub, Shortcuts, Telegram, or curl over Tailscale.",
+            icon: "bolt.horizontal.circle.fill",
+            prompt: "Process the incoming webhook payload cleanly, inspect the workspace as needed, take the requested action, and post a concise report to Team Chat.",
+            schedule: .manual,
+            triggerKind: .webhook
+        ),
+    ]
+}
+
 public struct ProjectRoutine: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: UUID
     public let projectID: UUID
     public var title: String
     public var prompt: String
     public var targetAgentIDs: [UUID]
+    public var targetMachineID: UUID?
     public var schedule: RoutineScheduleKind
+    public var triggerKind: RoutineTriggerKind
+    public var webhookToken: String?
+    public var isBot: Bool
     public var isEnabled: Bool
     public var lastRunAt: Date?
     public var nextRunAt: Date?
@@ -101,7 +168,11 @@ public struct ProjectRoutine: Identifiable, Codable, Sendable, Equatable, Hashab
         title: String,
         prompt: String,
         targetAgentIDs: [UUID] = [],
+        targetMachineID: UUID? = nil,
         schedule: RoutineScheduleKind = .daily(hour: 9, minute: 0),
+        triggerKind: RoutineTriggerKind? = nil,
+        webhookToken: String? = nil,
+        isBot: Bool = false,
         isEnabled: Bool = true,
         lastRunAt: Date? = nil,
         nextRunAt: Date? = nil,
@@ -110,15 +181,20 @@ public struct ProjectRoutine: Identifiable, Codable, Sendable, Equatable, Hashab
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
+        let resolvedTrigger: RoutineTriggerKind = triggerKind ?? (schedule == .manual ? .manual : .schedule)
         self.id = id
         self.projectID = projectID
         self.title = title
         self.prompt = prompt
         self.targetAgentIDs = targetAgentIDs
+        self.targetMachineID = targetMachineID
         self.schedule = schedule
+        self.triggerKind = resolvedTrigger
+        self.webhookToken = webhookToken ?? (resolvedTrigger == .webhook ? UUID().uuidString.replacingOccurrences(of: "-", with: "") : nil)
+        self.isBot = isBot || resolvedTrigger == .webhook
         self.isEnabled = isEnabled
         self.lastRunAt = lastRunAt
-        self.nextRunAt = nextRunAt ?? (isEnabled ? schedule.nextFireDate(after: createdAt) : nil)
+        self.nextRunAt = nextRunAt ?? (isEnabled && resolvedTrigger == .schedule ? schedule.nextFireDate(after: createdAt) : nil)
         self.lastRunStatus = lastRunStatus
         self.lastRunSummary = lastRunSummary
         self.createdAt = createdAt

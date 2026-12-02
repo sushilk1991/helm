@@ -40,6 +40,7 @@ public final class HelmControlPlane: Sendable {
     public internal(set) var liveActivities: [LiveDispatchActivity] = []
     public internal(set) var hubRunning: Bool = false
     public internal(set) var hubPort: UInt16 = HelmHubServer.defaultPort
+    public var nextMachineOverrideByMessageID: [UUID: UUID] = [:]
 
     public var chatDispatchHook: ChatDispatchHook?
 
@@ -515,6 +516,9 @@ public final class HelmControlPlane: Sendable {
 
     public static func makeOrchestratedChatDispatchHook() -> ChatDispatchHook {
         { project, incoming, controlPlane in
+            let machineOverride = await MainActor.run {
+                controlPlane.nextMachineOverrideByMessageID.removeValue(forKey: incoming.id)
+            }
             let orchestrator = OrchestratorActor(
                 projectID: project.id,
                 database: controlPlane.database,
@@ -530,7 +534,7 @@ public final class HelmControlPlane: Sendable {
                 },
                 environment: controlPlane.environment
             )
-            return try await orchestrator.handleChatMessage(incoming)
+            return try await orchestrator.handleChatMessage(incoming, machineOverrideID: machineOverride)
         }
     }
 

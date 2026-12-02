@@ -73,6 +73,7 @@ public struct AgentWorkerRunner: Sendable {
         maxTurns: Int,
         allowHumanDecisionTool: Bool = false,
         effectiveCapabilitiesOverride: Set<AgentCapability>? = nil,
+        machineOverrideID: UUID? = nil,
         onProgress: (@Sendable () -> Void)? = nil
     ) async -> WorkerOutcome {
         let effectiveCaps = effectiveCapabilitiesOverride ?? agent.capabilities
@@ -180,6 +181,7 @@ public struct AgentWorkerRunner: Sendable {
                 project: project,
                 agent: agent,
                 task: task,
+                machineOverrideID: machineOverrideID,
                 onProgress: onProgress
             )
         }

@@ -993,7 +993,7 @@ public actor OrchestratorActor {
 
     // MARK: - 1-on-1 & Shared Crew Chat Execution
 
-    public func handleChatMessage(_ incoming: ChatMessage) async throws -> [ChatMessage] {
+    public func handleChatMessage(_ incoming: ChatMessage, machineOverrideID: UUID? = nil) async throws -> [ChatMessage] {
         guard let project = try await database.fetchProject(id: projectID) else {
             throw OrchestrationError.projectNotFound(projectID)
         }
@@ -1100,7 +1100,8 @@ public actor OrchestratorActor {
                         effectiveCaps: nil,
                         taskTitle: "Crew Chat (@\(only.name)): \(String(incoming.content.prefix(64)))",
                         taskInstructions: mentionedInstructions(for: only),
-                        replySenderKind: only.role == .orchestrator ? .orchestrator : .agent
+                        replySenderKind: only.role == .orchestrator ? .orchestrator : .agent,
+                        machineOverrideID: machineOverrideID
                     )
                 }
                 return try await withThrowingTaskGroup(of: (Int, [ChatMessage]).self) { group in
@@ -1118,7 +1119,8 @@ public actor OrchestratorActor {
                                 effectiveCaps: nil,
                                 taskTitle: title,
                                 taskInstructions: instructions,
-                                replySenderKind: senderKind
+                                replySenderKind: senderKind,
+                                machineOverrideID: machineOverrideID
                             )
                             return (index, replies)
                         }
@@ -1160,7 +1162,8 @@ public actor OrchestratorActor {
             effectiveCaps: effectiveCaps,
             taskTitle: taskTitle,
             taskInstructions: taskInstructions,
-            replySenderKind: replySenderKind
+            replySenderKind: replySenderKind,
+            machineOverrideID: machineOverrideID
         )
     }
 
@@ -1173,7 +1176,8 @@ public actor OrchestratorActor {
         effectiveCaps: Set<AgentCapability>?,
         taskTitle: String,
         taskInstructions: String,
-        replySenderKind: ChatSenderKind
+        replySenderKind: ChatSenderKind,
+        machineOverrideID: UUID? = nil
     ) async throws -> [ChatMessage] {
         var chatTask = DelegatedTask(
             projectID: projectID,
@@ -1203,7 +1207,8 @@ public actor OrchestratorActor {
                 stepIndex: chatTask.attemptCount + 1,
                 maxTurns: 12,
                 allowHumanDecisionTool: false,
-                effectiveCapabilitiesOverride: effectiveCaps
+                effectiveCapabilitiesOverride: effectiveCaps,
+                machineOverrideID: machineOverrideID
             )
 
             switch outcome {

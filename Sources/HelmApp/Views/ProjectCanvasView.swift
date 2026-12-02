@@ -319,6 +319,32 @@ public struct ProjectCanvasView: View {
                 .help("Pause active autonomous work (⌘.)")
             }
 
+            // Compact Live Fleet Pill (always visible — shows synced Hub & online machines)
+            let runningCount = store.activeLiveDispatches.filter(\.isRunning).count
+            Button {
+                store.showProjectCanvas(.machines)
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(runningCount > 0 ? HelmSemantic.steady : (store.isConnectedAsRemoteNode ? HelmAccent.primary : HelmSemantic.steady.opacity(0.75)))
+                        .frame(width: 6, height: 6)
+                    Text(
+                        store.isConnectedAsRemoteNode
+                            ? "Synced · \(store.onlineMachineCount) online"
+                            : (runningCount > 0
+                                ? "\(store.onlineMachineCount) online · \(runningCount) active"
+                                : "\(store.onlineMachineCount) machine\(store.onlineMachineCount == 1 ? "" : "s")")
+                    )
+                    .font(HelmType.meta(textScale, weight: .medium))
+                    .foregroundStyle(HelmInk.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(HelmSurface.well, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(store.isConnectedAsRemoteNode ? "Synced with \(store.connectedRemoteHubName ?? "Primary Hub") — click to manage fleet" : "Open Machines & Fleet")
+
             Button {
                 withAnimation(effectiveReduceMotion ? nil : .easeOut(duration: 0.16)) {
                     store.showAdvancedActivity.toggle()
@@ -741,11 +767,12 @@ public struct ProjectCanvasView: View {
         let messages = store.selectedChatMessages
         let channel = store.selectedChatChannel
         let liveEntries = store.activeWorkEntriesForSelectedChannel
+        let liveDispatch = store.liveActivity(forProjectID: project.id, channel: channel)
 
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if messages.isEmpty && liveEntries.isEmpty && !store.isSendingSelectedChat {
+                    if messages.isEmpty && liveEntries.isEmpty && !store.isSendingSelectedChat && liveDispatch == nil {
                         chatEmptyState(project: project, channel: channel)
                             .padding(.top, 48)
                     } else {
@@ -754,9 +781,9 @@ public struct ProjectCanvasView: View {
                                 .id(message.id)
                         }
 
-                        // Live Working Bubble (when an agent is actively running tools in a loop)
-                        if store.isSendingSelectedChat || !liveEntries.isEmpty {
-                            liveWorkingBubble(entries: liveEntries, channel: channel)
+                        // Live Working Bubble (shows exact machine, placement reason, live step & 1-click machine switcher)
+                        if store.isSendingSelectedChat || !liveEntries.isEmpty || liveDispatch != nil {
+                            liveWorkingBubble(entries: liveEntries, liveDispatch: liveDispatch, channel: channel, project: project)
                                 .id("live-working")
                         }
                     }
@@ -934,27 +961,95 @@ public struct ProjectCanvasView: View {
     @ViewBuilder
     private func saveAsRoutineButton(message: ChatMessage) -> some View {
         if message.senderKind == .agent || message.senderKind == .orchestrator {
-            Button {
-                let messages = store.selectedChatMessages
-                let index = messages.firstIndex(where: { $0.id == message.id }) ?? messages.count
-                let originPrompt = messages.prefix(index).last(where: { $0.senderKind == .user })?.content
-                    ?? String(message.content.prefix(280))
-                let agentIDs: [UUID] = message.senderAgentID.map { [$0] }
-                    ?? (messages.prefix(index).last(where: { $0.senderKind == .user })?.mentionedAgentIDs ?? [])
-                let suggestedTitle = String(originPrompt.split(separator: "\n").first.map(String.init) ?? "Saved Routine").prefix(48)
-                saveAsRoutineSeed = RoutineEditorSeed(
-                    title: String(suggestedTitle),
-                    prompt: originPrompt,
-                    targetAgentIDs: agentIDs,
-                    schedule: .daily(hour: 9, minute: 0)
-                )
-            } label: {
-                Label("Save as Routine", systemImage: "clock.arrow.circlepath")
-                    .font(HelmType.meta(textScale, weight: .medium))
-                    .foregroundStyle(HelmInk.secondary)
+            let ledger = message.relatedTaskID.flatMap { store.ledgerEntry(forTaskID: $0) }
+            let online = store.onlineMachines
+
+            HStack(spacing: 12) {
+                if let ledger {
+                    HStack(spacing: 4) {
+                        Image(systemName: "cpu")
+                            .font(HelmType.meta(textScale))
+                            .foregroundStyle(HelmAccent.primary)
+                        Text("Ran on \(ledger.machineName)")
+                            .font(HelmType.meta(textScale, weight: .medium))
+                            .foregroundStyle(HelmInk.secondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(HelmSurface.well, in: Capsule())
+                }
+
+                if online.count > 1, let project = store.selectedProject {
+                    Menu {
+                        Button {
+                            let msgs = store.selectedChatMessages
+                            let idx = msgs.firstIndex(where: { $0.id == message.id }) ?? msgs.count
+                            let originPrompt = msgs.prefix(idx).last(where: { $0.senderKind == .user })?.content
+                            Task {
+                                await store.rerouteTaskToMachine(
+                                    projectID: project.id,
+                                    taskID: message.relatedTaskID,
+                                    targetMachineID: nil,
+                                    promptOverride: originPrompt,
+                                    channel: message.channelKind,
+                                    agentID: message.senderAgentID
+                                )
+                            }
+                        } label: {
+                            Label("Auto (Smart Compute)", systemImage: "sparkles")
+                        }
+                        Divider()
+                        ForEach(online) { machine in
+                            Button {
+                                let msgs = store.selectedChatMessages
+                                let idx = msgs.firstIndex(where: { $0.id == message.id }) ?? msgs.count
+                                let originPrompt = msgs.prefix(idx).last(where: { $0.senderKind == .user })?.content
+                                Task {
+                                    await store.rerouteTaskToMachine(
+                                        projectID: project.id,
+                                        taskID: message.relatedTaskID,
+                                        targetMachineID: machine.id,
+                                        promptOverride: originPrompt,
+                                        channel: message.channelKind,
+                                        agentID: message.senderAgentID
+                                    )
+                                }
+                            } label: {
+                                Text("\(machine.name) · \(machine.compactLoadSummary)")
+                            }
+                        }
+                    } label: {
+                        Label("Run on…", systemImage: "arrow.triangle.2.circlepath")
+                            .font(HelmType.meta(textScale, weight: .medium))
+                            .foregroundStyle(HelmInk.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Re-run this task on another machine")
+                }
+
+                Button {
+                    let messages = store.selectedChatMessages
+                    let index = messages.firstIndex(where: { $0.id == message.id }) ?? messages.count
+                    let originPrompt = messages.prefix(index).last(where: { $0.senderKind == .user })?.content
+                        ?? String(message.content.prefix(280))
+                    let agentIDs: [UUID] = message.senderAgentID.map { [$0] }
+                        ?? (messages.prefix(index).last(where: { $0.senderKind == .user })?.mentionedAgentIDs ?? [])
+                    let suggestedTitle = String(originPrompt.split(separator: "\n").first.map(String.init) ?? "Saved Routine").prefix(48)
+                    saveAsRoutineSeed = RoutineEditorSeed(
+                        title: String(suggestedTitle),
+                        prompt: originPrompt,
+                        targetAgentIDs: agentIDs,
+                        schedule: .daily(hour: 9, minute: 0)
+                    )
+                } label: {
+                    Label("Save as Routine", systemImage: "clock.arrow.circlepath")
+                        .font(HelmType.meta(textScale, weight: .medium))
+                        .foregroundStyle(HelmInk.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Repeat this request on a schedule")
             }
-            .buttonStyle(.plain)
-            .help("Repeat this request on a schedule")
         }
     }
 
@@ -1094,9 +1189,17 @@ public struct ProjectCanvasView: View {
         }
     }
 
-    private func liveWorkingBubble(entries: [AgentWorkEntry], channel: ChatChannelKind) -> some View {
+    private func liveWorkingBubble(
+        entries: [AgentWorkEntry],
+        liveDispatch: LiveDispatchActivity?,
+        channel: ChatChannelKind,
+        project: Project
+    ) -> some View {
         let latest = entries.last
         let agent: AgentProfile? = {
+            if let aid = liveDispatch?.agentID {
+                if let matched = store.selectedProjectAgents.first(where: { $0.id == aid }) { return matched }
+            }
             if let aid = latest?.agentID {
                 return store.selectedProjectAgents.first(where: { $0.id == aid })
             }
@@ -1105,6 +1208,11 @@ public struct ProjectCanvasView: View {
             }
             return store.selectedProjectAgents.first
         }()
+        let online = store.onlineMachines
+        let runningMachineName = liveDispatch?.machineName ?? store.machines.first(where: { $0.role == .local })?.name ?? "This Mac"
+        let placementDetail = liveDispatch?.placementReason ?? "Auto"
+        let backendTag = liveDispatch?.backendName ?? agent?.backend.rawValue ?? "claude"
+        let liveStepText = liveDispatch?.latestStep ?? latest?.summary
 
         return HStack(alignment: .top, spacing: 10) {
             if let agent {
@@ -1126,7 +1234,7 @@ public struct ProjectCanvasView: View {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.mini)
-                    Text("\(agent?.name ?? "Agent") is working…")
+                    Text("\(liveDispatch?.agentName ?? agent?.name ?? "Agent") is working…")
                         .font(HelmType.label(textScale, weight: .semibold))
                         .foregroundStyle(HelmSemantic.steady)
                     Spacer(minLength: 0)
@@ -1142,9 +1250,57 @@ public struct ProjectCanvasView: View {
                     }
                 }
 
-                if let latest {
-                    Text(latest.summary)
+                // Always-visible inline execution pill showing WHERE it is running + 1-click machine switcher
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(HelmSemantic.steady)
+                            .frame(width: 6, height: 6)
+                        Text("Running on \(runningMachineName)")
+                            .font(HelmType.meta(textScale, weight: .semibold))
+                            .foregroundStyle(HelmInk.primary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(HelmSemantic.steadySoft, in: Capsule())
+
+                    Text("\(backendTag) · \(placementDetail)")
                         .font(HelmType.meta(textScale))
+                        .foregroundStyle(HelmInk.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 0)
+
+                    if online.count > 1 {
+                        Menu {
+                            ForEach(online.filter { $0.id != liveDispatch?.machineID }) { target in
+                                Button {
+                                    Task {
+                                        await store.rerouteTaskToMachine(
+                                            projectID: project.id,
+                                            taskID: liveDispatch?.taskID ?? latest?.taskID,
+                                            targetMachineID: target.id,
+                                            channel: channel,
+                                            agentID: liveDispatch?.agentID ?? agent?.id
+                                        )
+                                    }
+                                } label: {
+                                    Text("Move to \(target.name) (\(target.compactLoadSummary))")
+                                }
+                            }
+                        } label: {
+                            Label("Switch machine", systemImage: "arrow.left.arrow.right")
+                                .font(HelmType.meta(textScale, weight: .medium))
+                                .foregroundStyle(HelmAccent.primary)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                }
+
+                if let liveStepText, !liveStepText.isEmpty {
+                    Text(liveStepText)
+                        .font(HelmType.code(textScale))
                         .foregroundStyle(HelmInk.secondary)
                         .lineLimit(2)
                 }
@@ -1351,6 +1507,52 @@ public struct ProjectCanvasView: View {
                         return .handled
                     }
                     return .ignored
+                }
+
+                let online = store.onlineMachines
+                if !online.isEmpty {
+                    let chosenID = store.selectedTargetMachineByProject[project.id] ?? nil
+                    let chosenName = chosenID.flatMap { id in online.first(where: { $0.id == id })?.name }
+                    Menu {
+                        Button {
+                            store.selectedTargetMachineByProject[project.id] = nil
+                        } label: {
+                            Label(
+                                chosenID == nil ? "✓ Auto (Smart Compute)" : "Auto (Smart Compute)",
+                                systemImage: "sparkles"
+                            )
+                        }
+                        Divider()
+                        ForEach(online) { machine in
+                            Button {
+                                store.selectedTargetMachineByProject[project.id] = machine.id
+                            } label: {
+                                Text("\(chosenID == machine.id ? "✓ " : "")\(machine.name) · \(machine.compactLoadSummary)")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: chosenID == nil ? "sparkles" : "desktopcomputer")
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                            Text(chosenName ?? "Auto")
+                                .font(HelmType.meta(textScale, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(chosenID == nil ? HelmInk.secondary : HelmAccent.primary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(
+                            chosenID == nil ? HelmSurface.well : HelmAccent.primarySoft,
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(chosenID == nil ? HelmSurface.line : HelmAccent.primary.opacity(0.3), lineWidth: 1)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Choose which machine runs this message (Auto picks the best idle machine)")
                 }
 
                 Button {
@@ -1691,20 +1893,48 @@ public struct ProjectCanvasView: View {
     private var emptyWorkspaceView: some View {
         VStack(spacing: 16) {
             CompassHelmLogo(size: 56, style: .emblem)
-            Text("Pick a folder to start")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(HelmInk.primary)
-            Text("Attach a local repository or folder and chat directly with autonomous AI agents.")
-                .font(HelmType.body(textScale))
-                .foregroundStyle(HelmInk.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
-            Button {
-                store.showNewProjectSheet = true
-            } label: {
-                Label("New Project", systemImage: "plus")
+            if let hub = store.discoveredTailscaleHubs.first, !store.isConnectedAsRemoteNode {
+                Text("Found Helm Hub on \(hub.hubName)")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(HelmInk.primary)
+                Text("Sync with your existing fleet over Tailscale to see all live projects, chats, and streaming tasks in one unified view.")
+                    .font(HelmType.body(textScale))
+                    .foregroundStyle(HelmInk.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+                HStack(spacing: 10) {
+                    Button {
+                        Task {
+                            try? await store.quickConnectToDiscoveredHub(hub)
+                        }
+                    } label: {
+                        Label("Sync with \(hub.hubName)", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(HelmPrimaryButtonStyle())
+
+                    Button {
+                        store.showNewProjectSheet = true
+                    } label: {
+                        Label("Start Fresh Here", systemImage: "plus")
+                    }
+                    .buttonStyle(HelmSecondaryButtonStyle())
+                }
+            } else {
+                Text("Pick a folder to start")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(HelmInk.primary)
+                Text("Attach a local repository or folder and chat directly with autonomous AI agents.")
+                    .font(HelmType.body(textScale))
+                    .foregroundStyle(HelmInk.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+                Button {
+                    store.showNewProjectSheet = true
+                } label: {
+                    Label("New Project", systemImage: "plus")
+                }
+                .buttonStyle(HelmPrimaryButtonStyle())
             }
-            .buttonStyle(HelmPrimaryButtonStyle())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(HelmSurface.canvas)

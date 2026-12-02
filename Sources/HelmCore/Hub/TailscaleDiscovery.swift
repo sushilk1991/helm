@@ -113,4 +113,60 @@ public enum TailscaleDiscovery {
         default: return raw.capitalized
         }
     }
+
+    /// Probes online Tailscale peers in parallel on `:7420/api/v1/health` to auto-discover
+    /// any live Helm Hub running on the user's tailnet.
+    public static func discoverActiveHubs(
+        from status: TailscaleStatusSnapshot? = nil,
+        port: UInt16 = HelmHubServer.defaultPort
+    ) async -> [DiscoveredHelmHub] {
+        let snap: TailscaleStatusSnapshot
+        if let status {
+            snap = status
+        } else {
+            snap = await discover()
+        }
+        let candidates = snap.peers.filter { $0.online && !$0.isSelf && !$0.tailscaleIP.isEmpty }
+        guard !candidates.isEmpty else { return [] }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 1.5
+        config.timeoutIntervalForResource = 2.0
+        let session = URLSession(configuration: config)
+
+        return await withTaskGroup(of: DiscoveredHelmHub?.self) { group in
+            for peer in candidates {
+                group.addTask {
+                    let hubURL = "http://\(peer.tailscaleIP):\(port)"
+                    guard let url = URL(string: "\(hubURL)/api/v1/health") else { return nil }
+                    do {
+                        let (data, resp) = try await session.data(from: url)
+                        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              (obj["service"] as? String) == "helm-hub" else {
+                            return nil
+                        }
+                        let hubName = (obj["hub_name"] as? String) ?? peer.hostname
+                        let version = (obj["version"] as? String) ?? "0.6.0"
+                        let onlineCount = (obj["online_machines"] as? Int) ?? 1
+                        return DiscoveredHelmHub(
+                            hubURL: hubURL,
+                            hubName: hubName,
+                            hostname: peer.dnsName.isEmpty ? peer.hostname : peer.dnsName,
+                            tailscaleIP: peer.tailscaleIP,
+                            version: version,
+                            onlineMachines: onlineCount
+                        )
+                    } catch {
+                        return nil
+                    }
+                }
+            }
+            var found: [DiscoveredHelmHub] = []
+            for await item in group {
+                if let item { found.append(item) }
+            }
+            return found.sorted { $0.hubName.localizedCaseInsensitiveCompare($1.hubName) == .orderedAscending }
+        }
+    }
 }

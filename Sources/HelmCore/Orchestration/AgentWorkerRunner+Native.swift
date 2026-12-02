@@ -5,11 +5,20 @@ extension AgentWorkerRunner {
         project: Project,
         agent: AgentProfile,
         task: DelegatedTask,
+        machineOverrideID: UUID? = nil,
         onProgress: (@Sendable () -> Void)? = nil
     ) async -> WorkerOutcome {
         let channelKey = task.conversationChannel == .crew ? "crew" : "direct:\(agent.id.uuidString)"
         let teammates = (try? await database.listAgents(projectID: project.id)) ?? [agent]
-        let machines = (try? await database.listMachines()) ?? []
+        var machines = (try? await database.listMachines()) ?? []
+        let activeCounts = (try? await database.activeDispatchCountsByMachine()) ?? [:]
+
+        // Refresh local machine telemetry right before placement so scheduler has live CPU/RAM/repos
+        if let localIdx = machines.firstIndex(where: { $0.role == .local }) {
+            let localActive = activeCounts[machines[localIdx].id] ?? 0
+            let localTelemetry = FleetScheduler.captureLocalTelemetry(activeDispatches: localActive)
+            machines[localIdx].capabilities = localTelemetry.embedding(into: machines[localIdx].capabilities)
+        }
 
         // 1. Dual-Layer Thread lookup (ProviderThread)
         let existingThread = try? await database.fetchProviderThread(
@@ -17,9 +26,27 @@ extension AgentWorkerRunner {
             channelKey: channelKey,
             agentID: agent.id
         )
-        let canResumeSession = existingThread != nil && existingThread?.backendKind == agent.backend
+
+        // 1b. Smart Compute-Aware Placement across all online machines
+        let decision = FleetScheduler.chooseTarget(
+            project: project,
+            agent: agent,
+            explicitMachineOverrideID: machineOverrideID,
+            machines: machines,
+            activeDispatchCountByMachine: activeCounts,
+            existingThread: existingThread
+        )
+        let effectiveBackend = decision.backend
+        let chosenMachineName = decision.displayMachineName
+        let chosenMachineID = decision.machine?.id
+
+        // Only resume a native harness session ID if it lives on the SAME machine & SAME backend;
+        // otherwise T3 Dual-Layer Context Handoff passes the Work Ledger delta into a fresh session.
+        let canResumeSession = existingThread != nil
+            && existingThread?.backendKind == effectiveBackend
+            && (existingThread?.machineID == nil || existingThread?.machineID == chosenMachineID)
         let resumedSessionID = canResumeSession ? existingThread?.nativeSessionID : nil
-        let lastLedgerSeq = existingThread?.lastSyncedLedgerSeq ?? 0
+        let lastLedgerSeq = canResumeSession ? (existingThread?.lastSyncedLedgerSeq ?? 0) : 0
 
         // 2. Delta Work Ledger ("every agent knows what others worked on") + Unread Mailbox
         let ledgerDelta = (try? await database.listWorkLedger(
@@ -27,7 +54,7 @@ extension AgentWorkerRunner {
             afterSeq: lastLedgerSeq,
             limit: 15
         )) ?? []
-        let teammateLedger = ledgerDelta.filter { $0.agentID != agent.id }
+        let teammateLedger = canResumeSession ? ledgerDelta.filter { $0.agentID != agent.id } : ledgerDelta
         let maxLedgerSeq = ledgerDelta.map(\.seq).max() ?? lastLedgerSeq
 
         let unreadMail = (try? await database.listUnreadMail(
@@ -79,11 +106,13 @@ extension AgentWorkerRunner {
         let dispatchID = UUID()
         try? await database.fenceActiveDispatches(taskID: task.id)
 
-        // Check if this agent is pinned to an online remote Tailscale machine
-        if let prefID = agent.preferredMachineID,
-           let remoteMachine = machines.first(where: { $0.id == prefID && $0.role == .remote && $0.status == .online }) {
+        // Remote execution when FleetScheduler selects an online remote Tailscale machine
+        if decision.isRemote, let remoteMachine = decision.machine {
             return await executeOnRemoteMachine(
                 machine: remoteMachine,
+                backend: effectiveBackend,
+                placementReason: decision.reason,
+                channelKey: channelKey,
                 project: project,
                 agent: agent,
                 task: task,
@@ -97,8 +126,10 @@ extension AgentWorkerRunner {
         // Local execution on This Mac
         let payloadDict: [String: Any] = [
             "agent_name": agent.name,
-            "backend": agent.backend.rawValue,
+            "backend": effectiveBackend.rawValue,
             "task_title": task.title,
+            "machine_name": chosenMachineName,
+            "placement_reason": decision.reason,
         ]
         let payloadJSON = (try? JSONSerialization.data(withJSONObject: payloadDict))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -107,7 +138,7 @@ extension AgentWorkerRunner {
             projectID: project.id,
             taskID: task.id,
             agentID: agent.id,
-            machineID: machines.first(where: { $0.role == .local })?.id,
+            machineID: chosenMachineID,
             action: "run_native_session",
             payloadJSON: payloadJSON,
             status: .dispatched,
@@ -158,18 +189,17 @@ extension AgentWorkerRunner {
             taskTitle: task.title,
             stepNumber: 1,
             phase: .planning,
-            summary: resumedSessionID != nil
-                ? "Resuming native \(agent.backend.rawValue) session in \(prepared.workingDirectory.lastPathComponent)…"
-                : "Starting native \(agent.backend.rawValue) session in \(prepared.workingDirectory.lastPathComponent)…"
+            summary: "\(decision.reason) · \(resumedSessionID != nil ? "Resuming" : "Starting") in \(prepared.workingDirectory.lastPathComponent)…",
+            toolName: "\(chosenMachineName) · \(effectiveBackend.rawValue)"
         ))
-        onLiveStep?(dispatchID, "This Mac", "Starting native \(agent.backend.rawValue) session…")
+        onLiveStep?(dispatchID, chosenMachineName, "\(decision.reason) · Starting \(effectiveBackend.rawValue)…")
 
         let stepTimeout = max(60, project.budgetPolicy.stepTimeoutSeconds)
         let idleTimeout = min(stepTimeout, 300)
 
         do {
             let result = try await NativeHarnessRunner.run(
-                backend: agent.backend,
+                backend: effectiveBackend,
                 model: agent.modelOverride,
                 prompt: effectivePrompt,
                 systemPrompt: orchestratorSkill,
@@ -179,9 +209,9 @@ extension AgentWorkerRunner {
                 extraEnv: extraEnv,
                 timeoutSeconds: stepTimeout,
                 idleTimeoutSeconds: idleTimeout,
-                onLiveStep: { [database, onLiveStep, onProgress] step in
+                onLiveStep: { [database, onLiveStep, onProgress, chosenMachineName] step in
                     onProgress?()
-                    onLiveStep?(dispatchID, "This Mac", step)
+                    onLiveStep?(dispatchID, chosenMachineName, step)
                     Task {
                         try? await database.insertAgentWorkEntry(AgentWorkEntry(
                             projectID: project.id,
@@ -209,8 +239,8 @@ extension AgentWorkerRunner {
                 projectID: project.id,
                 agentID: agent.id,
                 agentName: agent.name,
-                machineID: machines.first(where: { $0.role == .local })?.id,
-                machineName: "This Mac",
+                machineID: chosenMachineID,
+                machineName: chosenMachineName,
                 taskID: task.id,
                 summary: shortSummary,
                 touchedFiles: result.touchedFiles,
@@ -224,8 +254,8 @@ extension AgentWorkerRunner {
                     projectID: project.id,
                     channelKey: channelKey,
                     agentID: agent.id,
-                    machineID: machines.first(where: { $0.role == .local })?.id,
-                    backendKind: agent.backend,
+                    machineID: chosenMachineID,
+                    backendKind: effectiveBackend,
                     nativeSessionID: sid,
                     lastSyncedMessageAt: Date(),
                     lastSyncedLedgerSeq: latestSeq,
@@ -242,9 +272,10 @@ extension AgentWorkerRunner {
                 stepNumber: 3,
                 phase: .completed,
                 summary: shortSummary,
+                toolName: "\(chosenMachineName) · \(effectiveBackend.rawValue)",
                 touchedFiles: result.touchedFiles
             ))
-            onLiveStep?(dispatchID, "This Mac", "Completed")
+            onLiveStep?(dispatchID, chosenMachineName, "Completed")
             try? await database.updateAgentState(id: agent.id, state: .completed)
             return .completed(summary: result.text, sharedWrites: [], artifactPaths: result.touchedFiles)
         } catch let err as LLMProviderError {
@@ -294,6 +325,9 @@ extension AgentWorkerRunner {
 
     private func executeOnRemoteMachine(
         machine: MachineNode,
+        backend: LLMBackendKind,
+        placementReason: String,
+        channelKey: String,
         project: Project,
         agent: AgentProfile,
         task: DelegatedTask,
@@ -304,7 +338,7 @@ extension AgentWorkerRunner {
     ) async -> WorkerOutcome {
         let payloadDict: [String: Any] = [
             "agent_name": agent.name,
-            "backend": agent.backend.rawValue,
+            "backend": backend.rawValue,
             "model": agent.modelOverride ?? "",
             "prompt": prompt,
             "system_prompt": systemPrompt,
@@ -312,6 +346,9 @@ extension AgentWorkerRunner {
             "project_folder_name": project.workspaceRoot.lastPathComponent,
             "resumed_session_id": resumedSessionID ?? "",
             "task_title": task.title,
+            "machine_name": machine.name,
+            "placement_reason": placementReason,
+            "channel_key": channelKey,
         ]
         let payloadJSON = (try? JSONSerialization.data(withJSONObject: payloadDict))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -332,7 +369,7 @@ extension AgentWorkerRunner {
             return .hold(kind: .providerFailure, severity: .critical, title: "Remote Dispatch Enqueue Failed", summary: error.localizedDescription, options: ["retry", "abort"])
         }
 
-        onLiveStep?(dispatchID, machine.name, "Dispatched to \(machine.name) over Tailscale…")
+        onLiveStep?(dispatchID, machine.name, "\(placementReason) · Dispatched to \(machine.name)…")
         try? await database.insertAgentWorkEntry(AgentWorkEntry(
             projectID: project.id,
             agentID: agent.id,
@@ -341,7 +378,8 @@ extension AgentWorkerRunner {
             taskTitle: task.title,
             stepNumber: 1,
             phase: .planning,
-            summary: "Dispatched to remote machine '\(machine.name)' (\(machine.tailscaleIP ?? machine.hostname))…"
+            summary: "\(placementReason) · Dispatched to \(machine.name) (\(machine.tailscaleIP ?? machine.hostname))…",
+            toolName: "\(machine.name) · \(backend.rawValue)"
         ))
 
         let idleBudget = max(180, project.budgetPolicy.stepTimeoutSeconds)

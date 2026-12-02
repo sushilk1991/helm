@@ -62,6 +62,10 @@ public struct MachinesCanvasView: View {
 
                 thisMacHubCard
 
+                if !store.isConnectedAsRemoteNode && !store.discoveredTailscaleHubs.isEmpty {
+                    discoveredHubsSection
+                }
+
                 connectedMachinesSection
 
                 tailscaleDiscoverySection
@@ -138,10 +142,10 @@ public struct MachinesCanvasView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
-                        Text(localMachine?.name ?? "This Mac")
+                        Text(store.isConnectedAsRemoteNode ? (store.connectedRemoteHubName ?? "Synced Hub") : (localMachine?.name ?? "This Mac"))
                             .font(HelmType.heading(textScale))
                             .foregroundStyle(HelmInk.primary)
-                        Text("Hub")
+                        Text(store.isConnectedAsRemoteNode ? "Synced Fleet" : "Hub")
                             .font(HelmType.meta(textScale, weight: .semibold))
                             .foregroundStyle(HelmAccent.primary)
                             .padding(.horizontal, 7)
@@ -149,7 +153,7 @@ public struct MachinesCanvasView: View {
                             .background(HelmAccent.primarySoft, in: Capsule())
                         statusBadge(.online)
                     }
-                    Text(store.controlPlane.tailscaleHubBaseURL)
+                    Text(store.activeHubDisplayURL)
                         .font(HelmType.code(textScale))
                         .foregroundStyle(HelmInk.secondary)
                         .textSelection(.enabled)
@@ -157,12 +161,22 @@ public struct MachinesCanvasView: View {
 
                 Spacer(minLength: 8)
 
-                Button {
-                    showJoinHubSheet = true
-                } label: {
-                    Label(store.isConnectedAsRemoteNode ? "Connected to Hub" : "Connect to Another Hub…", systemImage: "link")
+                HStack(spacing: 8) {
+                    Button {
+                        store.openHubWebConsole()
+                    } label: {
+                        Label("Web View", systemImage: "globe")
+                    }
+                    .buttonStyle(HelmSecondaryButtonStyle())
+                    .help("Open Helm's live unified Web Console in your browser (accessible from any device on Tailscale)")
+
+                    Button {
+                        showJoinHubSheet = true
+                    } label: {
+                        Label(store.isConnectedAsRemoteNode ? "Synced to Hub" : "Join Another Hub…", systemImage: "link")
+                    }
+                    .buttonStyle(HelmSecondaryButtonStyle())
                 }
-                .buttonStyle(HelmSecondaryButtonStyle())
             }
 
             HStack(spacing: 12) {
@@ -172,6 +186,14 @@ public struct MachinesCanvasView: View {
                 )
                 .font(HelmType.meta(textScale))
                 .foregroundStyle(ts.available ? HelmSemantic.steady : HelmInk.muted)
+
+                if let localMachine {
+                    Text("·")
+                        .foregroundStyle(HelmInk.muted)
+                    Text(localMachine.compactLoadSummary)
+                        .font(HelmType.meta(textScale))
+                        .foregroundStyle(HelmInk.secondary)
+                }
 
                 if !harnesses.isEmpty {
                     Text("·")
@@ -185,6 +207,47 @@ public struct MachinesCanvasView: View {
         .padding(16)
         .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.card, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: HelmRadius.card, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+    }
+
+    private var discoveredHubsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Live Helm Hubs on Tailscale")
+                .font(HelmType.heading(textScale))
+                .foregroundStyle(HelmInk.primary)
+            ForEach(store.discoveredTailscaleHubs) { hub in
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(HelmAccent.primary)
+                        .frame(width: 28, height: 28)
+                        .background(HelmAccent.primarySoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hub.hubName)
+                            .font(HelmType.label(textScale, weight: .semibold))
+                            .foregroundStyle(HelmInk.primary)
+                        Text("\(hub.hubURL) · \(hub.onlineMachines) machine\(hub.onlineMachines == 1 ? "" : "s") online · v\(hub.version)")
+                            .font(HelmType.meta(textScale))
+                            .foregroundStyle(HelmInk.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        Task {
+                            do {
+                                try await store.quickConnectToDiscoveredHub(hub)
+                                store.showProjectCanvas(.chat)
+                            } catch {
+                                actionError = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        Label("Sync & Join", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(HelmPrimaryButtonStyle())
+                }
+                .padding(14)
+                .background(HelmAccent.primarySoft.opacity(0.45), in: RoundedRectangle(cornerRadius: HelmRadius.card, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: HelmRadius.card, style: .continuous).strokeBorder(HelmAccent.primary.opacity(0.35), lineWidth: 1))
+            }
+        }
     }
 
     // MARK: - Added Remote Machines
@@ -244,6 +307,11 @@ public struct MachinesCanvasView: View {
                         Text(machine.tailscaleIP ?? machine.hostname)
                             .font(HelmType.code(textScale))
                             .foregroundStyle(HelmInk.secondary)
+                        Text("·")
+                            .foregroundStyle(HelmInk.muted)
+                        Text(machine.compactLoadSummary)
+                            .font(HelmType.meta(textScale, weight: .medium))
+                            .foregroundStyle(HelmInk.primary)
                         Text("·")
                             .foregroundStyle(HelmInk.muted)
                         Text("Pair Code: \(machine.pairingCode)")
@@ -543,8 +611,8 @@ private struct JoinHubSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Pairing Code").font(HelmType.label(textScale, weight: .semibold))
-                TextField("ABCD-1234", text: $pairingCode)
+                Text("Pairing Code (Optional on Tailscale)").font(HelmType.label(textScale, weight: .semibold))
+                TextField("Leave blank for 1-click Tailnet sync", text: $pairingCode)
                     .textFieldStyle(.roundedBorder)
             }
 
@@ -567,12 +635,12 @@ private struct JoinHubSheet: View {
                 Spacer()
                 Button("Close") { dismiss() }
                     .buttonStyle(HelmSecondaryButtonStyle())
-                Button(isConnecting ? "Connecting…" : "Connect") {
+                Button(isConnecting ? "Syncing…" : "Connect & Sync") {
                     Task {
                         isConnecting = true
                         do {
                             try await store.connectThisMacToHub(hubURL: hubURL, pairingCode: pairingCode)
-                            statusMsg = "Connected! This Mac is now accepting tasks from the Hub."
+                            statusMsg = "Synced! This Mac now mirrors the Hub and accepts tasks automatically."
                         } catch {
                             statusMsg = error.localizedDescription
                         }
@@ -580,7 +648,7 @@ private struct JoinHubSheet: View {
                     }
                 }
                 .buttonStyle(HelmPrimaryButtonStyle())
-                .disabled(isConnecting || hubURL.isEmpty || pairingCode.isEmpty)
+                .disabled(isConnecting || hubURL.isEmpty)
             }
         }
         .padding(24)

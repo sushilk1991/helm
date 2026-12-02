@@ -12,6 +12,11 @@ public struct HelmHubDelegate: Sendable {
     public let onDispatchCompleted: @Sendable (UUID, Bool, String, [String]) async -> Void
     public let onTriggerWebhookRoutine: @Sendable (UUID, String?) async throws -> String
     public let onMachineStateChanged: @Sendable () async -> Void
+    public let onClientSnapshot: (@Sendable () async -> Data?)?
+    public let onClientSendChat: (@Sendable (UUID, String, String, UUID?) async throws -> [String: String])?
+    public let onClientRerouteTask: (@Sendable (UUID, UUID?, UUID?, String?, String?, UUID?) async throws -> [String: String])?
+    public let onClientResolveException: (@Sendable (UUID, String, String?) async throws -> Void)?
+    public let onClientSetAgentMachine: (@Sendable (UUID, UUID?) async throws -> Void)?
 
     public init(
         onDelegateTask: @escaping @Sendable (UUID, UUID, UUID?, String, String?) async throws -> String,
@@ -20,7 +25,12 @@ public struct HelmHubDelegate: Sendable {
         onLiveDispatchEvent: @escaping @Sendable (UUID, String, String) async -> Void,
         onDispatchCompleted: @escaping @Sendable (UUID, Bool, String, [String]) async -> Void,
         onTriggerWebhookRoutine: @escaping @Sendable (UUID, String?) async throws -> String,
-        onMachineStateChanged: @escaping @Sendable () async -> Void
+        onMachineStateChanged: @escaping @Sendable () async -> Void,
+        onClientSnapshot: (@Sendable () async -> Data?)? = nil,
+        onClientSendChat: (@Sendable (UUID, String, String, UUID?) async throws -> [String: String])? = nil,
+        onClientRerouteTask: (@Sendable (UUID, UUID?, UUID?, String?, String?, UUID?) async throws -> [String: String])? = nil,
+        onClientResolveException: (@Sendable (UUID, String, String?) async throws -> Void)? = nil,
+        onClientSetAgentMachine: (@Sendable (UUID, UUID?) async throws -> Void)? = nil
     ) {
         self.onDelegateTask = onDelegateTask
         self.onMailSent = onMailSent
@@ -29,18 +39,23 @@ public struct HelmHubDelegate: Sendable {
         self.onDispatchCompleted = onDispatchCompleted
         self.onTriggerWebhookRoutine = onTriggerWebhookRoutine
         self.onMachineStateChanged = onMachineStateChanged
+        self.onClientSnapshot = onClientSnapshot
+        self.onClientSendChat = onClientSendChat
+        self.onClientRerouteTask = onClientRerouteTask
+        self.onClientResolveException = onClientResolveException
+        self.onClientSetAgentMachine = onClientSetAgentMachine
     }
 }
 
 /// Lightweight, zero-dependency HTTP Hub running on Network.framework (`NWListener`).
 /// Binds on localhost + Tailscale port (default 7420) so local agents, remote Tailscale machines,
-/// and webhook bots all share one simple, authenticated control plane.
+/// synced Helm clients, and webhook bots all share one simple, authenticated control plane.
 public actor HelmHubServer {
     public static let defaultPort: UInt16 = 7420
 
-    private let database: HelmDatabase
+    internal let database: HelmDatabase
     public let tokenRegistry: AgentSessionTokenRegistry
-    private var delegate: HelmHubDelegate?
+    internal var delegate: HelmHubDelegate?
     private var listener: NWListener?
     public private(set) var port: UInt16 = defaultPort
     public private(set) var isRunning: Bool = false
@@ -174,7 +189,26 @@ public actor HelmHubServer {
         let pathOnly = req.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? req.path
 
         if req.method == "GET", pathOnly == "/api/v1/health" {
-            return .json(200, ["ok": true, "service": "helm-hub", "version": "0.5.1", "port": Int(port)])
+            let machines = (try? await database.listMachines()) ?? []
+            let localName = machines.first(where: { $0.role == .local })?.name ?? Host.current().localizedName ?? "Helm Hub"
+            let onlineCount = max(1, machines.filter { $0.status == .online }.count)
+            return .json(200, [
+                "ok": true,
+                "service": "helm-hub",
+                "version": "0.6.0",
+                "port": Int(port),
+                "hub_name": localName,
+                "online_machines": onlineCount,
+            ])
+        }
+
+        if req.method == "GET", (pathOnly == "/" || pathOnly == "/index.html") {
+            return HTTPResponse(
+                statusCode: 200,
+                reason: "OK",
+                contentType: "text/html; charset=utf-8",
+                body: Data(Self.embeddedWebDashboardHTML.utf8)
+            )
         }
 
         if req.method == "GET", pathOnly == "/runner.py" {
@@ -184,6 +218,11 @@ public actor HelmHubServer {
                 contentType: "text/x-python; charset=utf-8",
                 body: Data(Self.embeddedCrossPlatformRunnerScript.utf8)
             )
+        }
+
+        // 0. Synced Multi-Client Control Plane & 1-Click Tailnet Join
+        if pathOnly.hasPrefix("/api/v1/client/") || pathOnly == "/api/v1/machines/join-tailnet" {
+            return await handleClientSyncRoute(req, path: pathOnly)
         }
 
         // 1. Machine pairing (short pairing code from Helm UI)
@@ -532,7 +571,7 @@ public actor HelmHubServer {
 
     // MARK: - Minimal HTTP/1.1 Parser
 
-    private struct HTTPRequest: Sendable {
+    internal struct HTTPRequest: Sendable {
         let method: String
         let path: String
         let headers: [String: String]
@@ -553,7 +592,7 @@ public actor HelmHubServer {
         }
     }
 
-    private struct HTTPResponse: Sendable {
+    internal struct HTTPResponse: Sendable {
         let statusCode: Int
         let reason: String
         let contentType: String
@@ -561,6 +600,10 @@ public actor HelmHubServer {
 
         static func json(_ code: Int, _ obj: [String: Any]) -> HTTPResponse {
             let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{}".utf8)
+            return jsonData(code, data)
+        }
+
+        static func jsonData(_ code: Int, _ data: Data) -> HTTPResponse {
             let reason: String
             switch code {
             case 200: reason = "OK"
@@ -609,7 +652,7 @@ Helm Cross-Platform Machine Runner (zero dependencies, Python 3.9+)
 Connects any Mac, Linux box, or Windows PC to your Helm Hub over Tailscale,
 runs native Claude Code / Codex / Pi sessions locally, and streams reports back.
 """
-import argparse, json, os, platform, shutil, socket, subprocess, sys, time, urllib.request, urllib.error
+import argparse, base64, json, os, platform, shutil, socket, subprocess, sys, time, urllib.request, urllib.error
 
 def api_request(hub, path, method="GET", token=None, payload=None, timeout=30):
     url = hub.rstrip("/") + path
@@ -644,7 +687,7 @@ def detect_harnesses():
             found.append(name)
     return found
 
-def detect_capabilities():
+def detect_capabilities(active_dispatches=0):
     path = augmented_env()["PATH"]
     caps = ["native"]
     if shutil.which("docker", path=path):
@@ -653,6 +696,56 @@ def detect_capabilities():
         caps.append("git")
     if shutil.which("nvidia-smi", path=path):
         caps.append("gpu")
+    cores = max(1, os.cpu_count() or 1)
+    cpu_pct = 10
+    try:
+        load1 = os.getloadavg()[0]
+        cpu_pct = max(1, min(100, int(round((load1 / cores) * 100))))
+    except Exception:
+        pass
+    total_gb, free_gb = 0.0, 0.0
+    try:
+        if platform.system() == "Darwin":
+            mem_out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
+            total_gb = round(int(mem_out) / 1073741824.0, 1)
+            vm_out = subprocess.check_output(["vm_stat"], text=True, timeout=2)
+            pg = 16384
+            free_p = 0
+            for ln in vm_out.splitlines():
+                if "page size of" in ln:
+                    pg = int(ln.split("page size of")[1].split("bytes")[0].strip())
+                elif any(ln.startswith(k) for k in ("Pages free:", "Pages inactive:", "Pages speculative:")):
+                    free_p += int(ln.split(":")[1].strip().rstrip("."))
+            free_gb = round((free_p * pg) / 1073741824.0, 1)
+        elif os.path.exists("/proc/meminfo"):
+            mi = {}
+            for ln in open("/proc/meminfo"):
+                k, v = ln.split(":", 1)
+                mi[k] = int(v.strip().split()[0])
+            total_gb = round(mi.get("MemTotal", 0) / 1048576.0, 1)
+            free_gb = round(mi.get("MemAvailable", mi.get("MemFree", 0)) / 1048576.0, 1)
+    except Exception:
+        pass
+    repos = set()
+    home = os.path.expanduser("~")
+    for sub in ("Code", "Projects", "Developer", "Repos", "src"):
+        d = os.path.join(home, sub)
+        if os.path.isdir(d):
+            try:
+                for entry in os.listdir(d):
+                    if not entry.startswith(".") and os.path.isdir(os.path.join(d, entry)):
+                        repos.add(entry)
+            except Exception:
+                pass
+    telem = {
+        "cpuLoadPercent": cpu_pct,
+        "freeMemoryGB": free_gb,
+        "totalMemoryGB": total_gb,
+        "cpuCores": cores,
+        "activeDispatchCount": active_dispatches,
+        "workspaceRepos": sorted(repos)[:60],
+    }
+    caps.append("telemetry:" + base64.b64encode(json.dumps(telem).encode("utf-8")).decode("ascii"))
     return caps
 
 def resolve_workdir(default_workspace, payload):
@@ -772,7 +865,20 @@ def run_native_session(hub, token, dispatch_id, session_token, payload, default_
                 content = (ev.get("message") or {}).get("content") or []
                 for blk in content:
                     if isinstance(blk, dict) and blk.get("type") == "tool_use" and (now - last_step_ts) >= 1.5:
-                        push_step(f"Using {blk.get('name', 'tool')}…")
+                        tname = blk.get("name", "tool")
+                        inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                        if isinstance(inp.get("command"), str) and inp["command"].strip():
+                            desc = f"Bash: {inp['command'].strip()[:60]}"
+                        elif isinstance(inp.get("file_path") or inp.get("path"), str):
+                            fp = (inp.get("file_path") or inp.get("path"))
+                            desc = f"{tname}: {os.path.basename(fp)}"
+                        elif isinstance(inp.get("query"), str) and inp["query"].strip():
+                            desc = f"{tname}: {inp['query'].strip()[:55]}"
+                        elif isinstance(inp.get("pattern"), str) and inp["pattern"].strip():
+                            desc = f"{tname}: {inp['pattern'].strip()[:50]}"
+                        else:
+                            desc = f"Using {tname}…"
+                        push_step(desc)
                         last_step_ts = now
                     elif isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
                         last_claude_assistant = blk["text"]

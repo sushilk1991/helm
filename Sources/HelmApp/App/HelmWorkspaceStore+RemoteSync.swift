@@ -1,0 +1,195 @@
+import AppKit
+import Foundation
+import HelmCore
+
+extension HelmWorkspaceStore {
+
+    // MARK: - Unified Multi-Machine Sync (Single View Across All Macs)
+
+    public var activeHubDisplayURL: String {
+        connectedRemoteHubURL ?? controlPlane.tailscaleHubBaseURL
+    }
+
+    public var selectedTargetMachineID: UUID? {
+        get {
+            guard let pid = selectedProject?.id else { return nil }
+            return selectedTargetMachineByProject[pid] ?? nil
+        }
+        set {
+            guard let pid = selectedProject?.id else { return }
+            selectedTargetMachineByProject[pid] = newValue
+        }
+    }
+
+    public var onlineMachines: [MachineNode] {
+        machines.filter { $0.status == .online }
+    }
+
+    public var runningLiveDispatchesForSelectedProject: [LiveDispatchActivity] {
+        guard let pid = selectedProject?.id else { return [] }
+        return activeLiveDispatches.filter { $0.projectID == pid && $0.isRunning }
+    }
+
+    public func ledgerEntry(forTaskID taskID: UUID) -> WorkLedgerEntry? {
+        selectedProjectWorkLedger.last(where: { $0.taskID == taskID })
+    }
+
+    public func liveActivity(forProjectID projectID: UUID, channel: ChatChannelKind) -> LiveDispatchActivity? {
+        let running = activeLiveDispatches.filter { $0.projectID == projectID && $0.isRunning }
+        guard !running.isEmpty else { return nil }
+        if case .direct(let aid) = channel {
+            return running.first(where: { $0.agentID == aid }) ?? running.first
+        }
+        return running.first
+    }
+
+    @discardableResult
+    public func autoConnectSavedRemoteHubIfReachable() async -> Bool {
+        guard let saved = RemoteHubClient.loadSavedConfig() else { return false }
+        let healthy = await RemoteHubClient.checkHubHealth(hubURL: saved.hubURL)
+        guard healthy else { return false }
+        await activateRemoteHubSession(config: saved)
+        return true
+    }
+
+    public func scanTailscaleHubs() async {
+        let hubs = await TailscaleDiscovery.discoverActiveHubs(from: controlPlane.tailscaleStatus)
+        self.discoveredTailscaleHubs = hubs
+    }
+
+    public func quickConnectToDiscoveredHub(_ hub: DiscoveredHelmHub) async throws {
+        let cfg = try await RemoteHubClient.quickJoinTailnet(hubURL: hub.hubURL)
+        await activateRemoteHubSession(config: cfg)
+    }
+
+    public func activateRemoteHubSession(config: HelmNodeClient.Config) async {
+        // Stop local hub so this Mac acts cleanly as a synced client + native runner for the primary Hub
+        await controlPlane.stopHub()
+        await controlPlane.nodeClient.startLoop(with: config)
+        RemoteHubClient.saveConfig(config)
+        self.isConnectedAsRemoteNode = true
+        self.connectedRemoteHubURL = config.hubURL
+        self.connectedRemoteAuthToken = config.authToken
+        self.showOnboarding = false
+        self.hasCompletedOnboarding = true
+
+        // Immediate initial pull so the single view populates right away
+        await pullRemoteSnapshotOnce()
+
+        remoteSyncTask?.cancel()
+        remoteSyncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled else { break }
+                await self?.pullRemoteSnapshotOnce()
+            }
+        }
+    }
+
+    public func pullRemoteSnapshotOnce() async {
+        guard isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL else { return }
+        do {
+            let snap = try await RemoteHubClient.fetchSnapshot(hubURL: hubURL, authToken: connectedRemoteAuthToken)
+            self.connectedRemoteHubName = snap.hubName
+            controlPlane.applyRemoteSnapshot(snap)
+            for p in snap.projects {
+                let k = p.id.uuidString
+                let msgs = snap.chatMessagesByProject[k] ?? []
+                chatMessagesByProject[p.id] = msgs
+                workFeedByProject[p.id] = snap.workFeedByProject[k] ?? []
+                routinesByProject[p.id] = snap.routinesByProject[k] ?? []
+                if let pending = pendingChatMessagesByProject[p.id], !pending.isEmpty {
+                    let persistedContents = Set(msgs.filter { $0.senderKind == .user }.map(\.content))
+                    let remaining = pending.filter { !persistedContents.contains($0.content) }
+                    pendingChatMessagesByProject[p.id] = remaining.isEmpty ? nil : remaining
+                }
+            }
+            if selectedProjectID == nil || !snap.projects.contains(where: { $0.id == selectedProjectID }) {
+                selectedProjectID = snap.projects.first?.id
+            }
+            if selectedAgentID == nil {
+                selectedAgentID = selectedProjectAgents.first?.id
+            }
+        } catch {
+            // Keep existing mirrored UI intact on transient Tailscale hiccups
+        }
+    }
+
+    public func rerouteTaskToMachine(
+        projectID: UUID? = nil,
+        taskID: UUID?,
+        targetMachineID: UUID?,
+        promptOverride: String? = nil,
+        channel: ChatChannelKind? = nil,
+        agentID: UUID? = nil
+    ) async {
+        guard let pid = projectID ?? selectedProject?.id else { return }
+        let ch = channel ?? selectedChatChannel
+        bannerErrorMessage = nil
+        if isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL {
+            do {
+                try await RemoteHubClient.rerouteTask(
+                    hubURL: hubURL,
+                    authToken: connectedRemoteAuthToken,
+                    projectID: pid,
+                    taskID: taskID,
+                    targetMachineID: targetMachineID,
+                    promptOverride: promptOverride,
+                    channel: ch,
+                    agentID: agentID
+                )
+                await pullRemoteSnapshotOnce()
+            } catch {
+                bannerErrorMessage = error.localizedDescription
+            }
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.controlPlane.rerouteTaskToMachine(
+                    projectID: pid,
+                    taskID: taskID,
+                    targetMachineID: targetMachineID,
+                    promptOverride: promptOverride,
+                    channel: ch,
+                    agentID: agentID
+                )
+                await self.refreshProjectDetails(projectID: pid, notifyExceptions: true)
+            } catch {
+                self.bannerErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func setAgentPreferredMachine(agentID: UUID, machineID: UUID?) async {
+        if isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL {
+            do {
+                try await RemoteHubClient.setAgentMachine(
+                    hubURL: hubURL,
+                    authToken: connectedRemoteAuthToken,
+                    agentID: agentID,
+                    machineID: machineID
+                )
+                await pullRemoteSnapshotOnce()
+            } catch {
+                bannerErrorMessage = error.localizedDescription
+            }
+            return
+        }
+        do {
+            try await controlPlane.setAgentPreferredMachine(agentID: agentID, machineID: machineID)
+            if let pid = selectedProject?.id {
+                await refreshProjectDetails(projectID: pid, notifyExceptions: false)
+            }
+        } catch {
+            bannerErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func openHubWebConsole() {
+        if let url = URL(string: activeHubDisplayURL) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}

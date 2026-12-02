@@ -42,6 +42,45 @@ extension HelmControlPlane {
                 await MainActor.run {
                     _ = Task { try? await self.reloadMachines() }
                 }
+            },
+            onClientSnapshot: { [weak self] in
+                guard let self else { return nil }
+                return await self.buildClientSnapshotData()
+            },
+            onClientSendChat: { [weak self] projectID, channelRaw, content, machineOverrideID in
+                guard let self else { return ["ok": "false", "error": "Hub unavailable."] }
+                return try await self.handleClientSendChat(
+                    projectID: projectID,
+                    channelRaw: channelRaw,
+                    content: content,
+                    machineOverrideID: machineOverrideID
+                )
+            },
+            onClientRerouteTask: { [weak self] projectID, taskID, targetMachineID, promptOverride, channelRaw, agentID in
+                guard let self else { return ["ok": "false", "error": "Hub unavailable."] }
+                return try await self.handleClientRerouteTask(
+                    projectID: projectID,
+                    taskID: taskID,
+                    targetMachineID: targetMachineID,
+                    promptOverride: promptOverride,
+                    channelRaw: channelRaw,
+                    agentID: agentID
+                )
+            },
+            onClientResolveException: { [weak self] exceptionID, action, note in
+                guard let self else { return }
+                let res: ExceptionResolution
+                switch action.lowercased() {
+                case "approve": res = .approve
+                case "retry": res = .retry
+                case "redirect": res = .redirect(note: note ?? "Continue with updated guidance.")
+                default: res = .abort
+                }
+                _ = try await self.resolveException(exceptionID: exceptionID, resolution: res)
+            },
+            onClientSetAgentMachine: { [weak self] agentID, machineID in
+                guard let self else { return }
+                try await self.setAgentPreferredMachine(agentID: agentID, machineID: machineID)
             }
         )
         await hubServer.setDelegate(delegate)
@@ -83,16 +122,20 @@ extension HelmControlPlane {
         let existing = (try? await database.listMachines()) ?? []
         let localHost = ts.selfDNSName ?? Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let localHarnesses = HelmNodeClient.detectLocalHarnesses()
+        let activeCounts = (try? await database.activeDispatchCountsByMachine()) ?? [:]
 
         if var localNode = existing.first(where: { $0.role == .local }) {
+            let localActive = activeCounts[localNode.id] ?? 0
+            let telemetry = FleetScheduler.captureLocalTelemetry(activeDispatches: localActive)
             localNode.hostname = localHost
             localNode.tailscaleIP = ts.selfIP
             localNode.harnesses = localHarnesses
-            localNode.capabilities = ["native", "macos", "git", "hub"]
+            localNode.capabilities = telemetry.embedding(into: ["native", "macos", "git", "hub"])
             localNode.status = .online
             localNode.lastSeenAt = Date()
             try? await database.upsertMachine(localNode)
         } else {
+            let telemetry = FleetScheduler.captureLocalTelemetry(activeDispatches: 0)
             let localNode = MachineNode(
                 name: Host.current().localizedName ?? "This Mac",
                 hostname: localHost,
@@ -100,7 +143,7 @@ extension HelmControlPlane {
                 osName: "macOS",
                 role: .local,
                 status: .online,
-                capabilities: ["native", "macos", "git", "hub"],
+                capabilities: telemetry.embedding(into: ["native", "macos", "git", "hub"]),
                 harnesses: localHarnesses,
                 defaultWorkspaceRoot: NSHomeDirectory(),
                 lastSeenAt: Date()
@@ -175,29 +218,238 @@ extension HelmControlPlane {
         return "curl -X POST \(url) -H \"Authorization: Bearer \(token)\" -H \"Content-Type: application/json\" -d '{\"message\":\"Run check\"}'"
     }
 
-    // MARK: - Live Activity Feed (Advanced View)
+    // MARK: - Live Activity Feed (Unified Single View & Synced Clients)
 
     public func recordLiveStep(dispatchID: UUID, projectID: UUID?, machineName: String, step: String) {
-        let isDone = step.lowercased() == "completed" || step.lowercased() == "failed"
+        let lower = step.lowercased()
+        let isDone = lower == "completed" || lower == "failed" || lower.hasPrefix("moved to ")
         if let idx = liveActivities.firstIndex(where: { $0.id == dispatchID }) {
             liveActivities[idx].latestStep = step
+            liveActivities[idx].machineName = machineName
             liveActivities[idx].isRunning = !isDone
-        } else if let pid = projectID {
-            let agentName = agentsByProject[pid]?.first?.name ?? "Agent"
-            liveActivities.insert(LiveDispatchActivity(
-                id: dispatchID,
-                projectID: pid,
-                agentID: UUID(),
-                agentName: agentName,
-                machineName: machineName,
-                taskTitle: "Active Session",
-                latestStep: step,
-                isRunning: !isDone
-            ), at: 0)
-            if liveActivities.count > 20 {
-                liveActivities = Array(liveActivities.prefix(20))
+            return
+        }
+        let pid = projectID ?? projects.first?.id ?? UUID()
+        let agentName = agentsByProject[pid]?.first?.name ?? "Agent"
+        let placeholder = LiveDispatchActivity(
+            id: dispatchID,
+            projectID: pid,
+            taskID: nil,
+            agentID: UUID(),
+            agentName: agentName,
+            machineID: machines.first(where: { $0.name == machineName })?.id,
+            machineName: machineName,
+            backendName: "claude",
+            placementReason: "Auto",
+            taskTitle: "Active Session",
+            latestStep: step,
+            isRunning: !isDone
+        )
+        liveActivities.insert(placeholder, at: 0)
+        if liveActivities.count > 25 {
+            liveActivities = Array(liveActivities.prefix(25))
+        }
+        // Hydrate full dispatch metadata (taskID, agentName, backendName, placementReason) asynchronously
+        Task { [weak self] in
+            guard let self,
+                  let item = try? await self.database.fetchDispatch(dispatchID: dispatchID) else { return }
+            let payloadObj = (try? JSONSerialization.jsonObject(with: Data(item.payloadJSON.utf8)) as? [String: Any]) ?? [:]
+            let resolvedAgentName = (payloadObj["agent_name"] as? String)
+                ?? self.agentsByProject[item.projectID]?.first(where: { $0.id == item.agentID })?.name
+                ?? agentName
+            let resolvedBackend = (payloadObj["backend"] as? String) ?? "claude"
+            let resolvedReason = (payloadObj["placement_reason"] as? String) ?? "Auto"
+            let resolvedTitle = (payloadObj["task_title"] as? String) ?? "Active Session"
+            await MainActor.run {
+                if let idx = self.liveActivities.firstIndex(where: { $0.id == dispatchID }) {
+                    let existing = self.liveActivities[idx]
+                    self.liveActivities[idx] = LiveDispatchActivity(
+                        id: dispatchID,
+                        projectID: item.projectID,
+                        taskID: item.taskID,
+                        agentID: item.agentID,
+                        agentName: resolvedAgentName,
+                        machineID: item.machineID,
+                        machineName: machineName,
+                        backendName: resolvedBackend,
+                        placementReason: resolvedReason,
+                        taskTitle: resolvedTitle,
+                        latestStep: existing.latestStep,
+                        startedAt: existing.startedAt,
+                        isRunning: existing.isRunning
+                    )
+                }
             }
         }
+    }
+
+    // MARK: - Multi-Client Synced Control Plane & Task Rerouting
+
+    public func setAgentPreferredMachine(agentID: UUID, machineID: UUID?) async throws {
+        guard var agent = try await database.fetchAgent(id: agentID) else {
+            throw ControlPlaneError.invalidInput("Agent not found.")
+        }
+        agent.preferredMachineID = machineID
+        try await database.updateAgent(agent)
+        self.agentsByProject[agent.projectID] = try await database.listAgents(projectID: agent.projectID)
+    }
+
+    /// Fences any active dispatch for `taskID` and re-runs the work on `targetMachineID` (or Smart Auto if nil).
+    @discardableResult
+    public func rerouteTaskToMachine(
+        projectID: UUID,
+        taskID: UUID?,
+        targetMachineID: UUID?,
+        promptOverride: String? = nil,
+        channel: ChatChannelKind = .crew,
+        agentID: UUID? = nil
+    ) async throws -> String {
+        guard let project = try await database.fetchProject(id: projectID) else {
+            throw ControlPlaneError.projectNotFound(projectID)
+        }
+        let agents = try await database.listAgents(projectID: projectID)
+        guard !agents.isEmpty else {
+            throw ControlPlaneError.invalidInput("No agents available in '\(project.name)'.")
+        }
+
+        let targetMachineName = targetMachineID.flatMap { mid in machines.first(where: { $0.id == mid })?.name } ?? "Auto (Smart)"
+        var resolvedPrompt = promptOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var resolvedAgentID = agentID
+
+        if let taskID {
+            try? await database.fenceActiveDispatches(taskID: taskID)
+            for idx in liveActivities.indices where liveActivities[idx].taskID == taskID && liveActivities[idx].isRunning {
+                liveActivities[idx].isRunning = false
+                liveActivities[idx].latestStep = "Moved to \(targetMachineName)"
+            }
+            let tasks = (try? await database.listTasks(projectID: projectID)) ?? []
+            if let existing = tasks.first(where: { $0.id == taskID }) {
+                if resolvedPrompt.isEmpty { resolvedPrompt = existing.instructions }
+                if resolvedAgentID == nil { resolvedAgentID = existing.assignedAgentID }
+            }
+        }
+
+        if resolvedPrompt.isEmpty {
+            let msgs = (try? await database.listChatMessages(projectID: projectID, channel: channel, limit: 20)) ?? []
+            resolvedPrompt = msgs.last(where: { $0.senderKind == .user })?.content ?? project.goal
+        }
+        let targetAgent = resolvedAgentID.flatMap { aid in agents.first(where: { $0.id == aid }) }
+            ?? agents.first(where: { $0.role == .orchestrator })
+            ?? agents[0]
+
+        return try await executeDelegatedSubtask(
+            projectID: projectID,
+            targetAgentID: targetAgent.id,
+            targetMachineID: targetMachineID,
+            prompt: resolvedPrompt,
+            fromAgentName: "Moved to \(targetMachineName)",
+            channel: channel,
+            forceAutoWhenNil: targetMachineID == nil
+        )
+    }
+
+    internal func buildClientSnapshotData() async -> Data? {
+        let currentProjects = (try? await database.listProjects()) ?? self.projects
+        let currentMachines = (try? await database.listMachines()) ?? self.machines
+        var agentsMap: [String: [AgentProfile]] = [:]
+        var tasksMap: [String: [DelegatedTask]] = [:]
+        var chatMap: [String: [ChatMessage]] = [:]
+        var workFeedMap: [String: [AgentWorkEntry]] = [:]
+        var ledgerMap: [String: [WorkLedgerEntry]] = [:]
+        var mailMap: [String: [AgentMailMessage]] = [:]
+        var excMap: [String: [ExceptionAlert]] = [:]
+        var routinesMap: [String: [ProjectRoutine]] = [:]
+
+        for p in currentProjects {
+            let k = p.id.uuidString
+            agentsMap[k] = (try? await database.listAgents(projectID: p.id)) ?? []
+            tasksMap[k] = (try? await database.listTasks(projectID: p.id)) ?? []
+            chatMap[k] = (try? await database.listChatMessages(projectID: p.id, channel: nil, limit: 150)) ?? []
+            workFeedMap[k] = (try? await database.listAgentWorkEntries(projectID: p.id, agentID: nil, limit: 150)) ?? []
+            ledgerMap[k] = (try? await database.listWorkLedger(projectID: p.id, afterSeq: 0, limit: 60)) ?? []
+            mailMap[k] = (try? await database.listProjectMail(projectID: p.id, limit: 60)) ?? []
+            excMap[k] = (try? await database.listExceptions(projectID: p.id, openOnly: true)) ?? []
+            routinesMap[k] = (try? await database.listRoutines(projectID: p.id)) ?? []
+        }
+
+        let hubName = currentMachines.first(where: { $0.role == .local })?.name
+            ?? Host.current().localizedName
+            ?? "Helm Hub"
+        let snap = RemoteFleetSnapshot(
+            hubName: hubName,
+            hubURL: tailscaleHubBaseURL,
+            version: "0.6.0",
+            machines: currentMachines,
+            projects: currentProjects,
+            agentsByProject: agentsMap,
+            tasksByProject: tasksMap,
+            chatMessagesByProject: chatMap,
+            workFeedByProject: workFeedMap,
+            workLedgerByProject: ledgerMap,
+            mailByProject: mailMap,
+            openExceptionsByProject: excMap,
+            routinesByProject: routinesMap,
+            liveActivities: self.liveActivities
+        )
+        return try? HelmJSON.makeEncoder().encode(snap)
+    }
+
+    internal func handleClientSendChat(
+        projectID: UUID,
+        channelRaw: String,
+        content: String,
+        machineOverrideID: UUID?
+    ) async throws -> [String: String] {
+        let channel: ChatChannelKind
+        if channelRaw.hasPrefix("direct:"), let aid = UUID(uuidString: String(channelRaw.dropFirst(7))) {
+            channel = .direct(agentID: aid)
+        } else {
+            channel = .crew
+        }
+        let messageID = UUID()
+        if let machineOverrideID {
+            self.nextMachineOverrideByMessageID[messageID] = machineOverrideID
+        }
+        // Run async so the remote client gets an immediate ACK and watches live streaming via snapshot
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.sendChatMessageAndWait(
+                projectID: projectID,
+                channel: channel,
+                content: content,
+                messageID: messageID
+            )
+            try? await self.refreshProjectFleetState(projectID: projectID)
+        }
+        return ["ok": "true", "message_id": messageID.uuidString]
+    }
+
+    internal func handleClientRerouteTask(
+        projectID: UUID,
+        taskID: UUID?,
+        targetMachineID: UUID?,
+        promptOverride: String?,
+        channelRaw: String?,
+        agentID: UUID?
+    ) async throws -> [String: String] {
+        let channel: ChatChannelKind
+        if let raw = channelRaw, raw.hasPrefix("direct:"), let aid = UUID(uuidString: String(raw.dropFirst(7))) {
+            channel = .direct(agentID: aid)
+        } else {
+            channel = .crew
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.rerouteTaskToMachine(
+                projectID: projectID,
+                taskID: taskID,
+                targetMachineID: targetMachineID,
+                promptOverride: promptOverride,
+                channel: channel,
+                agentID: agentID
+            )
+        }
+        return ["ok": "true"]
     }
 
     // MARK: - Orchestrator Delegation, Mailbox Wakeup, Holds & Webhooks
@@ -207,7 +459,9 @@ extension HelmControlPlane {
         targetAgentID: UUID,
         targetMachineID: UUID?,
         prompt: String,
-        fromAgentName: String?
+        fromAgentName: String?,
+        channel: ChatChannelKind = .crew,
+        forceAutoWhenNil: Bool = false
     ) async throws -> String {
         guard let project = try await database.fetchProject(id: projectID) else {
             throw ControlPlaneError.projectNotFound(projectID)
@@ -216,8 +470,8 @@ extension HelmControlPlane {
         guard var targetAgent = agents.first(where: { $0.id == targetAgentID }) else {
             throw ControlPlaneError.invalidInput("Target agent not found.")
         }
-        if let targetMachineID {
-            targetAgent.preferredMachineID = targetMachineID
+        if forceAutoWhenNil && targetMachineID == nil {
+            targetAgent.preferredMachineID = nil
         }
         let header = fromAgentName.map { "Delegated by \($0): " } ?? ""
         let task = DelegatedTask(
@@ -252,7 +506,8 @@ extension HelmControlPlane {
             agent: targetAgent,
             task: task,
             stepIndex: 1,
-            maxTurns: 12
+            maxTurns: 12,
+            machineOverrideID: targetMachineID
         )
         switch outcome {
         case .completed(let summary, _, _):
@@ -263,7 +518,7 @@ extension HelmControlPlane {
             try? await database.updateTask(updated)
             try? await database.insertChatMessage(ChatMessage(
                 projectID: projectID,
-                channelKind: .crew,
+                channelKind: channel,
                 senderKind: targetAgent.role == .orchestrator ? .orchestrator : .agent,
                 senderAgentID: targetAgent.id,
                 senderName: targetAgent.name,
@@ -367,6 +622,41 @@ extension HelmControlPlane {
         }
         let run = try await runRoutineNow(routineID: routineID)
         return run.summary
+    }
+
+    /// Applies a live synced snapshot fetched from a remote Helm Hub so any connected Mac
+    /// renders the exact same single view as the Hub in real time.
+    public func applyRemoteSnapshot(_ snapshot: RemoteFleetSnapshot) {
+        self.projects = snapshot.projects
+        self.machines = snapshot.machines
+        self.liveActivities = snapshot.liveActivities
+        var agents: [UUID: [AgentProfile]] = [:]
+        var tasks: [UUID: [DelegatedTask]] = [:]
+        var chats: [UUID: [ChatMessage]] = [:]
+        var work: [UUID: [AgentWorkEntry]] = [:]
+        var ledger: [UUID: [WorkLedgerEntry]] = [:]
+        var mail: [UUID: [AgentMailMessage]] = [:]
+        var excs: [UUID: [ExceptionAlert]] = [:]
+        var routines: [UUID: [ProjectRoutine]] = [:]
+        for p in snapshot.projects {
+            let k = p.id.uuidString
+            agents[p.id] = snapshot.agentsByProject[k] ?? []
+            tasks[p.id] = snapshot.tasksByProject[k] ?? []
+            chats[p.id] = snapshot.chatMessagesByProject[k] ?? []
+            work[p.id] = snapshot.workFeedByProject[k] ?? []
+            ledger[p.id] = snapshot.workLedgerByProject[k] ?? []
+            mail[p.id] = snapshot.mailByProject[k] ?? []
+            excs[p.id] = snapshot.openExceptionsByProject[k] ?? []
+            routines[p.id] = snapshot.routinesByProject[k] ?? []
+        }
+        self.agentsByProject = agents
+        self.tasksByProject = tasks
+        self.chatMessagesByProject = chats
+        self.workFeedByProject = work
+        self.workLedgerByProject = ledger
+        self.mailByProject = mail
+        self.openExceptionsByProject = excs
+        self.routinesByProject = routines
     }
 
     private func refreshProjectFleetState(projectID: UUID) async throws {

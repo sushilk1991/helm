@@ -384,6 +384,29 @@ extension HelmDatabase {
         try stepDone(stmt)
     }
 
+    public func activeDispatchCountsByMachine() throws -> [UUID: Int] {
+        let sql = """
+        SELECT machine_id, COUNT(*)
+        FROM dispatch_outbox
+        WHERE status IN ('pending', 'dispatched') AND machine_id IS NOT NULL
+        GROUP BY machine_id;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        var counts: [UUID: Int] = [:]
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else {
+                throw HelmDatabaseError.stepFailed(code: rc, message: lastErrorMessage())
+            }
+            if let idStr = columnText(stmt, index: 0), let mid = UUID(uuidString: idStr) {
+                counts[mid] = Int(sqlite3_column_int(stmt, 1))
+            }
+        }
+        return counts
+    }
+
     public func fetchDispatch(dispatchID: UUID) throws -> DispatchOutboxItem? {
         let sql = """
         SELECT id, dispatch_id, project_id, task_id, agent_id, machine_id,

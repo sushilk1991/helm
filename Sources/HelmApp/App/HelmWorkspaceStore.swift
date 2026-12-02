@@ -158,6 +158,13 @@ public final class HelmWorkspaceStore {
     /// live cross-machine session steps, shared Work Ledger, and teammate mailbox activity.
     public var showAdvancedActivity: Bool = false
     public var isConnectedAsRemoteNode: Bool = false
+    public var connectedRemoteHubURL: String? = nil
+    public var connectedRemoteHubName: String? = nil
+    public var connectedRemoteAuthToken: String? = nil
+    public var discoveredTailscaleHubs: [DiscoveredHelmHub] = []
+    /// Per-project machine override in the chat composer (`nil` = Smart Auto Compute Placement).
+    public var selectedTargetMachineByProject: [UUID: UUID?] = [:]
+    internal var remoteSyncTask: Task<Void, Never>?
     public var textScale: Double = 1.0 {
         didSet {
             let clamped = Self.clampTextScale(textScale)
@@ -722,29 +729,36 @@ public final class HelmWorkspaceStore {
     // MARK: - Lifecycle & Polling
 
     public func bootstrapInteractive() async {
-        Task {
-            await controlPlane.startHub()
-        }
         Task.detached(priority: .utility) { [ocrService] in
             await ocrService.warmUpInBackground()
         }
         environmentStatus = LocalEnvironmentStatus.detect()
         cliAuthManager.refreshAllStatuses()
-        await reloadAll()
-        if selectedProjectID == nil {
-            selectedProjectID = controlPlane.projects.first?.id
-        }
-        if selectedAgentID == nil {
-            selectedAgentID = selectedProjectAgents.first?.id
-        }
-        if controlPlane.projects.isEmpty && !hasCompletedOnboarding {
-            showOnboarding = true
-            isInspectorVisible = false
+
+        // If this Mac is already paired to a live primary Hub on Tailscale (via ~/.helm-client.json
+        // or ~/.helm-runner.json), automatically sync into the unified single view!
+        let syncedRemote = await autoConnectSavedRemoteHubIfReachable()
+        if !syncedRemote {
+            Task {
+                await controlPlane.startHub()
+                await self.scanTailscaleHubs()
+            }
+            await reloadAll()
+            if selectedProjectID == nil {
+                selectedProjectID = controlPlane.projects.first?.id
+            }
+            if selectedAgentID == nil {
+                selectedAgentID = selectedProjectAgents.first?.id
+            }
+            if controlPlane.projects.isEmpty && !hasCompletedOnboarding {
+                showOnboarding = true
+                isInspectorVisible = false
+            }
+            await resumeProjectsAfterUpdateIfNeeded()
+            ensurePollingState()
+            startRoutineSchedulerIfNeeded()
         }
         settleHelmCounter += 1
-        await resumeProjectsAfterUpdateIfNeeded()
-        ensurePollingState()
-        startRoutineSchedulerIfNeeded()
         updateManager.startPeriodicChecks()
     }
 
@@ -777,7 +791,12 @@ public final class HelmWorkspaceStore {
     }
 
     public func refreshMachinesAndTailscale() async {
+        if isConnectedAsRemoteNode {
+            await pullRemoteSnapshotOnce()
+            return
+        }
         await controlPlane.refreshTailscaleAndMachines()
+        await scanTailscaleHubs()
     }
 
     @discardableResult
@@ -800,14 +819,28 @@ public final class HelmWorkspaceStore {
     }
 
     public func connectThisMacToHub(hubURL: String, pairingCode: String) async throws {
-        let cfg = try await controlPlane.nodeClient.pair(hubURL: hubURL, pairingCode: pairingCode)
-        await controlPlane.nodeClient.startLoop(with: cfg)
-        isConnectedAsRemoteNode = true
+        let trimmedCode = pairingCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cfg: HelmNodeClient.Config
+        if trimmedCode.isEmpty {
+            cfg = try await RemoteHubClient.quickJoinTailnet(hubURL: hubURL)
+        } else {
+            cfg = try await controlPlane.nodeClient.pair(hubURL: hubURL, pairingCode: trimmedCode)
+        }
+        await activateRemoteHubSession(config: cfg)
     }
 
     public func disconnectFromRemoteHub() async {
+        remoteSyncTask?.cancel()
+        remoteSyncTask = nil
         await controlPlane.nodeClient.disconnect()
+        RemoteHubClient.clearSavedConfig()
         isConnectedAsRemoteNode = false
+        connectedRemoteHubURL = nil
+        connectedRemoteHubName = nil
+        connectedRemoteAuthToken = nil
+        await controlPlane.startHub()
+        await reloadAll()
+        await scanTailscaleHubs()
     }
 
     public func reloadAll() async {
@@ -1096,6 +1129,8 @@ public final class HelmWorkspaceStore {
     }
 
     public func stopPollingForTermination() {
+        remoteSyncTask?.cancel()
+        remoteSyncTask = nil
         routineSchedulerTask?.cancel()
         routineSchedulerTask = nil
         pollingTask?.cancel()
@@ -1361,6 +1396,35 @@ public final class HelmWorkspaceStore {
         pollingGraceDeadline = Date().addingTimeInterval(3.0)
         ensurePollingState(forceStart: true)
 
+        let machineOverrideID = selectedTargetMachineByProject[targetProjectID] ?? nil
+
+        if isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL {
+            do {
+                try await RemoteHubClient.sendChat(
+                    hubURL: hubURL,
+                    authToken: connectedRemoteAuthToken,
+                    projectID: targetProjectID,
+                    channel: targetChannel,
+                    content: trimmed,
+                    machineOverrideID: machineOverrideID
+                )
+                await pullRemoteSnapshotOnce()
+                let outcome = ChatSendOutcome(succeeded: true, didPersistUserMessage: true)
+                lastChatSendOutcomeByProject[targetProjectID] = outcome
+                return outcome
+            } catch {
+                pendingChatMessagesByProject[targetProjectID]?.removeAll { $0.id == optimistic.id }
+                chatErrorByProject[targetProjectID] = error.localizedDescription
+                let outcome = ChatSendOutcome(succeeded: false, didPersistUserMessage: false)
+                lastChatSendOutcomeByProject[targetProjectID] = outcome
+                return outcome
+            }
+        }
+
+        if let machineOverrideID {
+            controlPlane.nextMachineOverrideByMessageID[optimistic.id] = machineOverrideID
+        }
+
         do {
             _ = try await controlPlane.sendChatMessage(
                 projectID: targetProjectID,
@@ -1458,6 +1522,21 @@ public final class HelmWorkspaceStore {
 
     public func resolveException(_ alert: ExceptionAlert, resolution: ExceptionResolution) async {
         bannerErrorMessage = nil
+        if isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL {
+            do {
+                try await RemoteHubClient.resolveException(
+                    hubURL: hubURL,
+                    authToken: connectedRemoteAuthToken,
+                    exceptionID: alert.id,
+                    resolution: resolution
+                )
+                notificationCoordinator.clearNotified(exceptionID: alert.id)
+                await pullRemoteSnapshotOnce()
+            } catch {
+                bannerErrorMessage = error.localizedDescription
+            }
+            return
+        }
         do {
             _ = try await controlPlane.resolveException(exceptionID: alert.id, resolution: resolution)
             notificationCoordinator.clearNotified(exceptionID: alert.id)

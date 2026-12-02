@@ -53,14 +53,18 @@ public enum NativeHarnessRunner {
 
         let machineLines = machines.map { m in
             let harnesses = m.harnesses.isEmpty ? "native" : m.harnesses.joined(separator: ", ")
-            return "- \(m.name) (\(m.osName), \(m.status.rawValue), harnesses: \(harnesses))"
+            let load = m.compactLoadSummary
+            let repoName = project.workspaceRoot.lastPathComponent.lowercased()
+            let hasRepo = m.role == .local || (m.telemetry?.workspaceRepos.contains(where: { $0.lowercased() == repoName }) ?? false)
+            let repoTag = hasRepo ? ", repo ready" : ""
+            return "- \(m.name) (\(m.osName), \(m.status.rawValue), \(load), harnesses: \(harnesses)\(repoTag))"
         }.joined(separator: "\n")
 
         let leadDirective: String
         if agent.role == .orchestrator {
             leadDirective = """
             You are the Lead Orchestrator for '\(project.name)'.
-            Coordinate the team actively: check what teammates already worked on, delegate specialist or heavy-compute work to teammates or connected Tailscale machines when helpful, synthesize clear reports, and only escalate genuine blockers to the human.
+            Coordinate the team actively: check what teammates already worked on, delegate specialist or parallel work to teammates (omit `--machine` to let Helm's Smart Compute Scheduler auto-pick the best idle machine across the fleet, or pass `--machine` to target a specific machine), synthesize clear reports, and only escalate genuine blockers to the human.
             """
         } else {
             leadDirective = """

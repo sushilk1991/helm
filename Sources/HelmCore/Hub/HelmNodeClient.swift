@@ -35,6 +35,8 @@ public actor HelmNodeClient {
         }
         let ts = await TailscaleDiscovery.discover()
         let harnesses = Self.detectLocalHarnesses()
+        let telemetry = FleetScheduler.captureLocalTelemetry(activeDispatches: 0)
+        let caps = telemetry.embedding(into: ["native", "macos", "git"])
         let body: [String: Any] = [
             "code": pairingCode.trimmingCharacters(in: .whitespacesAndNewlines),
             "name": machineName,
@@ -42,7 +44,7 @@ public actor HelmNodeClient {
             "tailscale_ip": ts.selfIP ?? "",
             "os": "macOS",
             "harnesses": harnesses,
-            "capabilities": ["native", "macos", "git"],
+            "capabilities": caps,
             "workspace_root": NSHomeDirectory(),
         ]
         var req = URLRequest(url: url)
@@ -135,9 +137,16 @@ public actor HelmNodeClient {
                             Task { await self.sendEvent(config: config, dispatchID: dispatchID, step: step) }
                         }
                     )
-                    await sendComplete(config: config, dispatchID: dispatchID, ok: true, output: result.text, files: result.touchedFiles)
+                    await sendComplete(
+                        config: config,
+                        dispatchID: dispatchID,
+                        ok: true,
+                        output: result.text,
+                        files: result.touchedFiles,
+                        sessionID: result.nativeSessionID
+                    )
                 } catch {
-                    await sendComplete(config: config, dispatchID: dispatchID, ok: false, output: error.localizedDescription, files: [])
+                    await sendComplete(config: config, dispatchID: dispatchID, ok: false, output: error.localizedDescription, files: [], sessionID: nil)
                 }
                 await sendHeartbeat(config: config, activeTask: "")
             }
@@ -151,10 +160,12 @@ public actor HelmNodeClient {
         req.httpMethod = "POST"
         req.setValue("Bearer \(config.authToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let telemetry = FleetScheduler.captureLocalTelemetry(activeDispatches: activeTask.isEmpty ? 0 : 1)
+        let caps = telemetry.embedding(into: ["native", "macos", "git"])
         let body: [String: Any] = [
             "os": "macOS",
             "harnesses": Self.detectLocalHarnesses(),
-            "capabilities": ["native", "macos", "git"],
+            "capabilities": caps,
             "active_task": activeTask,
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -182,17 +193,21 @@ public actor HelmNodeClient {
         _ = try? await URLSession.shared.data(for: req)
     }
 
-    private func sendComplete(config: Config, dispatchID: String, ok: Bool, output: String, files: [String]) async {
+    private func sendComplete(config: Config, dispatchID: String, ok: Bool, output: String, files: [String], sessionID: String?) async {
         guard let url = URL(string: "\(config.hubURL)/api/v1/dispatches/\(dispatchID)/complete") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("Bearer \(config.authToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+        var payload: [String: Any] = [
             "ok": ok,
             "output": output,
             "touched_files": files,
-        ])
+        ]
+        if let sessionID, !sessionID.isEmpty {
+            payload["session_id"] = sessionID
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         _ = try? await URLSession.shared.data(for: req)
     }
 

@@ -254,6 +254,101 @@ public struct MachineNode: Identifiable, Codable, Sendable, Equatable, Hashable 
         let part2 = String((0..<4).map { _ in chars.randomElement()! })
         return "\(part1)-\(part2)"
     }
+
+    public var telemetry: MachineTelemetry? {
+        MachineTelemetry.extract(from: capabilities)
+    }
+
+    public var humanCapabilities: [String] {
+        capabilities.filter { !$0.hasPrefix(MachineTelemetry.capabilityPrefix) }
+    }
+
+    public var compactLoadSummary: String {
+        guard let t = telemetry else {
+            return activeTaskSummary.map { "Busy · \($0)" } ?? (status == .online ? "Idle" : status.rawValue.capitalized)
+        }
+        var parts: [String] = []
+        if t.activeDispatchCount > 0 {
+            parts.append("\(t.activeDispatchCount) active")
+        } else if let active = activeTaskSummary, !active.isEmpty {
+            parts.append("Busy")
+        } else {
+            parts.append("Idle")
+        }
+        parts.append("\(t.cpuLoadPercent)% CPU")
+        if t.freeMemoryGB > 0.1 {
+            parts.append(String(format: "%.0f GB free", t.freeMemoryGB))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+public struct MachineTelemetry: Codable, Sendable, Equatable, Hashable {
+    public static let capabilityPrefix = "telemetry:"
+
+    public var cpuLoadPercent: Int
+    public var freeMemoryGB: Double
+    public var totalMemoryGB: Double
+    public var cpuCores: Int
+    public var activeDispatchCount: Int
+    public var workspaceRepos: [String]
+
+    public init(
+        cpuLoadPercent: Int = 0,
+        freeMemoryGB: Double = 0,
+        totalMemoryGB: Double = 0,
+        cpuCores: Int = 1,
+        activeDispatchCount: Int = 0,
+        workspaceRepos: [String] = []
+    ) {
+        self.cpuLoadPercent = max(0, min(100, cpuLoadPercent))
+        self.freeMemoryGB = max(0, freeMemoryGB)
+        self.totalMemoryGB = max(0, totalMemoryGB)
+        self.cpuCores = max(1, cpuCores)
+        self.activeDispatchCount = max(0, activeDispatchCount)
+        self.workspaceRepos = workspaceRepos
+    }
+
+    public static func extract(from capabilities: [String]) -> MachineTelemetry? {
+        guard let tag = capabilities.first(where: { $0.hasPrefix(capabilityPrefix) }) else { return nil }
+        let b64 = String(tag.dropFirst(capabilityPrefix.count))
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return try? JSONDecoder().decode(MachineTelemetry.self, from: data)
+    }
+
+    public func embedding(into existingCapabilities: [String]) -> [String] {
+        var clean = existingCapabilities.filter { !$0.hasPrefix(Self.capabilityPrefix) }
+        if let data = try? JSONEncoder().encode(self) {
+            clean.append(Self.capabilityPrefix + data.base64EncodedString())
+        }
+        return clean
+    }
+}
+
+public struct DiscoveredHelmHub: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public var id: String { hubURL }
+    public let hubURL: String
+    public let hubName: String
+    public let hostname: String
+    public let tailscaleIP: String
+    public let version: String
+    public let onlineMachines: Int
+
+    public init(
+        hubURL: String,
+        hubName: String,
+        hostname: String,
+        tailscaleIP: String,
+        version: String,
+        onlineMachines: Int = 1
+    ) {
+        self.hubURL = hubURL
+        self.hubName = hubName
+        self.hostname = hostname
+        self.tailscaleIP = tailscaleIP
+        self.version = version
+        self.onlineMachines = onlineMachines
+    }
 }
 
 public struct TailscalePeer: Identifiable, Codable, Sendable, Equatable, Hashable {
@@ -284,13 +379,17 @@ public struct TailscalePeer: Identifiable, Codable, Sendable, Equatable, Hashabl
     }
 }
 
-/// Live activity entry for the optional Advanced Fleet View (showing which machine runs what).
-public struct LiveDispatchActivity: Identifiable, Sendable, Equatable {
+/// Live activity entry showing where each active/recent task is running, why it was placed there, and its live step.
+public struct LiveDispatchActivity: Identifiable, Codable, Sendable, Equatable {
     public let id: UUID
     public let projectID: UUID
+    public var taskID: UUID?
     public let agentID: UUID
     public let agentName: String
-    public let machineName: String
+    public var machineID: UUID?
+    public var machineName: String
+    public var backendName: String
+    public var placementReason: String
     public let taskTitle: String
     public var latestStep: String
     public let startedAt: Date
@@ -299,9 +398,13 @@ public struct LiveDispatchActivity: Identifiable, Sendable, Equatable {
     public init(
         id: UUID = UUID(),
         projectID: UUID,
+        taskID: UUID? = nil,
         agentID: UUID,
         agentName: String,
+        machineID: UUID? = nil,
         machineName: String,
+        backendName: String = "claude",
+        placementReason: String = "Auto",
         taskTitle: String,
         latestStep: String,
         startedAt: Date = Date(),
@@ -309,12 +412,70 @@ public struct LiveDispatchActivity: Identifiable, Sendable, Equatable {
     ) {
         self.id = id
         self.projectID = projectID
+        self.taskID = taskID
         self.agentID = agentID
         self.agentName = agentName
+        self.machineID = machineID
         self.machineName = machineName
+        self.backendName = backendName
+        self.placementReason = placementReason
         self.taskTitle = taskTitle
         self.latestStep = latestStep
         self.startedAt = startedAt
         self.isRunning = isRunning
+    }
+}
+
+/// Full synced control-plane state returned by `GET /api/v1/client/snapshot` so every connected Mac
+/// and browser sees the exact same single view in real time.
+public struct RemoteFleetSnapshot: Codable, Sendable {
+    public let hubName: String
+    public let hubURL: String
+    public let version: String
+    public let generatedAt: Date
+    public let machines: [MachineNode]
+    public let projects: [Project]
+    public let agentsByProject: [String: [AgentProfile]]
+    public let tasksByProject: [String: [DelegatedTask]]
+    public let chatMessagesByProject: [String: [ChatMessage]]
+    public let workFeedByProject: [String: [AgentWorkEntry]]
+    public let workLedgerByProject: [String: [WorkLedgerEntry]]
+    public let mailByProject: [String: [AgentMailMessage]]
+    public let openExceptionsByProject: [String: [ExceptionAlert]]
+    public let routinesByProject: [String: [ProjectRoutine]]
+    public let liveActivities: [LiveDispatchActivity]
+
+    public init(
+        hubName: String,
+        hubURL: String,
+        version: String,
+        generatedAt: Date = Date(),
+        machines: [MachineNode],
+        projects: [Project],
+        agentsByProject: [String: [AgentProfile]],
+        tasksByProject: [String: [DelegatedTask]],
+        chatMessagesByProject: [String: [ChatMessage]],
+        workFeedByProject: [String: [AgentWorkEntry]],
+        workLedgerByProject: [String: [WorkLedgerEntry]],
+        mailByProject: [String: [AgentMailMessage]],
+        openExceptionsByProject: [String: [ExceptionAlert]],
+        routinesByProject: [String: [ProjectRoutine]],
+        liveActivities: [LiveDispatchActivity]
+    ) {
+        self.hubName = hubName
+        self.hubURL = hubURL
+        self.version = version
+        self.generatedAt = generatedAt
+        self.machines = machines
+        self.projects = projects
+        self.agentsByProject = agentsByProject
+        self.tasksByProject = tasksByProject
+        self.chatMessagesByProject = chatMessagesByProject
+        self.workFeedByProject = workFeedByProject
+        self.workLedgerByProject = workLedgerByProject
+        self.mailByProject = mailByProject
+        self.openExceptionsByProject = openExceptionsByProject
+        self.routinesByProject = routinesByProject
+        self.liveActivities = liveActivities
     }
 }

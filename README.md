@@ -1,6 +1,6 @@
 # Helm
 
-Helm 0.5.1 is a local-first macOS multi-agent orchestrator for running native AI agent sessions (Claude Code, Codex, Pi) across the machines you own over Tailscale. Start in **Team Chat** (`@Agent` or `@all`), coordinate teammates via a shared **Work Ledger** and persistent **Mailboxes**, create scheduled or webhook-triggered **Automations & Bots**, and connect Macs, Linux boxes, or Windows PCs from the **Machines** view. Default views stay calm and attention-first; toggle **Advanced** anytime to inspect live cross-machine execution.
+Helm 0.6.0 is a local-first macOS multi-agent orchestrator with a unified single view across all the machines you own over Tailscale. Helm's compute-aware **FleetScheduler** automatically places native AI agent sessions (Claude Code, Codex, Pi) on the best idle machine based on CPU, RAM, active tasks, repo readiness, and warm session cache — while showing inline where every task is running with 1-click machine switching and a built-in live Web Console (`:7420`).
 
 - **Projects** start with Compass, the coordinating agent. Add specialists from the sidebar or enter a project goal to run work in the background. Holds appear in chat for review.
 - **Settings** has three tabs for CLI accounts, execution safety, and updates. The sidebar also checks for GitHub releases.
@@ -8,7 +8,7 @@ Helm 0.5.1 is a local-first macOS multi-agent orchestrator for running native AI
 
 ## Install
 
-Download the latest published Apple Silicon installer from [GitHub Releases](https://github.com/sushilk1991/helm/releases/latest) and drag Helm into Applications. Helm requires macOS 15 or later. Apple Foundation Models requires macOS 26 or later and a supported Mac. The v0.5.1 installer is named `Helm-0.5.1-arm64.dmg`.
+Download the latest published Apple Silicon installer from [GitHub Releases](https://github.com/sushilk1991/helm/releases/latest) and drag Helm into Applications. Helm requires macOS 15 or later. Apple Foundation Models requires macOS 26 or later and a supported Mac. The v0.6.0 installer is named `Helm-0.6.0-arm64.dmg`.
 
 ## Build and test
 

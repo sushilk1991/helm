@@ -309,6 +309,7 @@ extension AgentWorkerRunner {
             "prompt": prompt,
             "system_prompt": systemPrompt,
             "working_directory": machine.defaultWorkspaceRoot ?? project.workspaceRoot.path,
+            "project_folder_name": project.workspaceRoot.lastPathComponent,
             "resumed_session_id": resumedSessionID ?? "",
             "task_title": task.title,
         ]
@@ -343,8 +344,9 @@ extension AgentWorkerRunner {
             summary: "Dispatched to remote machine '\(machine.name)' (\(machine.tailscaleIP ?? machine.hostname))…"
         ))
 
-        let deadline = Date().addingTimeInterval(max(120, project.budgetPolicy.stepTimeoutSeconds))
-        while Date() < deadline {
+        let idleBudget = max(180, project.budgetPolicy.stepTimeoutSeconds)
+        let hardDeadline = Date().addingTimeInterval(max(900, idleBudget * 3))
+        while Date() < hardDeadline {
             if Task.isCancelled {
                 _ = try? await database.completeDispatchFenced(dispatchID: dispatchID, status: .fenced)
                 return .retryableError(toolName: "cancelled", argumentsJSON: "{}", message: "Remote dispatch cancelled.")
@@ -360,16 +362,25 @@ extension AgentWorkerRunner {
                         artifactPaths: latest?.touchedFiles ?? []
                     )
                 case .failed:
+                    let ledger = (try? await database.listWorkLedger(projectID: project.id, afterSeq: 0, limit: 10)) ?? []
+                    let errDetail = ledger.last(where: { $0.taskID == task.id || $0.agentID == agent.id })?.summary
+                        ?? "Remote dispatch on '\(machine.name)' reported failure."
                     return .hold(
                         kind: .providerFailure,
                         severity: .critical,
                         title: "Remote Machine Task Failed (\(machine.name))",
-                        summary: "Remote dispatch on '\(machine.name)' reported failure.",
+                        summary: errDetail,
                         options: ["retry", "redirect", "abort"]
                     )
                 case .fenced:
                     return .retryableError(toolName: "fenced", argumentsJSON: "{}", message: "Remote dispatch fenced.")
                 case .pending, .dispatched:
+                    if Date().timeIntervalSince(current.updatedAt) > idleBudget {
+                        break
+                    }
+                }
+                if (current.status == .pending || current.status == .dispatched),
+                   Date().timeIntervalSince(current.updatedAt) > idleBudget {
                     break
                 }
             }

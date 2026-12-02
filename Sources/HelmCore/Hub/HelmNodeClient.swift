@@ -99,10 +99,20 @@ public actor HelmNodeClient {
                 let prompt = (payload["prompt"] as? String) ?? ""
                 let systemPrompt = (payload["system_prompt"] as? String) ?? ""
                 let model = payload["model"] as? String
-                let workPath = (payload["working_directory"] as? String) ?? NSHomeDirectory()
-                let workURL = FileManager.default.fileExists(atPath: workPath)
-                    ? URL(fileURLWithPath: workPath)
-                    : URL(fileURLWithPath: NSHomeDirectory())
+                let folderName = (payload["project_folder_name"] as? String) ?? ""
+                let workPath = (payload["working_directory"] as? String) ?? ""
+                let codeCandidate = folderName.isEmpty ? "" : "\(NSHomeDirectory())/Code/\(folderName)"
+                let joinedWork = (!workPath.isEmpty && !folderName.isEmpty) ? (workPath as NSString).appendingPathComponent(folderName) : ""
+                let workURL: URL
+                if !joinedWork.isEmpty, FileManager.default.fileExists(atPath: joinedWork) {
+                    workURL = URL(fileURLWithPath: joinedWork)
+                } else if !workPath.isEmpty, FileManager.default.fileExists(atPath: workPath) {
+                    workURL = URL(fileURLWithPath: workPath)
+                } else if !codeCandidate.isEmpty, FileManager.default.fileExists(atPath: codeCandidate) {
+                    workURL = URL(fileURLWithPath: codeCandidate)
+                } else {
+                    workURL = URL(fileURLWithPath: NSHomeDirectory())
+                }
 
                 await sendHeartbeat(config: config, activeTask: String(prompt.prefix(60)))
                 do {

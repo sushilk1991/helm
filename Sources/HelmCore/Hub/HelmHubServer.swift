@@ -44,6 +44,8 @@ public actor HelmHubServer {
     private var listener: NWListener?
     public private(set) var port: UInt16 = defaultPort
     public private(set) var isRunning: Bool = false
+    private var shouldKeepRunning: Bool = false
+    private var bindRetryCount: Int = 0
     private let queue = DispatchQueue(label: "com.helm.hub.server", qos: .userInitiated)
 
     public init(
@@ -64,37 +66,58 @@ public actor HelmHubServer {
 
     public func start(preferredPort: UInt16 = defaultPort) throws {
         guard !isRunning else { return }
+        self.shouldKeepRunning = true
+        self.bindRetryCount = 0
+        try startListener(on: preferredPort)
+    }
+
+    private func startListener(on targetPort: UInt16) throws {
+        listener?.cancel()
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        let nwPort = NWEndpoint.Port(rawValue: preferredPort) ?? .any
+        let nwPort = targetPort == 0 ? NWEndpoint.Port.any : (NWEndpoint.Port(rawValue: targetPort) ?? .any)
         let newListener = try NWListener(using: params, on: nwPort)
 
         newListener.stateUpdateHandler = { [weak self] state in
-            Task { await self?.handleListenerState(state) }
+            Task { await self?.handleListenerState(state, requestedPort: targetPort) }
         }
         newListener.newConnectionHandler = { [weak self] conn in
             Task { await self?.accept(conn) }
         }
         newListener.start(queue: queue)
         self.listener = newListener
-        self.port = preferredPort
+        if targetPort > 0 {
+            self.port = targetPort
+        }
         self.isRunning = true
     }
 
     public func stop() {
+        shouldKeepRunning = false
         listener?.cancel()
         listener = nil
         isRunning = false
     }
 
-    private func handleListenerState(_ state: NWListener.State) {
+    private func handleListenerState(_ state: NWListener.State, requestedPort: UInt16) {
         switch state {
         case .ready:
             if let assigned = listener?.port?.rawValue, assigned > 0 {
                 self.port = assigned
             }
+            self.bindRetryCount = 0
             self.isRunning = true
-        case .failed, .cancelled:
+        case .failed:
+            self.isRunning = false
+            guard shouldKeepRunning else { return }
+            bindRetryCount += 1
+            let nextPort: UInt16 = bindRetryCount <= 5 ? requestedPort : 0
+            guard bindRetryCount <= 6 else { return }
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(500))
+                try? await self?.startListener(on: nextPort)
+            }
+        case .cancelled:
             self.isRunning = false
         default:
             break
@@ -132,17 +155,16 @@ public actor HelmHubServer {
     }
 
     private nonisolated func sendHTTPResponse(_ resp: HTTPResponse, on connection: NWConnection) {
-        let header = """
-        HTTP/1.1 \(resp.statusCode) \(resp.reason)\r
-        Content-Type: \(resp.contentType)\r
-        Content-Length: \(resp.body.count)\r
-        Connection: close\r
-        \r
-        """
+        let header = "HTTP/1.1 \(resp.statusCode) \(resp.reason)\r\n"
+            + "Content-Type: \(resp.contentType)\r\n"
+            + "Content-Length: \(resp.body.count)\r\n"
+            + "Connection: close\r\n\r\n"
         var raw = Data(header.utf8)
         raw.append(resp.body)
-        connection.send(content: raw, completion: .contentProcessed { _ in
-            connection.cancel()
+        connection.send(content: raw, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05) {
+                connection.cancel()
+            }
         })
     }
 
@@ -152,7 +174,7 @@ public actor HelmHubServer {
         let pathOnly = req.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? req.path
 
         if req.method == "GET", pathOnly == "/api/v1/health" {
-            return .json(200, ["ok": true, "service": "helm-hub", "version": "0.5.0", "port": Int(port)])
+            return .json(200, ["ok": true, "service": "helm-hub", "version": "0.5.1", "port": Int(port)])
         }
 
         if req.method == "GET", pathOnly == "/runner.py" {
@@ -317,6 +339,7 @@ public actor HelmHubServer {
             return .json(401, ["error": "Invalid machine token."])
         }
         let step = (req.jsonObject?["step"] as? String) ?? "Working…"
+        try? await database.touchDispatchActivity(dispatchID: dispatchID)
         await delegate?.onLiveDispatchEvent(dispatchID, machine.name, step)
         return .json(200, ["ok": true])
     }
@@ -329,6 +352,13 @@ public actor HelmHubServer {
         let ok = (body["ok"] as? Bool) ?? true
         let output = (body["output"] as? String) ?? ""
         let files = (body["touched_files"] as? [String]) ?? []
+        // Verify dispatch is still active before recording output, then atomically mark completed
+        // AFTER onDispatchCompleted writes the Work Ledger entry so callers never race an empty read.
+        guard let existing = try? await database.fetchDispatch(dispatchID: dispatchID),
+              existing.status == .pending || existing.status == .dispatched else {
+            return .json(409, ["ok": false, "fenced": true, "error": "Stale dispatch_id rejected."])
+        }
+        await delegate?.onDispatchCompleted(dispatchID, ok, output, files)
         let accepted = (try? await database.completeDispatchFenced(
             dispatchID: dispatchID,
             status: ok ? .completed : .failed
@@ -336,7 +366,6 @@ public actor HelmHubServer {
         guard accepted else {
             return .json(409, ["ok": false, "fenced": true, "error": "Stale dispatch_id rejected."])
         }
-        await delegate?.onDispatchCompleted(dispatchID, ok, output, files)
         return .json(200, ["ok": true, "accepted": true])
     }
 
@@ -595,52 +624,96 @@ def api_request(hub, path, method="GET", token=None, payload=None, timeout=30):
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
+def augmented_env(extra=None):
+    env = dict(os.environ)
+    env.pop("HELM_LLM_API_KEY", None)
+    home = os.path.expanduser("~")
+    prefixes = [f"{home}/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", f"{home}/.npm-global/bin", f"{home}/.bun/bin"]
+    cur = env.get("PATH", "")
+    parts = [p for p in prefixes if os.path.isdir(p)] + ([cur] if cur else [])
+    env["PATH"] = os.pathsep.join(parts)
+    if extra:
+        env.update(extra)
+    return env
+
 def detect_harnesses():
+    path = augmented_env()["PATH"]
     found = []
     for name in ("claude", "codex", "pi", "agy"):
-        if shutil.which(name):
+        if shutil.which(name, path=path):
             found.append(name)
     return found
 
 def detect_capabilities():
+    path = augmented_env()["PATH"]
     caps = ["native"]
-    if shutil.which("docker"):
+    if shutil.which("docker", path=path):
         caps.append("docker")
-    if shutil.which("git"):
+    if shutil.which("git", path=path):
         caps.append("git")
-    if shutil.which("nvidia-smi"):
+    if shutil.which("nvidia-smi", path=path):
         caps.append("gpu")
     return caps
 
-def run_native_session(hub, token, dispatch_id, session_token, payload):
+def resolve_workdir(default_workspace, payload):
+    folder_name = payload.get("project_folder_name") or ""
+    req_dir = payload.get("working_directory") or ""
+    candidates = []
+    if req_dir and os.path.isdir(req_dir):
+        candidates.append(req_dir)
+    if default_workspace and folder_name:
+        joined = os.path.join(default_workspace, folder_name)
+        if os.path.isdir(joined):
+            candidates.insert(0, joined)
+    if folder_name:
+        code_joined = os.path.join(os.path.expanduser("~"), "Code", folder_name)
+        if os.path.isdir(code_joined):
+            candidates.append(code_joined)
+    if default_workspace and os.path.isdir(default_workspace):
+        candidates.append(default_workspace)
+    candidates.append(os.getcwd())
+    return candidates[0]
+
+def run_native_session(hub, token, dispatch_id, session_token, payload, default_workspace):
     backend = payload.get("backend", "claude")
     prompt = payload.get("prompt", "")
     system_prompt = payload.get("system_prompt", "")
-    workdir = payload.get("working_directory") or os.getcwd()
-    if not os.path.isdir(workdir):
-        workdir = os.getcwd()
+    workdir = resolve_workdir(default_workspace, payload)
     model = payload.get("model")
 
-    env = dict(os.environ)
-    env.pop("HELM_LLM_API_KEY", None)
-    env["HELM_HUB_URL"] = hub.rstrip("/")
-    env["HELM_SESSION_TOKEN"] = session_token
-    env["HELM_DISPATCH_ID"] = dispatch_id
+    env = augmented_env({
+        "HELM_HUB_URL": hub.rstrip("/"),
+        "HELM_SESSION_TOKEN": session_token,
+        "HELM_DISPATCH_ID": dispatch_id,
+    })
+    path = env["PATH"]
 
-    if backend == "claude" and shutil.which("claude"):
-        cmd = ["claude", "-p", prompt, "--output-format", "json", "--permission-mode", "acceptEdits"]
-        if system_prompt:
+    if backend == "claude" and shutil.which("claude", path=path):
+        cmd = [shutil.which("claude", path=path), "-p", prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"]
+        resumed = (payload.get("resumed_session_id") or "").strip()
+        if resumed:
+            cmd += ["--resume", resumed]
+        elif system_prompt:
             cmd += ["--append-system-prompt", system_prompt]
         if model:
             cmd += ["--model", model]
         stdin_text = None
-    elif backend == "codex" and shutil.which("codex"):
-        cmd = ["codex", "exec", "-", "--json", "--full-auto", "--skip-git-repo-check"]
-        if model:
-            cmd += ["-m", model]
-        stdin_text = f"[SYSTEM]\n{system_prompt}\n\n[TASK]\n{prompt}" if system_prompt else prompt
-    elif backend == "pi" and shutil.which("pi"):
-        cmd = ["pi", "-p", "--mode", "json"]
+    elif backend == "codex" and shutil.which("codex", path=path):
+        resumed = (payload.get("resumed_session_id") or "").strip()
+        if resumed:
+            cmd = [shutil.which("codex", path=path), "exec", "resume", "--json", "--skip-git-repo-check"]
+            if model:
+                cmd += ["-m", model]
+            cmd += [resumed, "-"]
+            stdin_text = prompt
+        else:
+            cmd = [shutil.which("codex", path=path), "exec", "--json", "-s", "workspace-write", "-c", 'approval_policy="never"', "--skip-git-repo-check"]
+            if model:
+                cmd += ["-m", model]
+            cmd.append("-")
+            stdin_text = f"[SYSTEM]\n{system_prompt}\n\n[TASK]\n{prompt}" if system_prompt else prompt
+    elif backend == "pi" and shutil.which("pi", path=path):
+        cmd = [shutil.which("pi", path=path), "-p", "--mode", "json"]
         if model:
             cmd += ["--model", model]
         cmd.append(f"[SYSTEM]\n{system_prompt}\n\n[TASK]\n{prompt}" if system_prompt else prompt)
@@ -648,35 +721,89 @@ def run_native_session(hub, token, dispatch_id, session_token, payload):
     else:
         return False, f"Requested harness '{backend}' is not installed on {socket.gethostname()}."
 
-    try:
-        api_request(hub, f"/api/v1/dispatches/{dispatch_id}/event", "POST", token,
-                    {"step": f"Running native {backend} in {os.path.basename(workdir)}…"})
-    except Exception:
-        pass
-
-    proc = subprocess.run(cmd, input=stdin_text, cwd=workdir, env=env,
-                          capture_output=True, text=True, timeout=900)
-    if proc.returncode != 0:
-        return False, (proc.stderr or proc.stdout or f"Exited with code {proc.returncode}").strip()
-
-    out = proc.stdout.strip()
-    if backend == "claude":
+    def push_step(msg):
+        print(f"  [step] {msg}", flush=True)
         try:
-            obj = json.loads(out)
-            out = obj.get("result") or out
+            api_request(hub, f"/api/v1/dispatches/{dispatch_id}/event", "POST", token, {"step": msg}, timeout=10)
         except Exception:
             pass
+
+    push_step(f"Running native {backend} in {os.path.basename(workdir)}…")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=workdir,
+        env=env,
+        text=True,
+        bufsize=1,
+    )
+    if stdin_text is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_text)
+            proc.stdin.close()
+        except Exception:
+            pass
+
+    stdout_lines = []
+    last_step_ts = 0.0
+    final_claude_result = None
+    last_claude_assistant = None
+    last_codex_msg = None
+
+    assert proc.stdout is not None
+    for raw_line in proc.stdout:
+        stdout_lines.append(raw_line)
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        now = time.time()
+        if backend == "claude":
+            ev_type = ev.get("type")
+            if ev_type == "result" and isinstance(ev.get("result"), str):
+                final_claude_result = ev["result"]
+            elif ev_type == "assistant":
+                content = (ev.get("message") or {}).get("content") or []
+                for blk in content:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use" and (now - last_step_ts) >= 1.5:
+                        push_step(f"Using {blk.get('name', 'tool')}…")
+                        last_step_ts = now
+                    elif isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
+                        last_claude_assistant = blk["text"]
+        elif backend == "codex":
+            ev_type = ev.get("type")
+            item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+            if ev_type == "item.completed" and item.get("type") == "agent_message" and item.get("text"):
+                last_codex_msg = item["text"]
+            elif ev_type in ("item.started", "item.completed") and (now - last_step_ts) >= 1.5:
+                it_type = item.get("type", "")
+                if it_type == "command_execution":
+                    push_step(f"Running `{(item.get('command') or '')[:60]}`")
+                    last_step_ts = now
+                elif it_type == "file_change":
+                    push_step("Updating workspace files…")
+                    last_step_ts = now
+                elif it_type == "reasoning":
+                    push_step("Reasoning…")
+                    last_step_ts = now
+
+    stderr_text = proc.stderr.read().strip() if proc.stderr else ""
+    rc = proc.wait(timeout=30)
+    if rc != 0:
+        return False, (stderr_text or "".join(stdout_lines).strip() or f"Exited with code {rc}")
+
+    if backend == "claude":
+        out = (final_claude_result or last_claude_assistant or "".join(stdout_lines)).strip()
     elif backend == "codex":
-        last_msg = None
-        for line in out.splitlines():
-            try:
-                ev = json.loads(line)
-                if ev.get("type") == "item.completed" and ev.get("item", {}).get("type") == "agent_message":
-                    last_msg = ev["item"].get("text")
-            except Exception:
-                pass
-        if last_msg:
-            out = last_msg
+        out = (last_codex_msg or "".join(stdout_lines)).strip()
+    else:
+        out = "".join(stdout_lines).strip()
     return True, out
 
 def main():
@@ -735,7 +862,7 @@ def main():
                 stoken = poll["session_token"]
                 payload = poll.get("payload", {})
                 print(f"[dispatch {did[:8]}] Starting {payload.get('backend','claude')} task…")
-                ok, result = run_native_session(args.hub, token, did, stoken, payload)
+                ok, result = run_native_session(args.hub, token, did, stoken, payload, args.workspace)
                 api_request(args.hub, f"/api/v1/dispatches/{did}/complete", "POST", token, {
                     "ok": ok, "output": result, "touched_files": []
                 })

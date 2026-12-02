@@ -375,6 +375,15 @@ extension HelmDatabase {
         try stepDone(stmt)
     }
 
+    public func touchDispatchActivity(dispatchID: UUID) throws {
+        let sql = "UPDATE dispatch_outbox SET updated_at = ? WHERE dispatch_id = ? AND status = 'dispatched';"
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        try bindDouble(stmt, index: 1, value: Date().timeIntervalSince1970)
+        try bindText(stmt, index: 2, value: dispatchID.uuidString)
+        try stepDone(stmt)
+    }
+
     public func fetchDispatch(dispatchID: UUID) throws -> DispatchOutboxItem? {
         let sql = """
         SELECT id, dispatch_id, project_id, task_id, agent_id, machine_id,

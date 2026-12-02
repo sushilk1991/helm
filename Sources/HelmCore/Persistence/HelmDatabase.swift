@@ -240,8 +240,8 @@ public actor HelmDatabase {
         INSERT INTO agents (
             id, project_id, name, role, goal, capabilities_json, backend_kind,
             model_override, activity_state, character_seed_json, created_at, updated_at,
-            personality, personality_notes, system_prompt
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            personality, personality_notes, system_prompt, preferred_machine_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -260,6 +260,7 @@ public actor HelmDatabase {
         try bindText(stmt, index: 13, value: agent.personality.rawValue)
         try bindText(stmt, index: 14, value: agent.personalityNotes)
         try bindText(stmt, index: 15, value: agent.systemPrompt)
+        try bindOptionalText(stmt, index: 16, value: agent.preferredMachineID?.uuidString)
         try stepDone(stmt)
     }
 
@@ -267,7 +268,7 @@ public actor HelmDatabase {
         let sql = """
         SELECT id, project_id, name, role, goal, capabilities_json, backend_kind,
                model_override, activity_state, character_seed_json, created_at, updated_at,
-               personality, personality_notes, system_prompt
+               personality, personality_notes, system_prompt, preferred_machine_id
         FROM agents WHERE id = ?;
         """
         let stmt = try prepare(sql)
@@ -285,7 +286,7 @@ public actor HelmDatabase {
         let sql = """
         SELECT id, project_id, name, role, goal, capabilities_json, backend_kind,
                model_override, activity_state, character_seed_json, created_at, updated_at,
-               personality, personality_notes, system_prompt
+               personality, personality_notes, system_prompt, preferred_machine_id
         FROM agents WHERE project_id = ? ORDER BY created_at ASC;
         """
         let stmt = try prepare(sql)
@@ -308,7 +309,8 @@ public actor HelmDatabase {
         let sql = """
         UPDATE agents
         SET name = ?, goal = ?, capabilities_json = ?, backend_kind = ?,
-            model_override = ?, personality = ?, personality_notes = ?, system_prompt = ?, updated_at = ?
+            model_override = ?, personality = ?, personality_notes = ?, system_prompt = ?,
+            preferred_machine_id = ?, updated_at = ?
         WHERE id = ?;
         """
         let stmt = try prepare(sql)
@@ -321,8 +323,9 @@ public actor HelmDatabase {
         try bindText(stmt, index: 6, value: agent.personality.rawValue)
         try bindText(stmt, index: 7, value: agent.personalityNotes)
         try bindText(stmt, index: 8, value: agent.systemPrompt)
-        try bindDouble(stmt, index: 9, value: agent.updatedAt.timeIntervalSince1970)
-        try bindText(stmt, index: 10, value: agent.id.uuidString)
+        try bindOptionalText(stmt, index: 9, value: agent.preferredMachineID?.uuidString)
+        try bindDouble(stmt, index: 10, value: agent.updatedAt.timeIntervalSince1970)
+        try bindText(stmt, index: 11, value: agent.id.uuidString)
         try stepDone(stmt)
         if sqlite3_changes(box.db) == 0 {
             throw HelmDatabaseError.notFound("Agent \(agent.id.uuidString)")
@@ -1692,6 +1695,7 @@ public actor HelmDatabase {
             ?? AgentPersonality.defaultForRole(role)
         let personalityNotes = columnText(stmt, index: 13) ?? ""
         let rawPrompt = columnText(stmt, index: 14)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferredMachineID = columnText(stmt, index: 15).flatMap(UUID.init(uuidString:))
         return AgentProfile(
             id: id,
             projectID: projectID,
@@ -1704,6 +1708,7 @@ public actor HelmDatabase {
             capabilities: Set(capsList),
             backend: backend,
             modelOverride: modelOverride,
+            preferredMachineID: preferredMachineID,
             activityState: state,
             characterSeed: seed,
             createdAt: createdAt,

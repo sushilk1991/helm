@@ -722,6 +722,9 @@ public final class HelmWorkspaceStore {
     // MARK: - Lifecycle & Polling
 
     public func bootstrapInteractive() async {
+        Task {
+            await controlPlane.startHub()
+        }
         Task.detached(priority: .utility) { [ocrService] in
             await ocrService.warmUpInBackground()
         }
@@ -743,9 +746,6 @@ public final class HelmWorkspaceStore {
         ensurePollingState()
         startRoutineSchedulerIfNeeded()
         updateManager.startPeriodicChecks()
-        Task {
-            await controlPlane.startHub()
-        }
     }
 
     // MARK: - Tailscale Machines & Fleet Helpers

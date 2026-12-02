@@ -194,7 +194,7 @@ public enum NativeHarnessRunner {
             "-p", prompt,
             "--output-format", "stream-json",
             "--verbose",
-            "--permission-mode", "acceptEdits",
+            "--permission-mode", "bypassPermissions",
         ])
         if let sessionID = resumedSessionID, !sessionID.isEmpty {
             args.append(contentsOf: ["--resume", sessionID])
@@ -348,14 +348,19 @@ public enum NativeHarnessRunner {
 
         let stdinPayload: String
         if let sessionID = resumedSessionID, !sessionID.isEmpty {
-            args.append(contentsOf: ["exec", "resume", sessionID, "-", "--json", "--full-auto", "--skip-git-repo-check"])
+            args.append(contentsOf: ["exec", "resume", "--json", "--skip-git-repo-check"])
+            if let model, !model.isEmpty {
+                args.append(contentsOf: ["-m", model])
+            }
+            args.append(contentsOf: [sessionID, "-"])
             stdinPayload = prompt
         } else {
-            args.append(contentsOf: ["exec", "-", "--json", "--full-auto", "--skip-git-repo-check"])
+            args.append(contentsOf: ["exec", "--json", "-s", "workspace-write", "-c", "approval_policy=\"never\"", "--skip-git-repo-check"])
+            if let model, !model.isEmpty {
+                args.append(contentsOf: ["-m", model])
+            }
+            args.append("-")
             stdinPayload = systemPrompt.isEmpty ? prompt : "[SYSTEM INSTRUCTIONS]\n\(systemPrompt)\n\n[TASK]\n\(prompt)"
-        }
-        if let model, !model.isEmpty {
-            args.append(contentsOf: ["-m", model])
         }
 
         var env = ProcessRunner.sanitizedEnvironment(extra: extraEnv)

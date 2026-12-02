@@ -350,7 +350,14 @@ extension HelmControlPlane {
 
     internal func buildClientSnapshotData() async -> Data? {
         let currentProjects = (try? await database.listProjects()) ?? self.projects
-        let currentMachines = (try? await database.listMachines()) ?? self.machines
+        var currentMachines = (try? await database.listMachines()) ?? self.machines
+        if let localIdx = currentMachines.firstIndex(where: { $0.role == .local }) {
+            let activeCounts = (try? await database.activeDispatchCountsByMachine()) ?? [:]
+            let localActive = activeCounts[currentMachines[localIdx].id] ?? 0
+            let telem = FleetScheduler.captureLocalTelemetry(activeDispatches: localActive)
+            currentMachines[localIdx].capabilities = telem.embedding(into: currentMachines[localIdx].humanCapabilities)
+            currentMachines[localIdx].lastSeenAt = Date()
+        }
         var agentsMap: [String: [AgentProfile]] = [:]
         var tasksMap: [String: [DelegatedTask]] = [:]
         var chatMap: [String: [ChatMessage]] = [:]

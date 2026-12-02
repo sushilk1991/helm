@@ -202,12 +202,13 @@ public actor HelmHubServer {
             ])
         }
 
-        if req.method == "GET", (pathOnly == "/" || pathOnly == "/index.html") {
+        if (req.method == "GET" || req.method == "HEAD"), (pathOnly == "/" || pathOnly == "/index.html") {
+            let htmlData = req.method == "HEAD" ? Data() : Data(Self.embeddedWebDashboardHTML.utf8)
             return HTTPResponse(
                 statusCode: 200,
                 reason: "OK",
                 contentType: "text/html; charset=utf-8",
-                body: Data(Self.embeddedWebDashboardHTML.utf8)
+                body: htmlData
             )
         }
 

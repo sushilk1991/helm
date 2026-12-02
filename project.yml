@@ -21,6 +21,15 @@ targets:
       - path: Resources/Assets.xcassets
       - path: Resources/AppIcon.icns
         buildPhase: resources
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: Helm
+        CFBundleIconFile: AppIcon
+        LSApplicationCategoryType: "public.app-category.developer-tools"
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
     entitlements:
       path: Helm.entitlements
       properties: {}
@@ -28,16 +37,13 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.helm.app
         MARKETING_VERSION: "0.6.0"
-        CURRENT_PROJECT_VERSION: "11"
+        CURRENT_PROJECT_VERSION: "12"
         ARCHS: arm64
         SWIFT_VERSION: "6.4"
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "-"
-        GENERATE_INFOPLIST_FILE: YES
+        GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        INFOPLIST_KEY_CFBundleDisplayName: Helm
-        INFOPLIST_KEY_CFBundleIconFile: AppIcon
-        INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.developer-tools"
     dependencies:
       - package: Helm
         product: HelmCore

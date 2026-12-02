@@ -38,6 +38,12 @@ public final class HelmControlPlane: Sendable {
     public internal(set) var workLedgerByProject: [UUID: [WorkLedgerEntry]] = [:]
     public internal(set) var mailByProject: [UUID: [AgentMailMessage]] = [:]
     public internal(set) var liveActivities: [LiveDispatchActivity] = []
+
+    /// Populates in-memory machine & live dispatch preview state (used by headless snapshots and UI tests).
+    public func seedFleetState(machines: [MachineNode], liveActivities: [LiveDispatchActivity] = []) {
+        self.machines = machines
+        self.liveActivities = liveActivities
+    }
     public internal(set) var hubRunning: Bool = false
     public internal(set) var hubPort: UInt16 = HelmHubServer.defaultPort
     public var nextMachineOverrideByMessageID: [UUID: UUID] = [:]

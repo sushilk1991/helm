@@ -185,6 +185,18 @@ public final class HelmWorkspaceStore {
     public var hasCompletedOnboarding: Bool = false
 
     public var defaultBackend: LLMBackendKind = .mock
+    public var localSystemTelemetry: MachineTelemetry = MachineTelemetry(
+        cpuLoadPercent: 0,
+        freeMemoryGB: 0,
+        totalMemoryGB: max(1.0, (Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0 * 10).rounded() / 10),
+        cpuCores: max(1, ProcessInfo.processInfo.activeProcessorCount),
+        activeDispatchCount: 0,
+        workspaceRepos: []
+    )
+    public var isKeepAwakeEnabled: Bool = false
+    private let keepAwakeGuard = PowerAssertionGuard()
+    private var keepAwakeToken: UUID?
+    private var localTelemetryTask: Task<Void, Never>?
     public var apiBaseURL: String = ""
     public var apiKeyInput: String = ""
     public var claudeCLIPath: String = ""
@@ -238,6 +250,7 @@ public final class HelmWorkspaceStore {
     private var sendingChannelCounts: [String: Int] = [:]
 
     private static let textScaleKey = "helm.v1.textScale"
+    private static let keepAwakeKey = "helm.v1.keepAwakeEnabled"
     private static let onboardingKey = "helm.v1.onboardingCompleted"
     private static let defaultBackendKey = "helm.v1.defaultBackend"
     private static let apiBaseURLKey = "helm.v1.apiBaseURL"
@@ -301,6 +314,99 @@ public final class HelmWorkspaceStore {
         HelmTextSizePreset.preset(for: textScale)
     }
 
+    // MARK: - Keep Awake (Caffeinate via IOPMAssertion) & Local System Telemetry
+
+    public var hasActiveKeepAwakeAssertion: Bool {
+        keepAwakeGuard.hasActiveAssertion
+    }
+
+    public func setKeepAwake(_ enabled: Bool, persist: Bool = true) {
+        if enabled {
+            if keepAwakeToken == nil {
+                keepAwakeToken = keepAwakeGuard.acquire(reason: "Helm Keep Awake (Caffeinate)")
+            }
+            isKeepAwakeEnabled = true
+        } else {
+            if let token = keepAwakeToken {
+                keepAwakeGuard.release(token)
+                keepAwakeToken = nil
+            }
+            isKeepAwakeEnabled = false
+        }
+        if persist {
+            UserDefaults.standard.set(isKeepAwakeEnabled, forKey: Self.keepAwakeKey)
+        }
+    }
+
+    public func toggleKeepAwake() {
+        setKeepAwake(!isKeepAwakeEnabled)
+    }
+
+    public func refreshLocalSystemTelemetry() {
+        let activeCount = activeLiveDispatches.filter { $0.isRunning }.count
+        localSystemTelemetry = FleetScheduler.captureLocalTelemetry(activeDispatches: activeCount)
+    }
+
+    public func startLocalTelemetryLoop() {
+        refreshLocalSystemTelemetry()
+        localTelemetryTask?.cancel()
+        localTelemetryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { break }
+                self?.refreshLocalSystemTelemetry()
+            }
+        }
+    }
+
+    public var localMachineName: String {
+        let host = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !host.isEmpty { return host }
+        if let local = machines.first(where: { $0.role == .local }), !local.name.isEmpty {
+            return local.name
+        }
+        return "This Mac"
+    }
+
+    public var localMachineCompactName: String {
+        Self.compactMachineLabel(localMachineName)
+    }
+
+    /// Shortens personal possessive Mac hostnames (e.g. `"Alex’s Mac mini"` -> `"Mac mini"`)
+    /// so compact sidebar subscripts and dock headers stay crisp and readable.
+    public static func compactMachineLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Mac" }
+        for apostrophe in ["’s ", "'s "] {
+            if let range = trimmed.range(of: apostrophe) {
+                let tail = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty {
+                    return tail
+                }
+            }
+        }
+        return trimmed
+    }
+
+    public enum MemoryPressureLevel: Sendable, Equatable {
+        case nominal
+        case elevated
+        case high
+    }
+
+    public var localMemoryUsedFraction: Double {
+        let total = max(1.0, localSystemTelemetry.totalMemoryGB)
+        let used = max(0.0, total - localSystemTelemetry.freeMemoryGB)
+        return min(1.0, max(0.0, used / total))
+    }
+
+    public var localMemoryPressureLevel: MemoryPressureLevel {
+        let frac = localMemoryUsedFraction
+        if frac >= 0.88 { return .high }
+        if frac >= 0.72 { return .elevated }
+        return .nominal
+    }
+
     // MARK: - Canvas Navigation
 
     public func showProjectCanvas(_ mode: ProjectCanvasMode) {
@@ -355,10 +461,12 @@ public final class HelmWorkspaceStore {
         let envStatus = LocalEnvironmentStatus.detect()
         store.environmentStatus = envStatus
         if let savedRaw = UserDefaults.standard.string(forKey: defaultBackendKey),
-           let saved = LLMBackendKind(rawValue: savedRaw) {
+           let saved = LLMBackendKind(rawValue: savedRaw),
+           saved != .mock {
             store.defaultBackend = saved
         } else {
-            store.defaultBackend = envStatus.recommendedBackend
+            let recommended = envStatus.recommendedBackend
+            store.defaultBackend = recommended == .mock ? .claudeCLI : recommended
         }
         store.hasCompletedOnboarding = UserDefaults.standard.bool(forKey: onboardingKey)
         store.wireUpdateLifecycleHooks()
@@ -737,6 +845,10 @@ public final class HelmWorkspaceStore {
         }
         environmentStatus = LocalEnvironmentStatus.detect()
         cliAuthManager.refreshAllStatuses()
+        startLocalTelemetryLoop()
+        if UserDefaults.standard.bool(forKey: Self.keepAwakeKey) {
+            setKeepAwake(true, persist: false)
+        }
 
         // If this Mac is already paired to a live primary Hub on Tailscale (via ~/.helm-client.json
         // or ~/.helm-runner.json), automatically sync into the unified single view!

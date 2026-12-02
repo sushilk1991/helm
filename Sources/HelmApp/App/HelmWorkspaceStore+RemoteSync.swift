@@ -197,7 +197,7 @@ extension HelmWorkspaceStore {
         }
     }
 
-    /// Resolves legacy `"This Mac"` labels into the actual Hub machine's friendly name (e.g. `Anviti’s Mac mini`).
+    /// Resolves legacy `"This Mac"` labels into the actual Hub machine's friendly name (e.g. `Mac mini`).
     public func displayMachineName(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.lowercased() == "this mac" {
@@ -210,6 +210,82 @@ extension HelmWorkspaceStore {
             return Host.current().localizedName ?? "Mac"
         }
         return trimmed
+    }
+
+    public struct ProjectMachineSubscript: Sendable, Equatable {
+        public let label: String
+        public let tooltip: String
+        public let isActiveRun: Bool
+        public let hostingMachineCount: Int
+
+        public init(label: String, tooltip: String, isActiveRun: Bool, hostingMachineCount: Int) {
+            self.label = label
+            self.tooltip = tooltip
+            self.isActiveRun = isActiveRun
+            self.hostingMachineCount = hostingMachineCount
+        }
+    }
+
+    /// Resolves a concise machine subscript for a project row in the left sidebar
+    /// based on live `MachineTelemetry.workspaceRepos`, active dispatches, and host ownership.
+    public func projectMachineSubscript(for project: Project) -> ProjectMachineSubscript {
+        let repoName = project.workspaceRoot.lastPathComponent.lowercased()
+        let orderedMachines = machines.sorted { lhs, rhs in
+            if lhs.status != rhs.status { return lhs.status == .online }
+            if lhs.role != rhs.role { return lhs.role == .local }
+            return lhs.name < rhs.name
+        }
+
+        var matched: [MachineNode] = []
+        for machine in orderedMachines {
+            let hasInTelemetry = machine.telemetry?.workspaceRepos.contains(where: { $0.lowercased() == repoName }) ?? false
+            let hasLocalFolder = machine.role == .local
+                && !isConnectedAsRemoteNode
+                && FileManager.default.fileExists(atPath: project.workspaceRoot.path)
+            if hasInTelemetry || hasLocalFolder {
+                matched.append(machine)
+            }
+        }
+
+        let liveRun = activeLiveDispatches.first(where: { $0.projectID == project.id && $0.isRunning })
+        let fallbackRaw = connectedRemoteHubName
+            ?? orderedMachines.first(where: { $0.role == .local })?.name
+            ?? localMachineName
+        let fallbackCompact = Self.compactMachineLabel(displayMachineName(fallbackRaw))
+
+        let hostNames: [String] = matched.isEmpty
+            ? [displayMachineName(fallbackRaw)]
+            : matched.map { displayMachineName($0.name) }
+
+        if let liveRun {
+            let activeFull = displayMachineName(liveRun.machineName)
+            let activeCompact = Self.compactMachineLabel(activeFull)
+            let hostsSummary = hostNames.joined(separator: ", ")
+            return ProjectMachineSubscript(
+                label: activeCompact,
+                tooltip: "Running \(liveRun.agentName) on \(activeFull) · Available on \(hostsSummary)\n\(project.workspaceRoot.path)",
+                isActiveRun: true,
+                hostingMachineCount: max(1, matched.count)
+            )
+        }
+
+        let label: String
+        if matched.isEmpty {
+            label = fallbackCompact
+        } else if matched.count == 1 {
+            label = Self.compactMachineLabel(displayMachineName(matched[0].name))
+        } else {
+            let primary = Self.compactMachineLabel(displayMachineName(matched[0].name))
+            label = "\(primary) +\(matched.count - 1)"
+        }
+
+        let hostsSummary = hostNames.joined(separator: ", ")
+        return ProjectMachineSubscript(
+            label: label,
+            tooltip: "Hosted on \(hostsSummary)\n\(project.workspaceRoot.path)",
+            isActiveRun: false,
+            hostingMachineCount: max(1, matched.count)
+        )
     }
 
     public func cancelOrDismissTask(taskID: UUID) async {

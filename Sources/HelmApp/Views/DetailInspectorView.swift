@@ -171,7 +171,7 @@ public struct DetailInspectorView: View {
             draftGoal = agent.goal
             draftPersonality = agent.personality
             draftSystemPrompt = agent.systemPrompt
-            draftBackend = agent.backend
+            draftBackend = agent.backend == .mock ? .claudeCLI : agent.backend
             saveError = nil
             justSaved = false
         }
@@ -219,7 +219,7 @@ public struct DetailInspectorView: View {
                             .foregroundStyle(HelmInk.primary)
                         Spacer()
                         Menu {
-                            ForEach(LLMBackendKind.allCases, id: \.self) { kind in
+                            ForEach(LLMBackendKind.userSelectableCases, id: \.self) { kind in
                                 Button {
                                     draftBackend = kind
                                 } label: {

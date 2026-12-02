@@ -681,6 +681,65 @@ public enum HeadlessSnapshotRunner {
         store.canvasMode = .chat
         store.secondaryTab = .liveWork
 
+        let miniTelemetry = MachineTelemetry(
+            cpuLoadPercent: 28,
+            freeMemoryGB: 24.6,
+            totalMemoryGB: 32.0,
+            cpuCores: 12,
+            activeDispatchCount: withException ? 0 : 1,
+            workspaceRepos: ["harbor-telemetry-pipeline", "api-contract-verifier"]
+        )
+        let mbpTelemetry = MachineTelemetry(
+            cpuLoadPercent: 42,
+            freeMemoryGB: 9.4,
+            totalMemoryGB: 24.0,
+            cpuCores: 10,
+            activeDispatchCount: 0,
+            workspaceRepos: ["harbor-telemetry-pipeline"]
+        )
+        let miniNode = MachineNode(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000000C01")!,
+            name: "Mac mini",
+            hostname: "mac-mini.tail.ts.net",
+            tailscaleIP: "100.64.0.10",
+            role: .local,
+            status: .online,
+            capabilities: miniTelemetry.embedding(into: []),
+            harnesses: ["claude", "codex", "pi", "agy"],
+            lastSeenAt: fixedEpoch
+        )
+        let mbpNode = MachineNode(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000000C02")!,
+            name: "MacBook Pro",
+            hostname: "macbook-pro.tail.ts.net",
+            tailscaleIP: "100.64.0.11",
+            role: .remote,
+            status: .online,
+            capabilities: mbpTelemetry.embedding(into: []),
+            harnesses: ["claude", "codex", "pi", "agy"],
+            lastSeenAt: fixedEpoch
+        )
+        let seededLive: [LiveDispatchActivity] = withException ? [] : [
+            LiveDispatchActivity(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000D01")!,
+                projectID: proj1ID,
+                taskID: task2ID,
+                agentID: agentCoderID,
+                agentName: "Forge",
+                machineID: mbpNode.id,
+                machineName: "MacBook Pro",
+                backendName: "codex",
+                placementReason: "Auto · repo ready, idle",
+                taskTitle: "Run isolated sandbox benchmark suite",
+                latestStep: "Running TelemetryTests benchmark suite",
+                startedAt: fixedEpoch,
+                isRunning: true
+            )
+        ]
+        store.controlPlane.seedFleetState(machines: [miniNode, mbpNode], liveActivities: seededLive)
+        store.localSystemTelemetry = miniTelemetry
+        store.isKeepAwakeEnabled = !withException
+
         store.latestExecutionResultByProject[proj1ID] = ExecutionResult(
             requestID: UUID(uuidString: "00000000-0000-0000-0000-000000000701")!,
             modeUsed: .hostNative,

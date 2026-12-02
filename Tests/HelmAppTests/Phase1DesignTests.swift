@@ -287,4 +287,81 @@ struct Phase1DesignTests {
         store.selectProject(firstID)
         #expect(!store.showExceptionsDrawer)
     }
+
+    @Test("User-facing engine picker excludes mock/Demo Mode and includes real backends")
+    func userSelectableBackendsExcludeMock() {
+        let cases = LLMBackendKind.userSelectableCases
+        #expect(!cases.contains(.mock))
+        #expect(cases.contains(.claudeCLI))
+        #expect(cases.contains(.codexCLI))
+        #expect(cases.contains(.agyCLI))
+        #expect(cases.contains(.piCLI))
+        #expect(cases.contains(.directHTTP))
+        #expect(cases.contains(.foundationModels))
+    }
+
+    @Test("Caffeinate (Keep Awake) toggle acquires and releases a real macOS power assertion")
+    @MainActor
+    func keepAwakeTogglesRealPowerAssertion() throws {
+        let store = try makeStore()
+        #expect(!store.isKeepAwakeEnabled)
+        #expect(!store.hasActiveKeepAwakeAssertion)
+
+        store.setKeepAwake(true, persist: false)
+        #expect(store.isKeepAwakeEnabled)
+        #expect(store.hasActiveKeepAwakeAssertion)
+
+        store.setKeepAwake(false, persist: false)
+        #expect(!store.isKeepAwakeEnabled)
+        #expect(!store.hasActiveKeepAwakeAssertion)
+    }
+
+    @Test("Project machine subscript resolves single, multi-machine, and active live-run labels")
+    @MainActor
+    func projectMachineSubscriptResolution() async throws {
+        let store = try makeStore()
+        #expect(HelmWorkspaceStore.compactMachineLabel("Alex’s Mac mini") == "Mac mini")
+        #expect(HelmWorkspaceStore.compactMachineLabel("Sam's MacBook Pro") == "MacBook Pro")
+        #expect(HelmWorkspaceStore.compactMachineLabel("Mac Studio") == "Mac Studio")
+
+        let ws1 = FileManager.default.temporaryDirectory.appendingPathComponent("alpha-repo-\(UUID().uuidString.prefix(4))")
+        let ws2 = FileManager.default.temporaryDirectory.appendingPathComponent("beta-repo-\(UUID().uuidString.prefix(4))")
+        let p1 = Project(name: "Alpha", goal: "Test", workspaceRoot: ws1)
+        let p2 = Project(name: "Beta", goal: "Test", workspaceRoot: ws2)
+
+        let tMini = MachineTelemetry(cpuLoadPercent: 20, freeMemoryGB: 24, totalMemoryGB: 32, cpuCores: 12, workspaceRepos: [ws1.lastPathComponent, ws2.lastPathComponent])
+        let tMBP = MachineTelemetry(cpuLoadPercent: 35, freeMemoryGB: 10, totalMemoryGB: 24, cpuCores: 10, workspaceRepos: [ws1.lastPathComponent])
+        let mini = MachineNode(name: "Alex’s Mac mini", hostname: "mini", role: .local, status: .online, capabilities: tMini.embedding(into: []))
+        let mbp = MachineNode(name: "MacBook Pro", hostname: "mbp", role: .remote, status: .online, capabilities: tMBP.embedding(into: []))
+        store.controlPlane.seedFleetState(machines: [mini, mbp])
+
+        let sub1 = store.projectMachineSubscript(for: p1)
+        #expect(sub1.label == "Mac mini +1")
+        #expect(sub1.hostingMachineCount == 2)
+        #expect(!sub1.isActiveRun)
+
+        let sub2 = store.projectMachineSubscript(for: p2)
+        #expect(sub2.label == "Mac mini")
+        #expect(sub2.hostingMachineCount == 1)
+
+        store.controlPlane.seedFleetState(
+            machines: [mini, mbp],
+            liveActivities: [
+                LiveDispatchActivity(
+                    projectID: p1.id,
+                    agentID: UUID(),
+                    agentName: "Forge",
+                    machineID: mbp.id,
+                    machineName: "MacBook Pro",
+                    backendName: "claude",
+                    taskTitle: "Run unit tests",
+                    latestStep: "Running tests",
+                    isRunning: true
+                )
+            ]
+        )
+        let subActive = store.projectMachineSubscript(for: p1)
+        #expect(subActive.label == "MacBook Pro")
+        #expect(subActive.isActiveRun)
+    }
 }

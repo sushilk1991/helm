@@ -1,3 +1,4 @@
+import AppKit
 import HelmCore
 import SwiftUI
 
@@ -50,21 +51,52 @@ public struct ProjectSidebarView: View {
             // Projects + Nested Agents Tree (single source of truth — zero duplication)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Projects")
-                        .font(HelmType.label(textScale, weight: .semibold))
-                        .foregroundStyle(HelmInk.secondary)
-                        .padding(.horizontal, 14)
-                        .padding(.top, 14)
-                        .padding(.bottom, 5)
+                    HStack(spacing: 6) {
+                        Text("Projects")
+                            .font(HelmType.meta(textScale, weight: .semibold))
+                            .foregroundStyle(HelmInk.secondary)
+                            .textCase(.uppercase)
+                            .tracking(0.5)
+
+                        Spacer(minLength: 0)
+
+                        Button {
+                            store.showNewProjectSheet = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11.5 * textScale, weight: .semibold))
+                                .foregroundStyle(HelmInk.secondary)
+                                .frame(width: 22, height: 22)
+                                .background(HelmSurface.well.opacity(0.8), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(HelmSurface.line, lineWidth: 0.75)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("New Project")
+                        .help("New Project (⌘N)")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+                    .padding(.bottom, 5)
 
                     if store.projects.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 8) {
                             Text("No projects yet")
                                 .font(HelmType.label(textScale, weight: .medium))
                                 .foregroundStyle(HelmInk.secondary)
                             Text("Add a local folder to start chatting with agents.")
                                 .font(HelmType.meta(textScale))
                                 .foregroundStyle(HelmInk.muted)
+                            Button {
+                                store.showNewProjectSheet = true
+                            } label: {
+                                Label("New Project", systemImage: "plus")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(HelmSecondaryButtonStyle())
+                            .padding(.top, 2)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -74,87 +106,27 @@ public struct ProjectSidebarView: View {
                         }
                     }
                 }
-                .padding(.bottom, 16)
+                .padding(.bottom, 12)
             }
 
             // Inline Update Banner (appears only when an update is available / downloading / installing)
             if let release = updater.state.availableRelease {
                 sidebarUpdateBanner(release: release)
                     .padding(.horizontal, 10)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 8)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             Divider().overlay(HelmSurface.line)
 
-            // Footer actions + Machines entry + subtle Tailscale/version strip
-            VStack(alignment: .leading, spacing: 10) {
-                Button {
-                    store.showProjectCanvas(.machines)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "network")
-                            .font(HelmType.meta(textScale, weight: .semibold))
-                            .foregroundStyle(store.canvasMode == .machines ? HelmAccent.primary : HelmInk.secondary)
-                            .frame(width: 18)
-                        Text("Machines")
-                            .font(HelmType.label(textScale, weight: store.canvasMode == .machines ? .semibold : .medium))
-                            .foregroundStyle(HelmInk.primary)
-                        Spacer(minLength: 4)
-                        Text("\(store.onlineMachineCount) online")
-                            .font(HelmType.meta(textScale))
-                            .foregroundStyle(HelmSemantic.steady)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
-                            .fill(store.canvasMode == .machines ? HelmAccent.primarySoft : HelmSurface.well.opacity(0.6))
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("Connect & manage Tailscale machines")
-
-                HStack(spacing: 8) {
-                    Button {
-                        store.showNewProjectSheet = true
-                    } label: {
-                        Label("New Project", systemImage: "plus")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                    }
-                    .buttonStyle(HelmSecondaryButtonStyle())
-
-                    Button {
-                        store.openSettings()
-                    } label: {
-                        Image(systemName: "gearshape")
-                            .foregroundStyle(HelmInk.secondary)
-                    }
-                    .buttonStyle(HelmSecondaryButtonStyle())
-                    .accessibilityLabel("Settings")
-                    .help("Settings & AI CLIs (⌘,)")
-                }
-
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(HelmSemantic.steady)
-                        .frame(width: 6, height: 6)
-                    Text(store.tailscaleStatus.available ? "Tailscale Ready" : "Native Hub Ready")
-                        .font(HelmType.meta(textScale))
-                        .foregroundStyle(HelmInk.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                    Spacer(minLength: 4)
-                    Text("v\(updater.currentVersionString)")
-                        .font(HelmType.code(textScale))
-                        .foregroundStyle(HelmInk.muted)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
+            // Bottom Dock: Fleet & Live Activity + This Mac Telemetry & Caffeinate + Utility Row
+            VStack(alignment: .leading, spacing: 8) {
+                sidebarFleetStatusCard
+                sidebarSystemHealthDock
+                sidebarUtilityFooterRow
             }
-            .padding(14)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
         }
         .background(HelmSurface.sidebar)
         .animation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state, value: updater.state)
@@ -167,53 +139,107 @@ public struct ProjectSidebarView: View {
         let openCount = (store.controlPlane.openExceptionsByProject[project.id] ?? []).count
         let agents = store.controlPlane.agentsByProject[project.id] ?? []
         let activeChannel = store.selectedChatChannel
+        let machineSub = store.projectMachineSubscript(for: project)
 
         return VStack(alignment: .leading, spacing: 2) {
-            // Project Header Row
+            // Project Header Row with Machine Subscript & Folder Context Menu
             Button {
                 store.selectProject(project.id)
             } label: {
-                HStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 7) {
                     Image(systemName: isSelected ? "chevron.down" : "chevron.right")
-                        .font(HelmType.meta(textScale, weight: .semibold))
+                        .font(.system(size: 10 * textScale, weight: .semibold))
                         .foregroundStyle(HelmInk.muted)
                         .frame(width: 10)
+                        .padding(.top, 5)
 
                     Image(systemName: isSelected ? "folder.fill" : "folder")
                         .font(HelmType.meta(textScale, weight: .medium))
                         .foregroundStyle(isSelected ? HelmAccent.primary : HelmInk.secondary)
+                        .padding(.top, 2)
 
-                    Text(project.name)
-                        .font(.callout.weight(isSelected ? .semibold : .medium))
-                        .foregroundStyle(HelmInk.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(project.name)
+                                .font(.system(size: 13.5 * textScale, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(HelmInk.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
 
-                    Spacer(minLength: 4)
+                            Spacer(minLength: 4)
 
-                    if openCount > 0 {
-                        Circle()
-                            .fill(HelmSemantic.attention)
-                            .frame(width: 7, height: 7)
-                            .help("\(openCount) item(s) need attention")
-                    } else if project.status == .running {
-                        Circle()
-                            .fill(HelmSemantic.steady)
-                            .frame(width: 7, height: 7)
-                            .help("Working")
+                            if openCount > 0 {
+                                Circle()
+                                    .fill(HelmSemantic.attention)
+                                    .frame(width: 7, height: 7)
+                                    .help("\(openCount) item(s) need attention")
+                            } else if project.status == .running || machineSub.isActiveRun {
+                                Circle()
+                                    .fill(HelmSemantic.steady)
+                                    .frame(width: 7, height: 7)
+                                    .help("Working")
+                            }
+                        }
+
+                        // Quiet machine subscript showing where this project lives / runs
+                        HStack(spacing: 4) {
+                            Image(systemName: machineSymbolName(for: machineSub.label))
+                                .font(.system(size: 9.5 * textScale, weight: .medium))
+                                .foregroundStyle(machineSub.isActiveRun ? HelmSemantic.steady : HelmInk.muted)
+                            Text(machineSub.isActiveRun ? "Running · \(machineSub.label)" : machineSub.label)
+                                .font(.system(size: 11 * textScale, weight: machineSub.isActiveRun ? .semibold : .regular))
+                                .foregroundStyle(machineSub.isActiveRun ? HelmSemantic.steady : HelmInk.muted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 7)
                 .background(
                     RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
-                        .fill(isSelected ? HelmSurface.elevated.opacity(0.65) : Color.clear)
+                        .fill(isSelected ? HelmSurface.elevated.opacity(0.75) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                        .strokeBorder(isSelected ? HelmSurface.line : Color.clear, lineWidth: 0.75)
                 )
                 .padding(.horizontal, 8)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("\(project.name) — \(project.workspaceRoot.path)")
+            .help(machineSub.tooltip)
+            .contextMenu {
+                Text(project.workspaceRoot.path)
+                Divider()
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([project.workspaceRoot])
+                } label: {
+                    Label("Reveal in Finder", systemImage: "folder")
+                }
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(project.workspaceRoot.path, forType: .string)
+                } label: {
+                    Label("Copy Folder Path", systemImage: "doc.on.doc")
+                }
+                Divider()
+                Menu("Workspace Access: \(project.sandboxTrustPolicy.displayName)") {
+                    ForEach(SandboxTrustPolicy.allCases, id: \.self) { policy in
+                        Button {
+                            Task {
+                                try? await store.updateProjectTrustPolicy(policy, projectID: project.id)
+                            }
+                        } label: {
+                            if project.sandboxTrustPolicy == policy {
+                                Label(policy.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(policy.displayName)
+                            }
+                        }
+                    }
+                }
+            }
 
             // Expanded Channels & Agents for Selected Project
             if isSelected {
@@ -818,5 +844,291 @@ public struct ProjectSidebarView: View {
                 ? "Auto-pauses & resumes active agents"
                 : "Signed & notarized release ready"
         }
+    }
+
+    // MARK: - Bottom Sidebar Dock (Fleet + This Mac Telemetry & Caffeinate + Utility Row)
+
+    private var sidebarFleetStatusCard: some View {
+        let running = store.activeLiveDispatches.filter(\.isRunning)
+        let isSelected = store.canvasMode == .machines
+
+        return Button {
+            store.showProjectCanvas(.machines)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 7) {
+                    Image(systemName: "network")
+                        .font(.system(size: 12 * textScale, weight: .semibold))
+                        .foregroundStyle(isSelected ? HelmAccent.primary : HelmInk.secondary)
+                        .frame(width: 16)
+
+                    Text("Machines")
+                        .font(HelmType.label(textScale, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(HelmInk.primary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(running.isEmpty ? HelmSemantic.steady : HelmAccent.primary)
+                            .frame(width: 6, height: 6)
+                        Text(
+                            running.isEmpty
+                                ? "\(store.onlineMachineCount) online"
+                                : "\(store.onlineMachineCount) · \(running.count) active"
+                        )
+                        .font(.system(size: 11.5 * textScale, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(running.isEmpty ? HelmSemantic.steady : HelmAccent.primary)
+                        .lineLimit(1)
+                    }
+                }
+
+                // Live fleet activity lines (replaces the removed top-header "Advanced" strip)
+                if !running.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(Array(running.prefix(2))) { item in
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(HelmSemantic.steady)
+                                    .frame(width: 5, height: 5)
+                                Text(item.agentName)
+                                    .font(.system(size: 11 * textScale, weight: .semibold))
+                                    .foregroundStyle(HelmInk.primary)
+                                    .lineLimit(1)
+                                Text("· \(HelmWorkspaceStore.compactMachineLabel(store.displayMachineName(item.machineName)))")
+                                    .font(.system(size: 11 * textScale))
+                                    .foregroundStyle(HelmInk.muted)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        if running.count > 2 {
+                            Text("+\(running.count - 2) more running across fleet")
+                                .font(.system(size: 10.5 * textScale))
+                                .foregroundStyle(HelmInk.muted)
+                                .padding(.leading, 10)
+                        }
+                    }
+                    .padding(.top, 1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                    .fill(isSelected ? HelmSurface.selectedWash : HelmSurface.elevated.opacity(0.65))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous)
+                    .strokeBorder(isSelected ? HelmAccent.primary.opacity(0.45) : HelmSurface.line, lineWidth: 0.9)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(
+            store.isConnectedAsRemoteNode
+                ? "Synced with \(store.connectedRemoteHubName ?? "Primary Hub") — click to inspect machines & live runs"
+                : "View connected Tailscale machines & live fleet activity"
+        )
+    }
+
+    private var sidebarSystemHealthDock: some View {
+        let telemetry = store.localSystemTelemetry
+        let cpuFraction = min(1.0, max(0.02, Double(telemetry.cpuLoadPercent) / 100.0))
+        let memFraction = min(1.0, max(0.02, store.localMemoryUsedFraction))
+        let cpuColor: Color = telemetry.cpuLoadPercent >= 85
+            ? HelmSemantic.critical
+            : (telemetry.cpuLoadPercent >= 60 ? HelmSemantic.attention : HelmAccent.primary)
+        let memColor: Color = switch store.localMemoryPressureLevel {
+        case .nominal: HelmSemantic.steady
+        case .elevated: HelmSemantic.attention
+        case .high: HelmSemantic.critical
+        }
+        let totalGB = max(1.0, telemetry.totalMemoryGB)
+        let usedGB = max(0.0, totalGB - telemetry.freeMemoryGB)
+        let memFreeLabel = telemetry.freeMemoryGB >= 10
+            ? String(format: "%.0f GB free", telemetry.freeMemoryGB)
+            : String(format: "%.1f GB free", telemetry.freeMemoryGB)
+        let pressureWord: String = switch store.localMemoryPressureLevel {
+        case .nominal: "Normal"
+        case .elevated: "Elevated"
+        case .high: "High"
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // Top Row: This Mac Name + Caffeinate Toggle
+            HStack(spacing: 6) {
+                Image(systemName: machineSymbolName(for: store.localMachineCompactName))
+                    .font(.system(size: 11 * textScale, weight: .semibold))
+                    .foregroundStyle(HelmInk.secondary)
+                Text(store.localMachineCompactName)
+                    .font(.system(size: 12 * textScale, weight: .semibold))
+                    .foregroundStyle(HelmInk.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    withAnimation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.micro) {
+                        store.toggleKeepAwake()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: store.isKeepAwakeEnabled ? "cup.and.saucer.fill" : "cup.and.saucer")
+                            .font(.system(size: 10.5 * textScale, weight: .semibold))
+                        Text("Awake")
+                            .font(.system(size: 11 * textScale, weight: store.isKeepAwakeEnabled ? .semibold : .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(store.isKeepAwakeEnabled ? HelmAccent.brass : HelmInk.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        store.isKeepAwakeEnabled ? HelmAccent.brassSoft : HelmSurface.well,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                store.isKeepAwakeEnabled ? HelmAccent.brass.opacity(0.42) : HelmSurface.line,
+                                lineWidth: 0.75
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(store.isKeepAwakeEnabled ? "Keep Awake On" : "Keep Awake Off")
+                .help(
+                    store.isKeepAwakeEnabled
+                        ? "Caffeinate ON — holding macOS power assertion to keep this Mac awake. Click to allow sleep."
+                        : "Keep Awake (Caffeinate) — click to prevent this Mac from sleeping while agents work."
+                )
+            }
+
+            // Live CPU & Memory Pressure Meters
+            VStack(spacing: 6) {
+                systemTelemetryMeterRow(
+                    label: "CPU",
+                    valueText: "\(telemetry.cpuLoadPercent)%",
+                    fraction: cpuFraction,
+                    tint: cpuColor
+                )
+                .help("\(telemetry.cpuLoadPercent)% load across \(telemetry.cpuCores) cores")
+
+                systemTelemetryMeterRow(
+                    label: "MEM",
+                    valueText: memFreeLabel,
+                    fraction: memFraction,
+                    tint: memColor
+                )
+                .help(String(format: "%.1f / %.0f GB used (%.1f GB free) · Pressure: %@", usedGB, totalGB, telemetry.freeMemoryGB, pressureWord))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(HelmSurface.elevated.opacity(0.75))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(HelmSurface.line, lineWidth: 0.9)
+        )
+    }
+
+    private func systemTelemetryMeterRow(
+        label: String,
+        valueText: String,
+        fraction: Double,
+        tint: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.system(size: 10 * textScale, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(HelmInk.muted)
+                Spacer(minLength: 4)
+                Text(valueText)
+                    .font(.system(size: 11 * textScale, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(HelmInk.secondary)
+                    .lineLimit(1)
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(HelmSurface.well)
+                    Capsule()
+                        .fill(tint)
+                        .frame(width: max(4, geo.size.width * CGFloat(fraction)))
+                }
+            }
+            .frame(height: 4.5)
+        }
+    }
+
+    private var sidebarUtilityFooterRow: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(store.isConnectedAsRemoteNode ? HelmAccent.primary : HelmSemantic.steady)
+                    .frame(width: 6, height: 6)
+                Text(
+                    store.isConnectedAsRemoteNode
+                        ? "Synced"
+                        : (store.tailscaleStatus.available ? "Tailscale" : "Local")
+                )
+                .font(.system(size: 11.5 * textScale, weight: .medium))
+                .foregroundStyle(HelmInk.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                Text("v\(updater.currentVersionString)")
+                    .font(.system(size: 11 * textScale, design: .monospaced))
+                    .foregroundStyle(HelmInk.muted)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                store.openSettings()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12 * textScale, weight: .medium))
+                    Text("Settings")
+                        .font(.system(size: 12 * textScale, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(HelmInk.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(HelmSurface.well.opacity(0.85), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(HelmSurface.line, lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Settings")
+            .help("Settings, Text Size & AI CLIs (⌘,)")
+        }
+        .padding(.top, 1)
+    }
+
+    private func machineSymbolName(for label: String) -> String {
+        let lower = label.lowercased()
+        if lower.contains("book") || lower.contains("laptop") || lower.contains("air") {
+            return "laptopcomputer"
+        }
+        if lower.contains("mini") || lower.contains("studio") {
+            return "macmini"
+        }
+        return "desktopcomputer"
     }
 }

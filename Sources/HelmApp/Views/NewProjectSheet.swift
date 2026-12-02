@@ -12,7 +12,7 @@ public struct NewProjectSheet: View {
     @State private var name: String = ""
     @State private var didManuallyEditName: Bool = false
     @State private var goal: String = ""
-    @State private var backend: LLMBackendKind = .mock
+    @State private var backend: LLMBackendKind = .claudeCLI
     @State private var leadPersonality: AgentPersonality = .calmCommander
     @State private var sandboxTrustPolicy: SandboxTrustPolicy = .standardWorkspace
     @State private var starterRoles: Set<AgentRole> = []
@@ -110,7 +110,7 @@ public struct NewProjectSheet: View {
                             .font(HelmType.label(textScale, weight: .semibold))
                             .foregroundStyle(HelmInk.muted)
                         Picker("AI Provider", selection: $backend) {
-                            ForEach(LLMBackendKind.allCases, id: \.self) { kind in
+                            ForEach(LLMBackendKind.userSelectableCases, id: \.self) { kind in
                                 Text(kind.displayName).tag(kind)
                             }
                         }
@@ -221,7 +221,7 @@ public struct NewProjectSheet: View {
         .frame(width: 580)
         .background(HelmSurface.canvas)
         .onAppear {
-            backend = store.defaultBackend
+            backend = store.defaultBackend == .mock ? .claudeCLI : store.defaultBackend
             if workspacePath.isEmpty {
                 let docs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                     ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)

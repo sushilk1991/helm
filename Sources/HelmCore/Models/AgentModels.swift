@@ -144,6 +144,10 @@ public enum LLMBackendKind: String, Codable, Sendable, CaseIterable {
     case directHTTP = "http"
     case foundationModels = "foundation"
 
+    public static var userSelectableCases: [LLMBackendKind] {
+        [.claudeCLI, .codexCLI, .agyCLI, .piCLI, .directHTTP, .foundationModels]
+    }
+
     public static func parse(_ raw: String) -> LLMBackendKind? {
         let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch norm {

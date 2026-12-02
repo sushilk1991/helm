@@ -23,6 +23,7 @@ public struct ProjectCanvasView: View {
         var id: String { rawValue }
     }
 
+    @FocusState private var isComposerFocused: Bool
     @State private var composerDrafts: [Conversation: String] = [:]
     @State private var expandedWorkTaskIDs: Set<UUID> = []
     @State private var isLiveWorkExpanded: Bool = false
@@ -66,17 +67,10 @@ public struct ProjectCanvasView: View {
                         compactExceptionNotice(alert: firstAlert, extraCount: visibleExceptions.count - 1)
                     }
 
-                    if store.showAdvancedActivity {
-                        advancedFleetActivityStrip(project: project)
-                        Divider().overlay(HelmSurface.line)
-                    }
-
                     switch store.canvasMode {
                     case .chat:
                         chatFeedArea(project: project)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        Divider().overlay(HelmSurface.line)
 
                         chatComposerBar(project: project)
                     case .routines:
@@ -128,97 +122,7 @@ public struct ProjectCanvasView: View {
         }
     }
 
-    // MARK: - Advanced Fleet Activity Strip (Hidden by Default — T3-Style Calm Default)
-
-    private func advancedFleetActivityStrip(project: Project) -> some View {
-        let live = store.activeLiveDispatches.filter { $0.projectID == project.id }.prefix(4)
-        let ledger = store.selectedProjectWorkLedger.suffix(4).reversed()
-        let mail = store.selectedProjectMail.suffix(3).reversed()
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Label("Fleet Activity & Shared Work Ledger", systemImage: "waveform.path.ecg")
-                    .font(HelmType.label(textScale, weight: .semibold))
-                    .foregroundStyle(HelmInk.primary)
-                Spacer()
-                Button {
-                    store.showProjectCanvas(.machines)
-                } label: {
-                    Label("\(store.onlineMachineCount) Machine\(store.onlineMachineCount == 1 ? "" : "s") Online", systemImage: "network")
-                        .font(HelmType.meta(textScale, weight: .medium))
-                        .foregroundStyle(HelmAccent.primary)
-                }
-                .buttonStyle(.plain)
-            }
-
-            if live.isEmpty && ledger.isEmpty && mail.isEmpty {
-                Text("No live sessions or teammate work recorded yet. Send a message in Team Chat or delegate across machines to see live progress here.")
-                    .font(HelmType.meta(textScale))
-                    .foregroundStyle(HelmInk.muted)
-            } else {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(Array(live)) { item in
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(item.isRunning ? HelmSemantic.steady : HelmInk.muted)
-                                .frame(width: 6, height: 6)
-                            Text(item.machineName)
-                                .font(HelmType.code(textScale))
-                                .foregroundStyle(HelmAccent.primary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(HelmAccent.primarySoft, in: Capsule())
-                            Text(item.agentName)
-                                .font(HelmType.meta(textScale, weight: .semibold))
-                                .foregroundStyle(HelmInk.primary)
-                            Text(item.latestStep)
-                                .font(HelmType.meta(textScale))
-                                .foregroundStyle(HelmInk.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                    }
-
-                    ForEach(Array(ledger)) { entry in
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle")
-                                .font(HelmType.meta(textScale))
-                                .foregroundStyle(HelmSemantic.steady)
-                            Text("\(entry.agentName) · \(store.displayMachineName(entry.machineName))")
-                                .font(HelmType.meta(textScale, weight: .semibold))
-                                .foregroundStyle(HelmInk.primary)
-                            Text(entry.summary)
-                                .font(HelmType.meta(textScale))
-                                .foregroundStyle(HelmInk.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                    }
-
-                    ForEach(Array(mail)) { msg in
-                        HStack(spacing: 8) {
-                            Image(systemName: "envelope")
-                                .font(HelmType.meta(textScale))
-                                .foregroundStyle(HelmAccent.primary)
-                            Text("\(msg.fromAgentName) → \(msg.toAgentName):")
-                                .font(HelmType.meta(textScale, weight: .semibold))
-                                .foregroundStyle(HelmInk.primary)
-                            Text(msg.body)
-                                .font(HelmType.meta(textScale))
-                                .foregroundStyle(HelmInk.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .background(HelmSurface.well.opacity(0.65))
-    }
-
-    // MARK: - Slim 1-Row Header
+    // MARK: - Calm, Minimal Context Header
 
     private func slimHeaderBar(project: Project) -> some View {
         let channel = store.selectedChatChannel
@@ -240,7 +144,7 @@ public struct ProjectCanvasView: View {
                 Text("Automations & Bots")
                     .font(.system(size: 15 * textScale, weight: .semibold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
-                Text(project.name)
+                Text("· \(project.name)")
                     .font(HelmType.meta(textScale))
                     .foregroundStyle(HelmInk.secondary)
                     .lineLimit(1)
@@ -253,7 +157,7 @@ public struct ProjectCanvasView: View {
                 Text("Tasks")
                     .font(.system(size: 15 * textScale, weight: .semibold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
-                Text(project.name)
+                Text("· \(project.name)")
                     .font(HelmType.meta(textScale))
                     .foregroundStyle(HelmInk.secondary)
                     .lineLimit(1)
@@ -266,7 +170,7 @@ public struct ProjectCanvasView: View {
                 Text("Memory")
                     .font(.system(size: 15 * textScale, weight: .semibold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
-                Text(project.name)
+                Text("· \(project.name)")
                     .font(HelmType.meta(textScale))
                     .foregroundStyle(HelmInk.secondary)
                     .lineLimit(1)
@@ -297,13 +201,12 @@ public struct ProjectCanvasView: View {
                     .font(.system(size: 15 * textScale, weight: .semibold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
                     .fixedSize(horizontal: true, vertical: false)
-                Text(project.name)
+                Text("· \(project.name)")
                     .font(HelmType.meta(textScale))
                     .foregroundStyle(HelmInk.secondary)
                     .lineLimit(1)
+                    .help(project.workspaceRoot.path)
             }
-
-            folderPill(project: project)
 
             Spacer(minLength: 8)
 
@@ -328,7 +231,7 @@ public struct ProjectCanvasView: View {
                 .help("Open alerts review panel")
             }
 
-            // Stop (only while running) — Tasks / Memory / Routines live in the sidebar.
+            // Stop (only while running)
             if isRunning {
                 Button {
                     Task { await store.pauseSelectedProject() }
@@ -344,56 +247,6 @@ public struct ProjectCanvasView: View {
                 .buttonStyle(HelmSecondaryButtonStyle())
                 .help("Pause active autonomous work (⌘.)")
             }
-
-            // Compact Live Fleet Pill (always visible — shows synced Hub & online machines)
-            let runningCount = store.activeLiveDispatches.filter(\.isRunning).count
-            Button {
-                store.showProjectCanvas(.machines)
-            } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(runningCount > 0 ? HelmSemantic.steady : (store.isConnectedAsRemoteNode ? HelmAccent.primary : HelmSemantic.steady.opacity(0.75)))
-                        .frame(width: 6, height: 6)
-                    Text(
-                        store.isConnectedAsRemoteNode
-                            ? "Synced · \(store.onlineMachineCount) online"
-                            : (runningCount > 0
-                                ? "\(store.onlineMachineCount) online · \(runningCount) active"
-                                : "\(store.onlineMachineCount) machine\(store.onlineMachineCount == 1 ? "" : "s")")
-                    )
-                    .font(HelmType.meta(textScale, weight: .medium))
-                    .foregroundStyle(HelmInk.secondary)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(HelmSurface.well, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .help(store.isConnectedAsRemoteNode ? "Synced with \(store.connectedRemoteHubName ?? "Primary Hub") — click to manage fleet" : "Open Machines & Fleet")
-
-            Button {
-                withAnimation(effectiveReduceMotion ? nil : .easeOut(duration: 0.16)) {
-                    store.showAdvancedActivity.toggle()
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: store.showAdvancedActivity ? "waveform.circle.fill" : "waveform.circle")
-                        .font(HelmType.meta(textScale, weight: .semibold))
-                    Text("Advanced")
-                        .font(HelmType.meta(textScale, weight: .medium))
-                }
-                .foregroundStyle(store.showAdvancedActivity ? HelmAccent.primary : HelmInk.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    (store.showAdvancedActivity ? HelmAccent.primarySoft : HelmSurface.well),
-                    in: Capsule()
-                )
-            }
-            .buttonStyle(.plain)
-            .help("Toggle Advanced view: live machine tasks, shared Work Ledger & agent mailbox")
-
-            textSizeMenu
 
             if let configureAgent = directAgent {
                 Button {
@@ -418,30 +271,10 @@ public struct ProjectCanvasView: View {
         .background(HelmSurface.canvas)
     }
 
-    private var textSizeMenu: some View {
-        Menu {
-            Button("Smaller") { store.decreaseTextScale() }
-                .keyboardShortcut("-", modifiers: .command)
-            Button("Default") { store.resetTextScale() }
-                .keyboardShortcut("0", modifiers: .command)
-            Button("Larger") { store.increaseTextScale() }
-                .keyboardShortcut("+", modifiers: .command)
-        } label: {
-            Text("A")
-                .font(.system(size: 13 * textScale, weight: .bold, design: .rounded))
-                .foregroundStyle(HelmInk.secondary)
-                .frame(width: 26, height: 22)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("Text Size")
-        .help("Text size (Smaller ⌘- · Default ⌘0 · Larger ⌘+)")
-    }
-
     private func inlineEnginePicker(agent: AgentProfile) -> some View {
-        Menu {
-            ForEach(LLMBackendKind.allCases, id: \.self) { kind in
+        let displayedBackend: LLMBackendKind = agent.backend == .mock ? .claudeCLI : agent.backend
+        return Menu {
+            ForEach(LLMBackendKind.userSelectableCases, id: \.self) { kind in
                 Button {
                     Task {
                         try? await store.updateAgent(
@@ -453,7 +286,7 @@ public struct ProjectCanvasView: View {
                         )
                     }
                 } label: {
-                    if agent.backend == kind {
+                    if displayedBackend == kind {
                         Label(kind.displayName, systemImage: "checkmark")
                     } else {
                         Text(kind.displayName)
@@ -461,72 +294,19 @@ public struct ProjectCanvasView: View {
                 }
             }
         } label: {
-            HStack(spacing: 3) {
-                Text(agent.backend.displayName)
-                    .font(HelmType.meta(textScale, weight: .medium))
-                    .foregroundStyle(HelmInk.secondary)
-                Image(systemName: "chevron.down")
-                    .font(HelmType.meta(textScale, weight: .semibold))
-                    .foregroundStyle(HelmInk.muted)
-            }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(HelmSurface.well, in: Capsule())
-            .overlay(Capsule().strokeBorder(HelmSurface.line, lineWidth: 0.75))
+            Text(displayedBackend.displayName)
+                .font(HelmType.meta(textScale, weight: .medium))
+                .foregroundStyle(HelmInk.secondary)
         }
         .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .menuIndicator(.visible)
+        .tint(HelmInk.secondary)
         .fixedSize(horizontal: true, vertical: false)
-        .help("Switch CLI / AI engine for \(agent.name)")
-    }
-
-    private func folderPill(project: Project) -> some View {
-        Menu {
-            Text(project.workspaceRoot.path)
-            Divider()
-            Button {
-                NSWorkspace.shared.activateFileViewerSelecting([project.workspaceRoot])
-            } label: {
-                Label("Reveal in Finder", systemImage: "folder")
-            }
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(project.workspaceRoot.path, forType: .string)
-            } label: {
-                Label("Copy Folder Path", systemImage: "doc.on.doc")
-            }
-            Divider()
-            Menu("Workspace Access: \(project.sandboxTrustPolicy.displayName)") {
-                ForEach(SandboxTrustPolicy.allCases, id: \.self) { policy in
-                    Button {
-                        Task {
-                            try? await store.updateProjectTrustPolicy(policy, projectID: project.id)
-                        }
-                    } label: {
-                        if project.sandboxTrustPolicy == policy {
-                            Label(policy.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(policy.displayName)
-                        }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "folder.fill")
-                    .font(HelmType.meta(textScale))
-                    .foregroundStyle(HelmAccent.primary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(HelmSurface.well, in: Capsule())
-            .overlay(Capsule().strokeBorder(HelmSurface.line, lineWidth: 0.75))
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("Project Folder")
-        .help("Folder: \(project.workspaceRoot.path)")
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3)
+        .background(HelmSurface.well, in: Capsule())
+        .overlay(Capsule().strokeBorder(HelmSurface.lineStrong, lineWidth: 0.75))
+        .help("Switch AI CLI / engine for \(agent.name)")
     }
 
     // MARK: - Compact Inline Notice (Replaces Giant Red Mission-Control Wall)
@@ -1499,22 +1279,35 @@ public struct ProjectCanvasView: View {
                 .background(HelmSemantic.criticalSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            HStack(alignment: .bottom, spacing: 10) {
+            let canSend = !composerText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.isSendingSelectedChat
+            let online = store.onlineMachines
+            let chosenID = store.selectedTargetMachineByProject[project.id] ?? nil
+            let chosenMachine = chosenID.flatMap { id in online.first(where: { $0.id == id }) }
+            let machinePillTitle: String = {
+                if let chosen = chosenMachine {
+                    return HelmWorkspaceStore.compactMachineLabel(store.displayMachineName(chosen.name))
+                }
+                if online.count == 1, let only = online.first {
+                    return HelmWorkspaceStore.compactMachineLabel(store.displayMachineName(only.name))
+                }
+                return "Auto"
+            }()
+
+            // Unified Elevated Composer Card (input + integrated compute/mention/send footer)
+            VStack(spacing: 0) {
                 TextField(
                     "Message \(targetName)…",
                     text: composerText,
                     axis: .vertical
                 )
-                .lineLimit(1...6)
+                .lineLimit(1...7)
                 .textFieldStyle(.plain)
                 .font(HelmType.body(textScale))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(HelmSurface.line, lineWidth: 1)
-                )
+                .foregroundStyle(HelmInk.primary)
+                .focused($isComposerFocused)
+                .padding(.horizontal, 16)
+                .padding(.top, 13)
+                .padding(.bottom, 10)
                 .onSubmit {
                     if mentionListVisible, let first = mentionMatches.first {
                         insertMention(first.name, into: conversation)
@@ -1537,70 +1330,143 @@ public struct ProjectCanvasView: View {
                     return .ignored
                 }
 
-                let online = store.onlineMachines
-                if !online.isEmpty {
-                    let chosenID = store.selectedTargetMachineByProject[project.id] ?? nil
-                    let chosenName = chosenID.flatMap { id in online.first(where: { $0.id == id })?.name }
-                    Menu {
-                        Button {
-                            store.selectedTargetMachineByProject[project.id] = nil
-                        } label: {
-                            Label(
-                                chosenID == nil ? "✓ Auto (Smart Compute)" : "Auto (Smart Compute)",
-                                systemImage: "sparkles"
-                            )
-                        }
-                        Divider()
-                        ForEach(online) { machine in
-                            Button {
-                                store.selectedTargetMachineByProject[project.id] = machine.id
-                            } label: {
-                                Text("\(chosenID == machine.id ? "✓ " : "")\(machine.name) · \(machine.compactLoadSummary)")
+                // Integrated bottom control bar inside the composer card
+                HStack(spacing: 8) {
+                    if !online.isEmpty {
+                        Menu {
+                            if online.count > 1 {
+                                Button {
+                                    store.selectedTargetMachineByProject[project.id] = nil
+                                } label: {
+                                    Label(
+                                        chosenID == nil ? "✓ Auto (Smart Compute)" : "Auto (Smart Compute)",
+                                        systemImage: "sparkles"
+                                    )
+                                }
+                                Divider()
                             }
+                            ForEach(online) { machine in
+                                Button {
+                                    store.selectedTargetMachineByProject[project.id] = machine.id
+                                } label: {
+                                    let isChosen = chosenID == machine.id || (online.count == 1 && chosenID == nil)
+                                    Text("\(isChosen ? "✓ " : "")\(store.displayMachineName(machine.name)) · \(machine.compactLoadSummary)")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: chosenMachine == nil && online.count > 1 ? "sparkles" : "desktopcomputer")
+                                    .font(.system(size: 11 * textScale, weight: .semibold))
+                                Text(machinePillTitle)
+                                    .font(.system(size: 12 * textScale, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(chosenMachine == nil ? HelmInk.secondary : HelmAccent.primary)
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: chosenID == nil ? "sparkles" : "desktopcomputer")
-                                .font(HelmType.meta(textScale, weight: .semibold))
-                            Text(chosenName ?? "Auto")
-                                .font(HelmType.meta(textScale, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(chosenID == nil ? HelmInk.secondary : HelmAccent.primary)
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.visible)
+                        .tint(chosenMachine == nil ? HelmInk.secondary : HelmAccent.primary)
+                        .fixedSize()
                         .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 4)
                         .background(
-                            chosenID == nil ? HelmSurface.well : HelmAccent.primarySoft,
-                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            chosenMachine == nil ? HelmSurface.well.opacity(0.95) : HelmAccent.primarySoft,
+                            in: Capsule()
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(chosenID == nil ? HelmSurface.line : HelmAccent.primary.opacity(0.3), lineWidth: 1)
+                            Capsule()
+                                .strokeBorder(
+                                    chosenMachine == nil ? HelmSurface.lineStrong : HelmAccent.primary.opacity(0.35),
+                                    lineWidth: 0.85
+                                )
+                        )
+                        .help(
+                            chosenMachine != nil
+                                ? "Pinned to \(store.displayMachineName(chosenMachine!.name)) — click to switch machine or return to Auto"
+                                : "Compute routing: Auto picks the best idle machine with this repo"
                         )
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("Choose which machine runs this message (Auto picks the best idle machine)")
-                }
 
-                Button {
-                    submitComposer(conversation)
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 13, weight: .bold))
-                        .frame(width: 28, height: 28)
+                    if channel == .crew && !store.selectedProjectAgents.isEmpty {
+                        Button {
+                            let existing = composerDrafts[conversation, default: ""]
+                            let separator = (existing.isEmpty || existing.hasSuffix(" ") || existing.hasSuffix("\n")) ? "" : " "
+                            composerDrafts[conversation] = existing + separator + "@"
+                            isComposerFocused = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("@")
+                                    .font(.system(size: 12.5 * textScale, weight: .semibold, design: .rounded))
+                                Text("Mention")
+                                    .font(.system(size: 12 * textScale, weight: .medium))
+                            }
+                            .foregroundStyle(HelmInk.muted)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(HelmSurface.well.opacity(0.55), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Tag a specific agent in Team Chat (@Agent or @all)")
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if canSend {
+                        Text("⌘↩")
+                            .font(.system(size: 11 * textScale, weight: .medium, design: .monospaced))
+                            .foregroundStyle(HelmInk.muted)
+                    }
+
+                    Button {
+                        submitComposer(conversation)
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(canSend ? Color.white : HelmInk.muted)
+                            .frame(width: 30, height: 30)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(canSend ? HelmAccent.primary : HelmSurface.well)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(canSend ? Color.white.opacity(0.16) : HelmSurface.line, lineWidth: 0.75)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .accessibilityLabel("Send message")
+                    .help("Send (⌘↩)")
                 }
-                .buttonStyle(HelmPrimaryButtonStyle())
-                .disabled(composerText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isSendingSelectedChat)
-                .keyboardShortcut(.return, modifiers: .command)
-                .accessibilityLabel("Send message")
-                .help("Send (⌘↩)")
+                .padding(.horizontal, 12)
+                .padding(.top, 2)
+                .padding(.bottom, 10)
             }
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(HelmSurface.elevated)
+                    .shadow(
+                        color: HelmSurface.cardShadow,
+                        radius: isComposerFocused ? 12 : 7,
+                        x: 0,
+                        y: isComposerFocused ? 4 : 2
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(
+                        isComposerFocused ? HelmAccent.primary.opacity(0.55) : HelmSurface.lineStrong,
+                        lineWidth: isComposerFocused ? 1.25 : 1.0
+                    )
+            )
+            .animation(effectiveReduceMotion ? nil : HelmMotion.micro, value: isComposerFocused)
         }
         .frame(maxWidth: 860)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 28)
-        .padding(.vertical, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 16)
         .background(HelmSurface.canvas)
     }
 

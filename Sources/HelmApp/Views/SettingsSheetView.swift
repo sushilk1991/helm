@@ -9,8 +9,8 @@ public struct SettingsSheetView: View {
 
     private enum SettingsTab: String, CaseIterable, Identifiable {
         case accounts = "Accounts"
-        case sandbox = "Sandbox & VM"
-        case general = "Updates"
+        case sandbox = "Execution"
+        case general = "General"
         var id: String { rawValue }
     }
 
@@ -49,7 +49,7 @@ public struct SettingsSheetView: View {
                     Text("Helm Settings")
                         .font(HelmType.display(textScale))
                         .foregroundStyle(HelmInk.primary)
-                    Text("CLI accounts, sandbox isolation & updates")
+                    Text("CLI accounts, execution safety, text size & updates")
                         .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -166,7 +166,7 @@ public struct SettingsSheetView: View {
         .tint(HelmAccent.primary)
         .background(HelmSurface.canvas)
         .onAppear {
-            defaultBackend = store.defaultBackend
+            defaultBackend = store.defaultBackend == .mock ? .claudeCLI : store.defaultBackend
             claudePath = store.claudeCLIPath
             codexPath = store.codexCLIPath
             agyPath = store.agyCLIPath
@@ -236,7 +236,7 @@ public struct SettingsSheetView: View {
                 }
                 Spacer(minLength: 12)
                 Picker("Default Engine", selection: $defaultBackend) {
-                    ForEach(LLMBackendKind.allCases, id: \.self) { kind in
+                    ForEach(LLMBackendKind.userSelectableCases, id: \.self) { kind in
                         Text(kind.displayName).tag(kind)
                     }
                 }
@@ -736,7 +736,7 @@ public struct SettingsSheetView: View {
                 Button {
                     auth.beginLogin(provider: .codex, method: .deviceCode)
                 } label: {
-                    Label("Device Code (VM)", systemImage: "rectangle.and.pencil.and.ellipsis")
+                    Label("Device Code", systemImage: "rectangle.and.pencil.and.ellipsis")
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(HelmSecondaryButtonStyle())
@@ -1030,8 +1030,8 @@ public struct SettingsSheetView: View {
                     architectureStepRow(
                         icon: "terminal.fill",
                         tint: HelmSemantic.executing,
-                        title: "Shell Commands Execute Inside the Isolated VM / Sandbox",
-                        detail: "Every `run_command` build, test, and script executes inside the ARM64 Linux micro-VM or Seatbelt sandbox—completely isolated from your desktop and unrelated Mac files."
+                        title: "Shell Commands Execute Natively or Under Seatbelt Sandbox",
+                        detail: "Builds, tests, and scripts run with your project's Workspace Access policy—either directly in your repo or confined by macOS Seatbelt—and can offload heavy jobs to any Tailscale machine."
                     )
                 }
                 .padding(12)
@@ -1049,7 +1049,7 @@ public struct SettingsSheetView: View {
                 HStack(alignment: .top, spacing: 14) {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
-                            Text("Forward API keys into Sandbox / VM")
+                            Text("Forward API keys into Sandboxed Commands")
                                 .font(HelmType.label(textScale, weight: .semibold))
                                 .foregroundStyle(HelmInk.primary)
 
@@ -1064,7 +1064,7 @@ public struct SettingsSheetView: View {
                                 )
                         }
 
-                        Text("Off by default for maximum isolation. When enabled, Helm forwards configured API keys into `run_command` executions inside the VM or Seatbelt sandbox for builds, integration tests, or scripts that need API credentials.")
+                        Text("Off by default for maximum isolation. When enabled, Helm forwards configured API keys into sandboxed `run_command` executions for builds, integration tests, or scripts that need API credentials.")
                             .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1073,7 +1073,7 @@ public struct SettingsSheetView: View {
                     Spacer(minLength: 10)
 
                     Toggle(
-                        "Forward API keys into Sandbox / VM",
+                        "Forward API keys into Sandboxed Commands",
                         isOn: Binding(
                             get: { auth.forwardCredentialsToSandbox },
                             set: { auth.setForwardCredentialsToSandbox($0) }

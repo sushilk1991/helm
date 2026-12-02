@@ -115,7 +115,7 @@ public struct AddAgentSheet: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(HelmInk.secondary)
                             Picker("Backend", selection: $backend) {
-                                ForEach(LLMBackendKind.allCases, id: \.self) { kind in
+                                ForEach(LLMBackendKind.userSelectableCases, id: \.self) { kind in
                                     Text(kind.displayName).tag(kind)
                                 }
                             }
@@ -231,7 +231,7 @@ public struct AddAgentSheet: View {
         .frame(width: 580, height: 610)
         .background(HelmSurface.canvas)
         .onAppear {
-            backend = store.defaultBackend
+            backend = store.defaultBackend == .mock ? .claudeCLI : store.defaultBackend
             let initialPersonality = AgentPersonality.defaultForRole(role)
             personality = initialPersonality
             applyPreset(for: role, personality: initialPersonality)

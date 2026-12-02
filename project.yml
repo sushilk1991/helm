@@ -37,8 +37,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.helm.app
-        MARKETING_VERSION: "0.6.1"
-        CURRENT_PROJECT_VERSION: "15"
+        MARKETING_VERSION: "0.6.2"
+        CURRENT_PROJECT_VERSION: "16"
         ARCHS: arm64
         SWIFT_VERSION: "6.4"
         CODE_SIGN_STYLE: Manual

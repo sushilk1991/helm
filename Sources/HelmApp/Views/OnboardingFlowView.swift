@@ -9,7 +9,7 @@ public struct OnboardingFlowView: View {
     @Environment(\.helmReduceMotion) private var forcedReduceMotion
 
     @State private var step: Int = 0
-    @State private var selectedBackend: LLMBackendKind = .mock
+    @State private var selectedBackend: LLMBackendKind = .claudeCLI
     @State private var apiBaseURL: String = ""
     @State private var apiKey: String = ""
     @State private var inlineCLIAPIKey: String = ""
@@ -165,7 +165,7 @@ public struct OnboardingFlowView: View {
             }
         }
         .onAppear {
-            selectedBackend = store.defaultBackend
+            selectedBackend = store.defaultBackend == .mock ? .claudeCLI : store.defaultBackend
             apiBaseURL = store.apiBaseURL
             apiKey = store.apiKeyInput
             if workspacePath.isEmpty {
@@ -390,13 +390,6 @@ public struct OnboardingFlowView: View {
                     badge: env.foundationModelsSupported ? "Available" : "Requires macOS 26+",
                     badgeTone: env.foundationModelsSupported ? .positive : .neutral
                 )
-                providerCard(
-                    kind: .mock,
-                    title: "Offline Demo Mode",
-                    subtitle: "Try multi-agent delegation, watchdogs, and UI animations right away with no API key.",
-                    badge: "Always Ready",
-                    badgeTone: .positive
-                )
             }
 
             // Inline one-click CLI sign-in callout when a detected CLI is not yet signed in
@@ -562,7 +555,7 @@ public struct OnboardingFlowView: View {
                         Button {
                             auth.beginLogin(provider: provider, method: .deviceCode)
                         } label: {
-                            Label("Device Code (VM)", systemImage: "rectangle.and.pencil.and.ellipsis")
+                            Label("Device Code", systemImage: "rectangle.and.pencil.and.ellipsis")
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(HelmSecondaryButtonStyle())

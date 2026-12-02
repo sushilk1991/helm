@@ -165,6 +165,7 @@ public final class HelmWorkspaceStore {
     /// Per-project machine override in the chat composer (`nil` = Smart Auto Compute Placement).
     public var selectedTargetMachineByProject: [UUID: UUID?] = [:]
     internal var remoteSyncTask: Task<Void, Never>?
+    private var hasBootstrappedInteractive: Bool = false
     public var textScale: Double = 1.0 {
         didSet {
             let clamped = Self.clampTextScale(textScale)
@@ -729,6 +730,8 @@ public final class HelmWorkspaceStore {
     // MARK: - Lifecycle & Polling
 
     public func bootstrapInteractive() async {
+        guard !hasBootstrappedInteractive else { return }
+        hasBootstrappedInteractive = true
         Task.detached(priority: .utility) { [ocrService] in
             await ocrService.warmUpInBackground()
         }

@@ -26,6 +26,8 @@ targets:
       properties:
         CFBundleDisplayName: Helm
         CFBundleIconFile: AppIcon
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSApplicationCategoryType: "public.app-category.developer-tools"
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -37,7 +39,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.helm.app
         MARKETING_VERSION: "0.6.0"
-        CURRENT_PROJECT_VERSION: "12"
+        CURRENT_PROJECT_VERSION: "13"
         ARCHS: arm64
         SWIFT_VERSION: "6.4"
         CODE_SIGN_STYLE: Manual

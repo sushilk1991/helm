@@ -22,6 +22,9 @@ struct HelmSwiftUIApp: App {
                 environment: env
             )
             _store = State(initialValue: created)
+            Task { @MainActor in
+                await created.bootstrapInteractive()
+            }
         } catch {
             fatalError("Failed to initialize Helm workspace store: \(error)")
         }

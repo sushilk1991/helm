@@ -110,6 +110,45 @@ public enum HeadlessSnapshotRunner {
             }
         }
 
+        // Optional Onboarding (2-step flow) snapshots for visual QA
+        if ProcessInfo.processInfo.environment["HELM_SNAPSHOT_ONBOARDING"] == "1" {
+            let onboardStore = try await buildSeededStore(withException: false, reduceMotion: reduceMotion)
+            onboardStore.discoveredTailscaleHubs = [
+                DiscoveredHelmHub(
+                    hubURL: "http://100.64.0.10:7420",
+                    hubName: "Mac mini",
+                    hostname: "mac-mini.tail.ts.net",
+                    tailscaleIP: "100.64.0.10",
+                    version: "0.6.2",
+                    onlineMachines: 2
+                )
+            ]
+            let sampleRepos = [
+                URL(fileURLWithPath: "/Users/demo/Code/Helm", isDirectory: true),
+                URL(fileURLWithPath: "/Users/demo/Code/yoyo", isDirectory: true),
+                URL(fileURLWithPath: "/Users/demo/Code/harbor-telemetry", isDirectory: true),
+                URL(fileURLWithPath: "/Users/demo/Code/api-contract-verifier", isDirectory: true),
+                URL(fileURLWithPath: "/Users/demo/Code/mobile-app", isDirectory: true),
+                URL(fileURLWithPath: "/Users/demo/Code/docs-site", isDirectory: true),
+            ]
+            for stepIdx in [0, 1] {
+                for isDark in [true, false] {
+                    let view = OnboardingFlowView(store: onboardStore, initialStep: stepIdx, prefilledRepos: sampleRepos)
+                        .environment(\.helmTextScale, CGFloat(onboardStore.textScale))
+                        .environment(\.helmReduceMotion, reduceMotion)
+                        .environment(\.helmWindowOccluded, false)
+                        .preferredColorScheme(isDark ? .dark : .light)
+                    let name = "helm_\(isDark ? "dark" : "light")_onboarding_step\(stepIdx)\(suffix).png"
+                    try renderOffscreenPNG(
+                        rootView: view,
+                        size: CGSize(width: 980, height: 700),
+                        isDark: isDark,
+                        to: snapshotDirectory.appendingPathComponent(name)
+                    )
+                }
+            }
+        }
+
         // Extra visual QA captures: direct chat, Tasks canvas, large text, agent sheet.
         if ProcessInfo.processInfo.environment["HELM_SNAPSHOT_EXTRA"] == "1" {
             let directStore = try await buildSeededStore(withException: false, reduceMotion: reduceMotion)

@@ -16,6 +16,7 @@ public struct NewProjectSheet: View {
     @State private var leadPersonality: AgentPersonality = .calmCommander
     @State private var sandboxTrustPolicy: SandboxTrustPolicy = .standardWorkspace
     @State private var starterRoles: Set<AgentRole> = []
+    @State private var discoveredRepos: [URL] = []
     @State private var validationError: String?
     @State private var isSubmitting: Bool = false
 
@@ -78,6 +79,36 @@ public struct NewProjectSheet: View {
                             Label("Choose Repo…", systemImage: "folder")
                         }
                         .buttonStyle(HelmSecondaryButtonStyle())
+                    }
+
+                    if !discoveredRepos.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(discoveredRepos, id: \.path) { repoURL in
+                                    let chosen = workspacePath == repoURL.path
+                                    Button {
+                                        workspacePath = repoURL.path
+                                        name = repoURL.lastPathComponent
+                                        didManuallyEditName = false
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: chosen ? "checkmark.circle.fill" : "folder")
+                                                .font(.system(size: 10.5 * textScale))
+                                                .foregroundStyle(chosen ? HelmAccent.primary : HelmInk.muted)
+                                            Text(repoURL.lastPathComponent)
+                                                .font(.system(size: 11.5 * textScale, weight: chosen ? .semibold : .medium))
+                                                .foregroundStyle(chosen ? HelmInk.primary : HelmInk.secondary)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(chosen ? HelmSurface.selectedWash : HelmSurface.well, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(chosen ? HelmAccent.primary.opacity(0.4) : HelmSurface.line, lineWidth: 0.8))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
                     }
                 }
 
@@ -222,12 +253,8 @@ public struct NewProjectSheet: View {
         .background(HelmSurface.canvas)
         .onAppear {
             backend = store.defaultBackend == .mock ? .claudeCLI : store.defaultBackend
-            if workspacePath.isEmpty {
-                let docs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                    ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-                let defaultRoot = docs.appendingPathComponent("Helm/workspaces/workspace-\(UUID().uuidString.prefix(5).lowercased())")
-                workspacePath = defaultRoot.path
-                name = defaultRoot.lastPathComponent
+            if discoveredRepos.isEmpty {
+                discoveredRepos = FleetScheduler.discoverLocalWorkspaceRepoURLs(limit: 8)
             }
         }
     }

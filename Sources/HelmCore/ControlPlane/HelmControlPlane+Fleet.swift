@@ -456,7 +456,7 @@ extension HelmControlPlane {
         let snap = RemoteFleetSnapshot(
             hubName: hubName,
             hubURL: tailscaleHubBaseURL,
-            version: "0.6.2",
+            version: "0.6.3",
             machines: currentMachines,
             projects: currentProjects,
             agentsByProject: agentsMap,

@@ -7,83 +7,37 @@ public struct OnboardingFlowView: View {
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.helmReduceMotion) private var forcedReduceMotion
+    @Environment(\.helmTextScale) private var textScale
 
-    @State private var step: Int = 0
+    @State private var step: Int
     @State private var selectedBackend: LLMBackendKind = .claudeCLI
     @State private var apiBaseURL: String = ""
     @State private var apiKey: String = ""
     @State private var inlineCLIAPIKey: String = ""
     @State private var isSubmittingInlineCLIKey: Bool = false
+    @State private var showMoreEngines: Bool = false
 
-    @State private var selectedTemplateID: String = "custom"
+    @State private var workspacePath: String = ""
     @State private var projectName: String = ""
     @State private var didManuallyEditName: Bool = false
     @State private var projectGoal: String = ""
-    @State private var workspacePath: String = ""
     @State private var leadPersonality: AgentPersonality = .calmCommander
     @State private var selectedRoles: Set<AgentRole> = []
-    @State private var crewSeeds: [AgentRole: AgentCharacterSeed] = [:]
+    @State private var showCustomizeOptions: Bool = false
+
+    @State private var discoveredRepos: [URL] = []
+    @State private var joiningHubURL: String?
     @State private var errorMessage: String?
     @State private var isCreating: Bool = false
 
-    private let previewSeeds: [(name: String, role: String, state: AgentActivityState, seed: AgentCharacterSeed)] = [
-        ("Compass", "Orchestrator", .thinking, AgentCharacterSeed(agentID: UUID(uuidString: "11111111-1111-1111-1111-111111111101")!, isOrchestrator: true)),
-        ("Chart", "Researcher", .completed, AgentCharacterSeed(agentID: UUID(uuidString: "11111111-1111-1111-1111-111111111102")!, isOrchestrator: false)),
-        ("Forge", "Coder", .executing, AgentCharacterSeed(agentID: UUID(uuidString: "11111111-1111-1111-1111-111111111103")!, isOrchestrator: false)),
-        ("Lookout", "Browser", .browsing, AgentCharacterSeed(agentID: UUID(uuidString: "11111111-1111-1111-1111-111111111104")!, isOrchestrator: false)),
-    ]
+    private let optionalSpecialistRoles: [AgentRole] = [.researcher, .coder, .browserAnalyst, .qaVerifier]
 
-    private struct ProjectTemplate: Identifiable {
-        let id: String
-        let title: String
-        let subtitle: String
-        let icon: String
-        let defaultName: String
-        let defaultGoal: String
-        let roles: Set<AgentRole>
-    }
-
-    private let templates: [ProjectTemplate] = [
-        ProjectTemplate(
-            id: "feature",
-            title: "Ship a Feature",
-            subtitle: "Plan, code in VM & verify",
-            icon: "hammer.fill",
-            defaultName: "Launch MVP Workspace",
-            defaultGoal: "Research architecture, implement core modules in the isolated VM, run tests, and verify results silently.",
-            roles: [.researcher, .coder, .qaVerifier]
-        ),
-        ProjectTemplate(
-            id: "research",
-            title: "Deep Research",
-            subtitle: "Browse, read OCR & synthesize",
-            icon: "sparkle.magnifyingglass",
-            defaultName: "Market & Competitor Brief",
-            defaultGoal: "Browse target sites headlessly, extract verified observations with Vision OCR, and publish a structured report.",
-            roles: [.researcher, .browserAnalyst]
-        ),
-        ProjectTemplate(
-            id: "qa",
-            title: "Autonomous QA",
-            subtitle: "Test & watch web flows 24/7",
-            icon: "checkmark.shield.fill",
-            defaultName: "Continuous Web Verifier",
-            defaultGoal: "Exercise key user journeys in headless Chrome, run regression scripts in sandbox, and alert only on failures.",
-            roles: [.browserAnalyst, .qaVerifier]
-        ),
-        ProjectTemplate(
-            id: "custom",
-            title: "Blank Project",
-            subtitle: "Start with Team Chat",
-            icon: "square.and.pencil",
-            defaultName: "",
-            defaultGoal: "",
-            roles: []
-        ),
-    ]
-
-    public init(store: HelmWorkspaceStore) {
+    public init(store: HelmWorkspaceStore, initialStep: Int = 0, prefilledRepos: [URL]? = nil) {
         self.store = store
+        self._step = State(initialValue: max(0, min(1, initialStep)))
+        if let prefilledRepos {
+            self._discoveredRepos = State(initialValue: prefilledRepos)
+        }
     }
 
     private var effectiveReduceMotion: Bool {
@@ -92,96 +46,52 @@ public struct OnboardingFlowView: View {
 
     public var body: some View {
         ZStack {
-            // Subtle top-center ambient glow over refined canvas
             HelmSurface.canvas.ignoresSafeArea()
 
             RadialGradient(
                 colors: [
-                    HelmAccent.primary.opacity(0.11),
-                    HelmAccent.brass.opacity(0.05),
+                    HelmAccent.primary.opacity(0.09),
+                    HelmAccent.brass.opacity(0.04),
                     Color.clear,
                 ],
                 center: .top,
                 startRadius: 20,
-                endRadius: 560
+                endRadius: 520
             )
             .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                // Top progress & skip bar
-                HStack {
-                    HStack(spacing: HelmSpace.m) {
-                        CompassHelmLogo(size: 26, style: .emblem, hasOpenException: false, settleTrigger: step)
-                        Text("Helm")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(HelmInk.primary)
-                    }
+                topBar
 
-                    Spacer()
-
-                    // Step indicators
-                    HStack(spacing: 8) {
-                        ForEach(0..<3, id: \.self) { idx in
-                            Capsule()
-                                .fill(idx == step ? HelmAccent.primary : (idx < step ? HelmSemantic.steady : HelmSurface.lineStrong))
-                                .frame(width: idx == step ? 28 : 8, height: 6)
-                                .animation(HelmMotion.state, value: step)
-                        }
-                    }
-
-                    Spacer()
-
-                    Button(store.projects.isEmpty ? "Skip for now" : "Close") {
-                        withAnimation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state) {
-                            store.completeOnboarding()
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .font(.callout)
-                    .foregroundStyle(HelmInk.secondary)
-                }
-                .padding(.horizontal, 32)
-                .padding(.top, 24)
-                .padding(.bottom, 12)
-
-                // Active step content
                 ScrollView {
                     VStack(spacing: 0) {
-                        switch step {
-                        case 0:
-                            welcomeStep
-                        case 1:
-                            providerStep
-                        default:
-                            firstProjectStep
+                        if step == 0 {
+                            engineAndSyncStep
+                        } else {
+                            projectFolderStep
                         }
                     }
-                    .frame(maxWidth: 740)
+                    .frame(maxWidth: 640)
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, 32)
-                    .padding(.vertical, 24)
+                    .padding(.top, 14)
+                    .padding(.bottom, 32)
                 }
                 .animation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state, value: step)
             }
         }
         .onAppear {
-            selectedBackend = store.defaultBackend == .mock ? .claudeCLI : store.defaultBackend
+            let initialBackend = store.defaultBackend == .mock ? .claudeCLI : store.defaultBackend
+            selectedBackend = initialBackend
+            showMoreEngines = (initialBackend == .directHTTP || initialBackend == .foundationModels)
             apiBaseURL = store.apiBaseURL
             apiKey = store.apiKeyInput
-            if workspacePath.isEmpty {
-                let docs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                    ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-                workspacePath = docs.appendingPathComponent("Helm/workspaces/first-project").path
+            if discoveredRepos.isEmpty {
+                discoveredRepos = FleetScheduler.discoverLocalWorkspaceRepoURLs(limit: 6)
             }
-            if crewSeeds.isEmpty {
-                for role in [AgentRole.orchestrator, .researcher, .coder, .browserAnalyst, .qaVerifier] {
-                    crewSeeds[role] = AgentCharacterSeed(agentID: UUID(), isOrchestrator: role == .orchestrator)
-                }
-            }
-        }
-        .onChange(of: step) { _, newStep in
-            if newStep == 1 {
-                store.cliAuthManager.refreshAllStatuses()
+            store.cliAuthManager.refreshAllStatuses()
+            Task {
+                await store.scanTailscaleHubs()
             }
         }
         .sheet(isPresented: Binding(
@@ -198,88 +108,247 @@ public struct OnboardingFlowView: View {
         }
     }
 
-    // MARK: - Step 1: Welcome & Meet Your Crew
+    // MARK: - Minimal Top Bar
 
-    private var welcomeStep: some View {
-        VStack(spacing: 28) {
-            VStack(spacing: 14) {
-                CompassHelmLogo(size: 64, style: .emblem, hasOpenException: false, settleTrigger: step)
-                    .shadow(color: HelmAccent.primary.opacity(0.25), radius: 18, x: 0, y: 6)
-
-                Text("A chat workspace for your project")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
+    private var topBar: some View {
+        HStack {
+            HStack(spacing: HelmSpace.m) {
+                CompassHelmLogo(size: 24, style: .emblem, hasOpenException: false, settleTrigger: step)
+                Text("Helm")
+                    .font(.system(size: 15 * textScale, weight: .bold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 560)
-
-                Text("Attach a folder, start in Team Chat, and add specialists as you need them. Follow their work right in the conversation.")
-                    .font(.body)
-                    .foregroundStyle(HelmInk.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 520)
             }
 
-            // Live Interactive Bot Parade
-            HStack(spacing: 16) {
-                ForEach(previewSeeds, id: \.name) { bot in
-                    VStack(spacing: 10) {
-                        AgentCharacterCanvas(
-                            seed: bot.seed,
-                            state: bot.state,
-                            size: 64,
-                            showStageBacking: true,
-                            interactive: true
-                        )
-                        VStack(spacing: 2) {
-                            Text(bot.name)
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(HelmInk.primary)
-                            Text(bot.role)
-                                .font(.caption)
-                                .foregroundStyle(HelmInk.secondary)
-                        }
+            Spacer()
+
+            HStack(spacing: 10) {
+                stepPill(index: 0, title: "1. Engine")
+                Rectangle()
+                    .fill(HelmSurface.lineStrong)
+                    .frame(width: 14, height: 1)
+                stepPill(index: 1, title: "2. Project")
+            }
+
+            Spacer()
+
+            Button(store.projects.isEmpty ? "Skip" : "Close") {
+                withAnimation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state) {
+                    store.completeOnboarding()
+                }
+            }
+            .buttonStyle(.plain)
+            .font(HelmType.label(textScale, weight: .medium))
+            .foregroundStyle(HelmInk.secondary)
+        }
+        .padding(.horizontal, 28)
+        .padding(.top, 20)
+        .padding(.bottom, 10)
+    }
+
+    private func stepPill(index: Int, title: String) -> some View {
+        let isActive = step == index
+        let isDone = index < step
+        return Text(title)
+            .font(.system(size: 12 * textScale, weight: isActive ? .semibold : .medium))
+            .foregroundStyle(isActive ? HelmInk.primary : (isDone ? HelmSemantic.steady : HelmInk.muted))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                Capsule().fill(isActive ? HelmSurface.elevated : Color.clear)
+            )
+            .overlay(
+                Capsule().strokeBorder(isActive ? HelmSurface.lineStrong : Color.clear, lineWidth: 0.75)
+            )
+    }
+
+    // MARK: - Step 1: Engine & Instant Tailscale Sync
+
+    private var engineAndSyncStep: some View {
+        let env = store.environmentStatus
+        let selectedCLIProvider = CLIAuthProviderKind.from(backend: selectedBackend)
+        let selectedCLIDetected = selectedCLIProvider.map { isCLIDetected($0) } ?? false
+        let selectedCLIState = selectedCLIProvider.map { store.cliAuthManager.state(for: $0) }
+
+        return VStack(alignment: .leading, spacing: 20) {
+            // Compact Hero
+            VStack(spacing: 10) {
+                CompassHelmLogo(size: 48, style: .emblem, hasOpenException: false, settleTrigger: step)
+                    .shadow(color: HelmAccent.primary.opacity(0.22), radius: 14, x: 0, y: 4)
+
+                Text("Welcome to Helm")
+                    .font(.system(size: 26 * textScale, weight: .bold, design: .rounded))
+                    .foregroundStyle(HelmInk.primary)
+
+                Text("Run Claude, Codex, and local agents across your Macs from one workspace.")
+                    .font(HelmType.body(textScale))
+                    .foregroundStyle(HelmInk.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 480)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 4)
+
+            // Instant 1-Click Join when an existing Helm Hub is detected on Tailscale
+            if !store.discoveredTailscaleHubs.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "network")
+                            .font(.system(size: 11.5 * textScale, weight: .semibold))
+                            .foregroundStyle(HelmAccent.primary)
+                        Text("Detected on your Tailscale network")
+                            .font(HelmType.meta(textScale, weight: .semibold))
+                            .foregroundStyle(HelmAccent.primary)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .padding(.horizontal, 12)
-                    .helmCard(cornerRadius: HelmRadius.card)
+
+                    ForEach(store.discoveredTailscaleHubs.prefix(2)) { hub in
+                        HStack(spacing: 12) {
+                            Image(systemName: "macmini")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(HelmAccent.primary)
+                                .frame(width: 34, height: 34)
+                                .background(HelmAccent.primarySoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Join \(hub.hubName)")
+                                    .font(HelmType.label(textScale, weight: .semibold))
+                                    .foregroundStyle(HelmInk.primary)
+                                Text("Sync all existing projects, chats & machines · \(hub.onlineMachines) online")
+                                    .font(HelmType.meta(textScale))
+                                    .foregroundStyle(HelmInk.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            Button {
+                                joinHub(hub)
+                            } label: {
+                                if joiningHubURL == hub.hubURL {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Text("Join & Sync")
+                                }
+                            }
+                            .buttonStyle(HelmPrimaryButtonStyle())
+                            .disabled(joiningHubURL != nil)
+                        }
+                        .padding(12)
+                        .helmCard(cornerRadius: HelmRadius.panel, accentBorder: HelmAccent.primary.opacity(0.38))
+                    }
                 }
             }
 
-            // 3 crisp pillars
-            HStack(spacing: 14) {
-                pillarCard(
-                    icon: "bell.badge.slash.fill",
-                    tint: HelmSemantic.steady,
-                    title: "Silent Until Needed",
-                    detail: "Runs quietly when healthy; surfaces clear Approve, Retry, or Redirect decisions only on stalls or drift."
-                )
-                pillarCard(
-                    icon: "cpu.fill",
-                    tint: HelmAccent.primary,
-                    title: "Isolated Apple VM",
-                    detail: "Code runs inside a lightweight ARM64 micro-VM or Seatbelt sandbox—never touching your desktop."
-                )
-                pillarCard(
-                    icon: "eye.fill",
-                    tint: HelmSemantic.browsing,
-                    title: "Headless Browser + OCR",
-                    detail: "Disposable Chrome + native Apple Vision OCR reads and acts on pages with zero focus steal."
-                )
+            // Primary Local Coding CLIs (Compact 2×2 Grid)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Default AI Engine")
+                        .font(HelmType.label(textScale, weight: .semibold))
+                        .foregroundStyle(HelmInk.primary)
+                    Spacer()
+                    Text("Switch per agent anytime")
+                        .font(HelmType.meta(textScale))
+                        .foregroundStyle(HelmInk.muted)
+                }
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    compactCLIProviderTile(
+                        kind: .claudeCLI,
+                        provider: .claude,
+                        title: "Claude",
+                        command: "claude",
+                        detected: env.claudeCLIAvailable
+                    )
+                    compactCLIProviderTile(
+                        kind: .codexCLI,
+                        provider: .codex,
+                        title: "Codex",
+                        command: "codex",
+                        detected: env.codexCLIAvailable
+                    )
+                    compactCLIProviderTile(
+                        kind: .agyCLI,
+                        provider: .agy,
+                        title: "Antigravity",
+                        command: "agy",
+                        detected: env.agyCLIAvailable
+                    )
+                    compactCLIProviderTile(
+                        kind: .piCLI,
+                        provider: .pi,
+                        title: "Pi CLI",
+                        command: "pi",
+                        detected: env.piCLIAvailable
+                    )
+                }
+
+                // Inline sign-in helper if the chosen CLI is installed but signed out
+                if let provider = selectedCLIProvider,
+                   selectedCLIDetected,
+                   let authState = selectedCLIState,
+                   !authState.isSignedIn {
+                    compactCLISignInBar(for: provider)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                // Progressive Disclosure for API / On-Device backends
+                DisclosureGroup(isExpanded: $showMoreEngines) {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 10) {
+                            compactOtherEngineTile(
+                                kind: .directHTTP,
+                                title: "OpenAI / Custom API",
+                                detail: apiKey.isEmpty ? "Bring an API key" : "API key set",
+                                positive: !apiKey.isEmpty
+                            )
+                            compactOtherEngineTile(
+                                kind: .foundationModels,
+                                title: "Apple On-Device",
+                                detail: env.foundationModelsSupported ? "Available" : "Requires macOS 26+",
+                                positive: env.foundationModelsSupported
+                            )
+                        }
+
+                        if selectedBackend == .directHTTP {
+                            VStack(alignment: .leading, spacing: 8) {
+                                SecureField("API Key (sk-…)", text: $apiKey)
+                                    .textFieldStyle(.roundedBorder)
+                                TextField("Base URL (optional — defaults to OpenAI)", text: $apiBaseURL)
+                                    .font(HelmType.code(textScale))
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            .padding(12)
+                            .helmCard(cornerRadius: HelmRadius.control)
+                        }
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    Text("More engines (API key, Apple On-Device)")
+                        .font(HelmType.meta(textScale, weight: .medium))
+                        .foregroundStyle(HelmInk.secondary)
+                }
+                .padding(.top, 2)
             }
 
-            HStack(spacing: 14) {
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(HelmSemantic.critical)
+            }
+
+            HStack {
+                Spacer()
                 Button {
+                    store.savePreferences(backend: selectedBackend, baseURL: apiBaseURL, apiKey: apiKey)
                     withAnimation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state) {
                         step = 1
                     }
                 } label: {
-                    HStack(spacing: 8) {
-                        Text("Get Started")
+                    HStack(spacing: 6) {
+                        Text("Continue")
                         Image(systemName: "arrow.right")
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
                 }
                 .buttonStyle(HelmPrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
@@ -288,139 +357,218 @@ public struct OnboardingFlowView: View {
         }
     }
 
-    private func pillarCard(icon: String, tint: Color, title: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 30, height: 30)
-                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            Text(title)
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(HelmInk.primary)
-            Text(detail)
-                .font(.caption)
-                .foregroundStyle(HelmInk.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .helmCard(cornerRadius: HelmRadius.panel)
-    }
+    // MARK: - Step 2: Pick a Folder & Start Chatting
 
-    // MARK: - Step 2: Connect Intelligence & Local Readiness
+    private var projectFolderStep: some View {
+        let hasFolder = !workspacePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-    private enum ProviderBadgeTone {
-        case positive
-        case warning
-        case checking
-        case neutral
-    }
-
-    private var providerStep: some View {
-        let env = store.environmentStatus
-        let selectedCLIProvider = CLIAuthProviderKind.from(backend: selectedBackend)
-        let selectedCLIDetected = selectedCLIProvider.map { isCLIDetected($0) } ?? false
-        let selectedCLIState = selectedCLIProvider.map { store.cliAuthManager.state(for: $0) }
-
-        return VStack(alignment: .leading, spacing: 22) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Connect Your AI Engine")
-                    .font(.system(size: 26, weight: .bold, design: .rounded))
+        return VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Open your first project")
+                    .font(.system(size: 25 * textScale, weight: .bold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
-                Text("Choose the default model backend for your Orchestrator and agents. You can override this per agent anytime.")
-                    .font(.body)
+                Text("Pick a repository or folder. Helm opens straight into Team Chat with Compass — add more specialists anytime.")
+                    .font(HelmType.body(textScale))
                     .foregroundStyle(HelmInk.secondary)
             }
 
-            // Automatic Mac readiness strip (calm, non-intrusive)
-            HStack(spacing: 12) {
-                readinessChip(
-                    ok: true,
-                    label: "Native Execution & Seatbelt Ready"
-                )
-                readinessChip(
-                    ok: env.chromeAvailable,
-                    label: env.chromeAvailable ? "Headless Chrome + Vision OCR Ready" : "Install Chrome for Headless Browsing"
-                )
-                Spacer()
-            }
+            // Single Focused Folder Picker Card
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    Image(systemName: hasFolder ? "folder.fill" : "folder.badge.plus")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(hasFolder ? HelmAccent.primary : HelmInk.secondary)
+                        .frame(width: 40, height: 40)
+                        .background(
+                            hasFolder ? HelmAccent.primarySoft : HelmSurface.well,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
 
-            // Provider cards
-            VStack(spacing: 10) {
-                cliProviderCard(
-                    kind: .claudeCLI,
-                    provider: .claude,
-                    title: "Claude Code CLI",
-                    subtitle: "Uses your local authenticated `claude` CLI directly.",
-                    detected: env.claudeCLIAvailable
-                )
-                cliProviderCard(
-                    kind: .codexCLI,
-                    provider: .codex,
-                    title: "Codex CLI",
-                    subtitle: "Uses your local authenticated `codex` CLI.",
-                    detected: env.codexCLIAvailable
-                )
-                cliProviderCard(
-                    kind: .agyCLI,
-                    provider: .agy,
-                    title: "Antigravity CLI (agy)",
-                    subtitle: "Uses your local authenticated `agy` CLI (`agy --print --output-format json`).",
-                    detected: env.agyCLIAvailable
-                )
-                cliProviderCard(
-                    kind: .piCLI,
-                    provider: .pi,
-                    title: "Pi CLI (PyCLI)",
-                    subtitle: "Uses your local `pi` coding agent CLI (`pi -p --mode json`) for fast multi-model workflows.",
-                    detected: env.piCLIAvailable
-                )
-                providerCard(
-                    kind: .directHTTP,
-                    title: "OpenAI / OpenRouter / Custom API",
-                    subtitle: "Connect any OpenAI-compatible chat completions endpoint.",
-                    badge: "API Key",
-                    badgeTone: !apiKey.isEmpty ? .positive : .neutral
-                )
-                providerCard(
-                    kind: .foundationModels,
-                    title: "Apple Intelligence (On-Device)",
-                    subtitle: "Private local inference via Apple FoundationModels.",
-                    badge: env.foundationModelsSupported ? "Available" : "Requires macOS 26+",
-                    badgeTone: env.foundationModelsSupported ? .positive : .neutral
-                )
-            }
-
-            // Inline one-click CLI sign-in callout when a detected CLI is not yet signed in
-            if let provider = selectedCLIProvider,
-               selectedCLIDetected,
-               let authState = selectedCLIState,
-               !authState.isSignedIn {
-                onboardingCLISignInCallout(for: provider, state: authState)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
-            if selectedBackend == .directHTTP {
-                VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("API Key")
-                            .font(.caption.weight(.semibold))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hasFolder ? resolvedProjectName : "No folder selected yet")
+                            .font(HelmType.label(textScale, weight: .semibold))
+                            .foregroundStyle(HelmInk.primary)
+                            .lineLimit(1)
+                        Text(hasFolder ? abbreviatedPath(workspacePath) : "Choose any git repository or local workspace folder")
+                            .font(hasFolder ? HelmType.code(textScale) : HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.secondary)
-                        SecureField("sk-…", text: $apiKey)
-                            .textFieldStyle(.roundedBorder)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Base URL (optional — defaults to OpenAI)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(HelmInk.secondary)
-                        TextField("https://api.openai.com/v1/chat/completions", text: $apiBaseURL)
-                            .textFieldStyle(.roundedBorder)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        pickFolder()
+                    } label: {
+                        Label(hasFolder ? "Change…" : "Choose Folder…", systemImage: "folder")
+                    }
+                    .buttonStyle(HelmSecondaryButtonStyle())
+                }
+
+                // Quick-Pick Recent Local Repositories (zero manual typing!)
+                if !discoveredRepos.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Recent folders on this Mac")
+                            .font(.system(size: 11.5 * textScale, weight: .semibold))
+                            .foregroundStyle(HelmInk.muted)
+
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 150), spacing: 8)],
+                            alignment: .leading,
+                            spacing: 8
+                        ) {
+                            ForEach(discoveredRepos, id: \.path) { repoURL in
+                                let isChosen = workspacePath == repoURL.path
+                                Button {
+                                    withAnimation(HelmMotion.micro) {
+                                        workspacePath = repoURL.path
+                                        projectName = repoURL.lastPathComponent
+                                        didManuallyEditName = false
+                                        errorMessage = nil
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: isChosen ? "checkmark.circle.fill" : "folder")
+                                            .font(.system(size: 11.5 * textScale, weight: .semibold))
+                                            .foregroundStyle(isChosen ? HelmAccent.primary : HelmInk.muted)
+                                        Text(repoURL.lastPathComponent)
+                                            .font(.system(size: 12.5 * textScale, weight: isChosen ? .semibold : .medium))
+                                            .foregroundStyle(isChosen ? HelmInk.primary : HelmInk.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(isChosen ? HelmSurface.selectedWash : HelmSurface.well)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(isChosen ? HelmAccent.primary.opacity(0.48) : HelmSurface.line, lineWidth: 0.9)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .help(repoURL.path)
+                            }
+                        }
                     }
                 }
-                .padding(14)
-                .helmCard(cornerRadius: HelmRadius.panel)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+
+                if hasFolder {
+                    Divider().overlay(HelmSurface.line)
+
+                    HStack(spacing: 12) {
+                        Text("Project Name")
+                            .font(HelmType.meta(textScale, weight: .semibold))
+                            .foregroundStyle(HelmInk.secondary)
+                            .frame(width: 96, alignment: .leading)
+
+                        TextField("Project name", text: $projectName)
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: projectName) { _, newValue in
+                                let folderName = URL(fileURLWithPath: workspacePath).lastPathComponent
+                                didManuallyEditName = !newValue.isEmpty && newValue != folderName
+                            }
+                    }
+                }
+            }
+            .padding(18)
+            .helmCard(cornerRadius: HelmRadius.card)
+
+            // Optional Progressive Disclosure — Keeps Default Flow Minimal
+            VStack(alignment: .leading, spacing: 0) {
+                DisclosureGroup(isExpanded: $showCustomizeOptions) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Optional Starter Agents")
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                                .foregroundStyle(HelmInk.secondary)
+
+                            HStack(spacing: 8) {
+                                ForEach(optionalSpecialistRoles, id: \.self) { role in
+                                    let active = selectedRoles.contains(role)
+                                    Button {
+                                        withAnimation(HelmMotion.micro) {
+                                            if active {
+                                                selectedRoles.remove(role)
+                                            } else {
+                                                selectedRoles.insert(role)
+                                            }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: active ? "checkmark.circle.fill" : "plus.circle")
+                                                .font(.system(size: 12 * textScale))
+                                                .foregroundStyle(active ? HelmAccent.primary : HelmInk.muted)
+                                            Text(role.displayName)
+                                                .font(HelmType.meta(textScale, weight: .medium))
+                                                .foregroundStyle(active ? HelmInk.primary : HelmInk.secondary)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule().fill(active ? HelmSurface.selectedWash : HelmSurface.well)
+                                        )
+                                        .overlay(
+                                            Capsule().strokeBorder(active ? HelmAccent.primary.opacity(0.45) : HelmSurface.line, lineWidth: 0.9)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Goal (optional)")
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                                .foregroundStyle(HelmInk.secondary)
+                            TextField("Optional project brief — or jump straight into chat…", text: $projectGoal, axis: .vertical)
+                                .lineLimit(2...3)
+                                .textFieldStyle(.roundedBorder)
+                        }
+
+                        HStack {
+                            Text("Lead Personality")
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                                .foregroundStyle(HelmInk.secondary)
+                            Spacer()
+                            Picker("Lead Personality", selection: $leadPersonality) {
+                                ForEach(AgentPersonality.allCases, id: \.self) { p in
+                                    Text(p.displayName).tag(p)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 190)
+                        }
+                    }
+                    .padding(.top, 12)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Customize starter agents & goal")
+                            .font(HelmType.meta(textScale, weight: .medium))
+                            .foregroundStyle(HelmInk.secondary)
+                        if !selectedRoles.isEmpty {
+                            Text("+\(selectedRoles.count)")
+                                .font(.system(size: 11 * textScale, weight: .semibold))
+                                .foregroundStyle(HelmAccent.primary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(HelmAccent.primarySoft, in: Capsule())
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .helmCard(cornerRadius: HelmRadius.panel)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(HelmSemantic.critical)
             }
 
             HStack {
@@ -434,120 +582,163 @@ public struct OnboardingFlowView: View {
                 Spacer()
 
                 Button {
-                    store.savePreferences(backend: selectedBackend, baseURL: apiBaseURL, apiKey: apiKey)
-                    withAnimation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state) {
-                        step = 2
-                    }
+                    launchFirstProject()
                 } label: {
-                    HStack(spacing: 6) {
-                        Text("Continue")
+                    HStack(spacing: 7) {
+                        Text(isCreating ? "Starting…" : "Start Project")
                         Image(systemName: "arrow.right")
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 2)
                 }
                 .buttonStyle(HelmPrimaryButtonStyle())
+                .disabled(isCreating || !hasFolder)
                 .keyboardShortcut(.defaultAction)
             }
-            .padding(.top, 6)
-        }
-        .onAppear {
-            store.cliAuthManager.refreshAllStatuses()
+            .padding(.top, 4)
         }
     }
 
-    private func isCLIDetected(_ provider: CLIAuthProviderKind) -> Bool {
-        let env = store.environmentStatus
-        switch provider {
-        case .claude: return env.claudeCLIAvailable
-        case .codex: return env.codexCLIAvailable
-        case .agy: return env.agyCLIAvailable
-        case .pi: return env.piCLIAvailable
-        }
-    }
+    // MARK: - Compact Provider Tiles
 
-    private func cliProviderCard(
+    private func compactCLIProviderTile(
         kind: LLMBackendKind,
         provider: CLIAuthProviderKind,
         title: String,
-        subtitle: String,
+        command: String,
         detected: Bool
     ) -> some View {
+        let isSelected = selectedBackend == kind
         let authState = store.cliAuthManager.state(for: provider)
-        let badgeInfo: (String, ProviderBadgeTone) = {
-            if !detected && !authState.isSignedIn {
-                return ("CLI not detected", .neutral)
-            }
+
+        let statusColor: Color
+        let statusText: String
+        if !detected && !authState.isSignedIn {
+            statusColor = HelmInk.muted
+            statusText = "Not installed"
+        } else {
             switch authState {
-            case .signedIn:
-                return ("Signed In", .positive)
+            case .signedIn(let identity):
+                statusColor = HelmSemantic.steady
+                statusText = identity.email ?? identity.accountLabel ?? "Signed In"
             case .checking, .signingIn:
-                return (authState.badgeTitle, .checking)
+                statusColor = HelmSemantic.thinking
+                statusText = "Checking…"
             case .notInstalled:
-                return ("CLI not detected", .neutral)
+                statusColor = HelmInk.muted
+                statusText = "Not installed"
             case .signedOut, .error, .unknown:
-                return ("Installed · Sign In Needed", .warning)
+                statusColor = HelmSemantic.attention
+                statusText = "Installed · Sign in"
             }
-        }()
+        }
 
-        let effectiveSubtitle: String = {
-            if case .signedIn(let identity) = authState {
-                let account = identity.email ?? identity.accountLabel ?? identity.summary
-                if let tier = identity.planTier, !tier.isEmpty {
-                    return "Signed in as \(account) · \(tier)"
+        return Button {
+            withAnimation(HelmMotion.micro) {
+                selectedBackend = kind
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 16))
+                        .foregroundStyle(isSelected ? HelmAccent.primary : HelmInk.muted)
+                    Text(title)
+                        .font(HelmType.label(textScale, weight: .semibold))
+                        .foregroundStyle(HelmInk.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(command)
+                        .font(.system(size: 11 * textScale, design: .monospaced))
+                        .foregroundStyle(HelmInk.muted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 }
-                return "Signed in as \(account)"
-            }
-            return subtitle
-        }()
 
-        return providerCard(
-            kind: kind,
-            title: title,
-            subtitle: effectiveSubtitle,
-            badge: badgeInfo.0,
-            badgeTone: badgeInfo.1
-        )
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 6, height: 6)
+                    Text(statusText)
+                        .font(.system(size: 11.5 * textScale, weight: .medium))
+                        .foregroundStyle(statusColor == HelmInk.muted ? HelmInk.muted : HelmInk.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.leading, 24)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .helmCard(cornerRadius: HelmRadius.panel, isSelected: isSelected)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
-    private func onboardingCLISignInCallout(for provider: CLIAuthProviderKind, state: CLIAuthState) -> some View {
-        let auth = store.cliAuthManager
-
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "person.badge.key.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(HelmAccent.primary)
-                    .frame(width: 34, height: 34)
-                    .background(HelmAccent.primarySoft, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Sign in to \(provider.displayName)")
-                        .font(.callout.weight(.semibold))
+    private func compactOtherEngineTile(
+        kind: LLMBackendKind,
+        title: String,
+        detail: String,
+        positive: Bool
+    ) -> some View {
+        let isSelected = selectedBackend == kind
+        return Button {
+            withAnimation(HelmMotion.micro) {
+                selectedBackend = kind
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15))
+                    .foregroundStyle(isSelected ? HelmAccent.primary : HelmInk.muted)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(HelmType.meta(textScale, weight: .semibold))
                         .foregroundStyle(HelmInk.primary)
-                    Text("`\(provider.commandName)` is installed on this Mac, but not signed in yet. Authenticate now so your crew can start immediately.")
-                        .font(.caption)
-                        .foregroundStyle(HelmInk.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(1)
+                    Text(detail)
+                        .font(.system(size: 11 * textScale))
+                        .foregroundStyle(positive ? HelmSemantic.steady : HelmInk.muted)
+                        .lineLimit(1)
                 }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .helmCard(cornerRadius: HelmRadius.control, isSelected: isSelected)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 
-                Spacer(minLength: 8)
-
+    private func compactCLISignInBar(for provider: CLIAuthProviderKind) -> some View {
+        let auth = store.cliAuthManager
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "person.badge.key.fill")
+                    .font(HelmType.meta(textScale, weight: .semibold))
+                    .foregroundStyle(HelmAccent.primary)
+                Text("Sign in to \(provider.displayName) to use `\(provider.commandName)` right away.")
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(HelmInk.secondary)
+                Spacer(minLength: 4)
                 Button {
                     auth.refreshStatus(for: provider)
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 11.5))
                 }
                 .buttonStyle(HelmSecondaryButtonStyle())
-                .help("Re-check \(provider.displayName) login status")
+                .help("Re-check login status")
             }
 
             if provider.supportsBrowserOAuth {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         auth.beginLogin(provider: provider, method: .browserOAuth)
                     } label: {
                         Label("Sign In via Browser…", systemImage: "safari")
-                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(HelmPrimaryButtonStyle())
 
@@ -556,18 +747,17 @@ public struct OnboardingFlowView: View {
                             auth.beginLogin(provider: provider, method: .deviceCode)
                         } label: {
                             Label("Device Code", systemImage: "rectangle.and.pencil.and.ellipsis")
-                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(HelmSecondaryButtonStyle())
                     }
 
                     Spacer(minLength: 0)
 
-                    Button("Open in Terminal") {
+                    Button("Terminal") {
                         auth.openTerminalLoginFallback(for: provider)
                     }
                     .buttonStyle(.borderless)
-                    .font(.caption.weight(.medium))
+                    .font(HelmType.meta(textScale, weight: .medium))
                     .foregroundStyle(HelmInk.secondary)
                 }
             } else if provider.supportsAPIKeyLogin {
@@ -590,393 +780,26 @@ public struct OnboardingFlowView: View {
                             ProgressView().controlSize(.mini)
                         } else {
                             Text("Save Key")
-                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     .buttonStyle(HelmPrimaryButtonStyle())
                     .disabled(trimmedKey.isEmpty || isSubmittingInlineCLIKey)
-
-                    Button("Open in Terminal") {
-                        auth.openTerminalLoginFallback(for: provider)
-                    }
-                    .buttonStyle(HelmSecondaryButtonStyle())
-                }
-            } else {
-                HStack(spacing: 10) {
-                    Button {
-                        auth.openTerminalLoginFallback(for: provider)
-                    } label: {
-                        Label("Open Login in Terminal", systemImage: "terminal")
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .buttonStyle(HelmPrimaryButtonStyle())
-
-                    Spacer(minLength: 0)
                 }
             }
         }
-        .padding(14)
-        .helmCard(cornerRadius: HelmRadius.panel, accentBorder: HelmAccent.primary.opacity(0.38))
+        .padding(12)
+        .helmCard(cornerRadius: HelmRadius.panel, accentBorder: HelmAccent.primary.opacity(0.35))
     }
 
-    private func readinessChip(ok: Bool, label: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "info.circle.fill")
-                .font(.caption)
-                .foregroundStyle(ok ? HelmSemantic.steady : HelmSemantic.attention)
-            Text(label)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(HelmInk.secondary)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(HelmSurface.elevated, in: Capsule())
-        .overlay(Capsule().strokeBorder(HelmSurface.line, lineWidth: 1))
-    }
+    // MARK: - Helpers
 
-    private func providerCard(
-        kind: LLMBackendKind,
-        title: String,
-        subtitle: String,
-        badge: String,
-        badgeTone: ProviderBadgeTone
-    ) -> some View {
-        let isSelected = selectedBackend == kind
-
-        return Button {
-            withAnimation(HelmMotion.micro) {
-                selectedBackend = kind
-            }
-        } label: {
-            HStack(spacing: 14) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 18))
-                    .foregroundStyle(isSelected ? HelmAccent.primary : HelmInk.muted)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(HelmInk.primary)
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(HelmInk.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-
-                Spacer(minLength: 10)
-
-                providerBadgeView(label: badge, tone: badgeTone)
-            }
-            .padding(14)
-            .helmCard(cornerRadius: HelmRadius.panel, isSelected: isSelected)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func providerBadgeView(label: String, tone: ProviderBadgeTone) -> some View {
-        let fg: Color
-        let bg: Color
-        switch tone {
-        case .positive:
-            fg = HelmSemantic.steady
-            bg = HelmSemantic.steadySoft
-        case .warning:
-            fg = HelmSemantic.attention
-            bg = HelmSemantic.attentionSoft
-        case .checking:
-            fg = HelmSemantic.thinking
-            bg = HelmSemantic.thinkingSoft
-        case .neutral:
-            fg = HelmInk.muted
-            bg = HelmSurface.well
-        }
-
-        return HStack(spacing: 5) {
-            if tone == .checking {
-                ProgressView()
-                    .controlSize(.mini)
-            } else if tone == .positive || tone == .warning {
-                Circle()
-                    .fill(fg)
-                    .frame(width: 6, height: 6)
-            }
-            Text(label)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(fg)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(bg, in: Capsule())
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    // MARK: - Step 3: Launch First Project & Crew
-
-    private var firstProjectStep: some View {
-        let specialistRoles: [AgentRole] = [.researcher, .coder, .browserAnalyst, .qaVerifier]
-
-        return VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Create your first project")
-                    .font(.system(size: 26, weight: .bold, design: .rounded))
-                    .foregroundStyle(HelmInk.primary)
-                Text("Choose a folder to start chatting with Compass. Set a goal here if you want to run it later, and add specialists as needed.")
-                    .font(.body)
-                    .foregroundStyle(HelmInk.secondary)
-            }
-
-            // Starter Templates
-            HStack(spacing: 10) {
-                ForEach(templates) { tpl in
-                    let active = selectedTemplateID == tpl.id
-                    Button {
-                        withAnimation(HelmMotion.micro) {
-                            selectedTemplateID = tpl.id
-                            projectName = tpl.defaultName
-                            projectGoal = tpl.defaultGoal
-                            selectedRoles = tpl.roles
-                        }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Image(systemName: tpl.icon)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(active ? HelmAccent.primary : HelmInk.secondary)
-                            Text(tpl.title)
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(HelmInk.primary)
-                                .lineLimit(1)
-                            Text(tpl.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(HelmInk.secondary)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .helmCard(cornerRadius: HelmRadius.panel, isSelected: active)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            // Project Brief — Repo / Folder FIRST, auto-deriving project name
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("Repository or Workspace Folder")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(HelmInk.secondary)
-                        Spacer()
-                        if !resolvedProjectName.isEmpty {
-                            Text("Project name: \(resolvedProjectName)")
-                                .font(.caption)
-                                .foregroundStyle(HelmAccent.primary)
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        TextField("/path/to/your-repo", text: $workspacePath)
-                            .font(.system(size: 12, design: .monospaced))
-                            .textFieldStyle(.roundedBorder)
-                            .onChange(of: workspacePath) { _, newPath in
-                                if !didManuallyEditName {
-                                    let derived = URL(fileURLWithPath: newPath).lastPathComponent
-                                    if !derived.isEmpty && derived != "/" {
-                                        projectName = derived
-                                    }
-                                }
-                            }
-                        Button {
-                            pickFolder()
-                        } label: {
-                            Label("Choose Repo…", systemImage: "folder")
-                        }
-                        .buttonStyle(HelmSecondaryButtonStyle())
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Goal (optional)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(HelmInk.secondary)
-                    TextField("What should your team work toward?", text: $projectGoal, axis: .vertical)
-                        .lineLimit(2...3)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Display Name (auto-filled from folder)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(HelmInk.muted)
-                        TextField("Auto-detected from repo folder", text: $projectName)
-                            .textFieldStyle(.roundedBorder)
-                            .onChange(of: projectName) { _, newValue in
-                                let folderName = URL(fileURLWithPath: workspacePath).lastPathComponent
-                                didManuallyEditName = !newValue.isEmpty && newValue != folderName
-                            }
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Lead Personality")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(HelmInk.muted)
-                        Picker("Lead Personality", selection: $leadPersonality) {
-                            ForEach(AgentPersonality.allCases, id: \.self) { p in
-                                Text(p.displayName).tag(p)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 185)
-                    }
-                }
-            }
-            .padding(16)
-            .helmCard(cornerRadius: HelmRadius.card)
-
-            // Interactive Animated Crew Picker
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Your Crew")
-                        .font(.headline)
-                        .foregroundStyle(HelmInk.primary)
-                    Text("Orchestrator included · toggle specialists")
-                        .font(.caption)
-                        .foregroundStyle(HelmInk.secondary)
-                    Spacer()
-                }
-
-                HStack(spacing: 10) {
-                    // Always-included Orchestrator card
-                    crewCard(
-                        role: .orchestrator,
-                        title: "Compass",
-                        subtitle: leadPersonality.displayName,
-                        state: .thinking,
-                        selected: true,
-                        locked: true
-                    )
-
-                    ForEach(specialistRoles, id: \.self) { role in
-                        let preset = AgentRolePreset.preset(for: role)
-                        let active = selectedRoles.contains(role)
-                        crewCard(
-                            role: role,
-                            title: preset.name.components(separatedBy: " ").first ?? role.displayName,
-                            subtitle: role.displayName,
-                            state: role == .coder ? .executing : (role == .browserAnalyst ? .browsing : .idle),
-                            selected: active,
-                            locked: false
-                        )
-                    }
-                }
-            }
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(.callout)
-                    .foregroundStyle(HelmSemantic.critical)
-            }
-
-            HStack {
-                Button("Back") {
-                    withAnimation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state) {
-                        step = 1
-                    }
-                }
-                .buttonStyle(HelmSecondaryButtonStyle())
-
-                Spacer()
-
-                Button {
-                    launchFirstProject()
-                } label: {
-                    HStack(spacing: 8) {
-                        Text(isCreating ? "Creating Project…" : "Create Project")
-                        Image(systemName: "arrow.right")
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                }
-                .buttonStyle(HelmPrimaryButtonStyle())
-                .disabled(isCreating)
-                .keyboardShortcut(.defaultAction)
-            }
-            .padding(.top, 4)
-        }
-    }
-
-    private func crewCard(
-        role: AgentRole,
-        title: String,
-        subtitle: String,
-        state: AgentActivityState,
-        selected: Bool,
-        locked: Bool
-    ) -> some View {
-        let seed = crewSeeds[role] ?? AgentCharacterSeed(agentID: UUID(), isOrchestrator: role == .orchestrator)
-
-        return VStack(spacing: 8) {
-            ZStack(alignment: .topTrailing) {
-                AgentCharacterCanvas(
-                    seed: seed,
-                    state: selected ? state : .paused,
-                    size: 52,
-                    showStageBacking: true,
-                    interactive: true
-                )
-                .onTapGesture {
-                    if !locked {
-                        crewSeeds[role] = AgentCharacterSeed(agentID: UUID(), isOrchestrator: false)
-                    }
-                }
-
-                if locked {
-                    Image(systemName: "crown.fill")
-                        .font(.system(size: 9))
-                        .foregroundStyle(HelmAccent.brass)
-                        .padding(4)
-                        .background(HelmSurface.elevated, in: Circle())
-                        .offset(x: 4, y: -4)
-                } else {
-                    Image(systemName: selected ? "checkmark.circle.fill" : "plus.circle")
-                        .font(.system(size: 13))
-                        .foregroundStyle(selected ? HelmAccent.primary : HelmInk.muted)
-                        .offset(x: 4, y: -4)
-                }
-            }
-
-            VStack(spacing: 1) {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(selected ? HelmInk.primary : HelmInk.muted)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.system(size: 10))
-                    .foregroundStyle(HelmInk.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
-        .padding(.horizontal, 6)
-        .helmCard(
-            cornerRadius: HelmRadius.panel,
-            isSelected: selected,
-            accentBorder: locked ? HelmAccent.brass.opacity(0.45) : nil
-        )
-        .opacity(selected ? 1.0 : 0.58)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard !locked else { return }
-            withAnimation(HelmMotion.micro) {
-                if selectedRoles.contains(role) {
-                    selectedRoles.remove(role)
-                } else {
-                    selectedRoles.insert(role)
-                }
-            }
+    private func isCLIDetected(_ provider: CLIAuthProviderKind) -> Bool {
+        let env = store.environmentStatus
+        switch provider {
+        case .claude: return env.claudeCLIAvailable
+        case .codex: return env.codexCLIAvailable
+        case .agy: return env.agyCLIAvailable
+        case .pi: return env.piCLIAvailable
         }
     }
 
@@ -985,6 +808,14 @@ public struct OnboardingFlowView: View {
         if !trimmed.isEmpty { return trimmed }
         let folder = URL(fileURLWithPath: workspacePath).lastPathComponent
         return (folder.isEmpty || folder == "/") ? "" : folder
+    }
+
+    private func abbreviatedPath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        if path.hasPrefix(home) {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
     }
 
     private func pickFolder() {
@@ -997,6 +828,21 @@ public struct OnboardingFlowView: View {
             workspacePath = url.path
             projectName = url.lastPathComponent
             didManuallyEditName = false
+            errorMessage = nil
+        }
+    }
+
+    private func joinHub(_ hub: DiscoveredHelmHub) {
+        joiningHubURL = hub.hubURL
+        errorMessage = nil
+        Task {
+            do {
+                try await store.quickConnectToDiscoveredHub(hub)
+                store.completeOnboarding()
+            } catch {
+                errorMessage = error.localizedDescription
+                joiningHubURL = nil
+            }
         }
     }
 
@@ -1017,7 +863,7 @@ public struct OnboardingFlowView: View {
         errorMessage = nil
         store.savePreferences(backend: selectedBackend, baseURL: apiBaseURL, apiKey: apiKey)
 
-        let orderedRoles: [AgentRole] = [.researcher, .coder, .browserAnalyst, .qaVerifier].filter { selectedRoles.contains($0) }
+        let orderedRoles: [AgentRole] = optionalSpecialistRoles.filter { selectedRoles.contains($0) }
         let url = URL(fileURLWithPath: trimmedPath, isDirectory: true)
 
         Task {

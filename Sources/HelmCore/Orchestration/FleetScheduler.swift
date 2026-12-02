@@ -77,22 +77,46 @@ public enum FleetScheduler {
     }
 
     public static func discoverLocalWorkspaceRepos(homeDirectory: String = NSHomeDirectory()) -> [String] {
+        discoverLocalWorkspaceRepoURLs(homeDirectory: homeDirectory, limit: 60)
+            .map(\.lastPathComponent)
+            .sorted()
+    }
+
+    /// Discovers recent local repository / project folders under common dev roots (`~/Code`, `~/Projects`,
+    /// `~/Developer`, `~/Repos`, `~/src`), sorted by most recently modified so onboarding quick-picks feel immediate.
+    public static func discoverLocalWorkspaceRepoURLs(
+        homeDirectory: String = NSHomeDirectory(),
+        limit: Int = 60
+    ) -> [URL] {
         let fm = FileManager.default
         let roots = ["Code", "Projects", "Developer", "Repos", "src"]
-        var names = Set<String>()
+        var seenNames = Set<String>()
+        var candidates: [(url: URL, modified: Date)] = []
+
         for folder in roots {
-            let dir = (homeDirectory as NSString).appendingPathComponent(folder)
-            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-            for item in items where !item.hasPrefix(".") {
-                var isDir: ObjCBool = false
-                let full = (dir as NSString).appendingPathComponent(item)
-                if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
-                    names.insert(item)
-                }
+            let dirURL = URL(fileURLWithPath: (homeDirectory as NSString).appendingPathComponent(folder), isDirectory: true)
+            guard let urls = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for url in urls {
+                let name = url.lastPathComponent
+                guard !name.hasPrefix("."), seenNames.insert(name.lowercased()).inserted else { continue }
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+                guard values?.isDirectory == true else { continue }
+                candidates.append((url, values?.contentModificationDate ?? .distantPast))
             }
-            if names.count >= 60 { break }
         }
-        return Array(names.prefix(60)).sorted()
+
+        return candidates
+            .sorted { lhs, rhs in
+                if lhs.modified != rhs.modified { return lhs.modified > rhs.modified }
+                return lhs.url.lastPathComponent.localizedCaseInsensitiveCompare(rhs.url.lastPathComponent) == .orderedAscending
+            }
+            .prefix(limit)
+            .map(\.url)
     }
 
     public static func harnessName(for backend: LLMBackendKind) -> String? {

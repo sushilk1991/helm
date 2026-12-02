@@ -15,11 +15,26 @@ public struct ProjectCanvasView: View {
         let channel: ChatChannelKind
     }
 
+    private enum TaskFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case needsAttention = "Needs Attention"
+        case active = "Active"
+        case completed = "Completed"
+        var id: String { rawValue }
+    }
+
     @State private var composerDrafts: [Conversation: String] = [:]
     @State private var expandedWorkTaskIDs: Set<UUID> = []
     @State private var isLiveWorkExpanded: Bool = false
     @State private var dismissedExceptionIDs: Set<UUID> = []
     @State private var saveAsRoutineSeed: RoutineEditorSeed?
+    @State private var taskFilter: TaskFilter = .all
+    @State private var showTaskDetailDrawer: Bool = false
+    @State private var showAddMemoryComposer: Bool = false
+    @State private var newMemoryTitle: String = ""
+    @State private var newMemoryContent: String = ""
+    @State private var newMemoryIsRule: Bool = true
+    @State private var memorySaveError: String?
 
     public init(store: HelmWorkspaceStore) {
         self.store = store
@@ -84,9 +99,20 @@ public struct ProjectCanvasView: View {
                 .overlay {
                     if store.showExceptionsDrawer {
                         exceptionsOverlayDrawer(project: project)
+                    } else if showTaskDetailDrawer,
+                              let selID = store.selectedTaskID,
+                              let selectedTask = store.selectedProjectTasks.first(where: { $0.id == selID }) {
+                        taskDetailOverlayDrawer(project: project, task: selectedTask)
                     }
                 }
                 .animation(effectiveReduceMotion ? nil : .easeOut(duration: 0.2), value: store.showExceptionsDrawer)
+                .animation(effectiveReduceMotion ? nil : .easeOut(duration: 0.2), value: showTaskDetailDrawer)
+                .onChange(of: store.selectedProjectID) { _, _ in
+                    showTaskDetailDrawer = false
+                }
+                .onChange(of: store.canvasMode) { _, mode in
+                    if mode != .tasks { showTaskDetailDrawer = false }
+                }
                 .onChange(of: store.selectedProjectOpenExceptions.count) { _, newCount in
                     if newCount == 0 && store.showExceptionsDrawer {
                         store.showExceptionsDrawer = false
@@ -158,7 +184,7 @@ public struct ProjectCanvasView: View {
                             Image(systemName: "checkmark.circle")
                                 .font(HelmType.meta(textScale))
                                 .foregroundStyle(HelmSemantic.steady)
-                            Text("\(entry.agentName) · \(entry.machineName)")
+                            Text("\(entry.agentName) · \(store.displayMachineName(entry.machineName))")
                                 .font(HelmType.meta(textScale, weight: .semibold))
                                 .foregroundStyle(HelmInk.primary)
                             Text(entry.summary)
@@ -792,9 +818,9 @@ public struct ProjectCanvasView: View {
                         .frame(height: 4)
                         .id("chat-bottom")
                 }
-                .frame(maxWidth: 780, alignment: .leading)
+                .frame(maxWidth: 860, alignment: .leading)
                 .frame(maxWidth: .infinity)
-                .padding(.horizontal, 24)
+                .padding(.horizontal, 28)
                 .padding(.vertical, 20)
             }
             .overlay(alignment: .top) {
@@ -856,9 +882,10 @@ public struct ProjectCanvasView: View {
                 }
             }
         } else {
+            let ledger = message.relatedTaskID.flatMap { store.ledgerEntry(forTaskID: $0) }
             // Editorial prose directly on the canvas — no outer bordered cage.
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 9) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
                     if let agent = senderAgent {
                         AgentCharacterCanvas(
                             seed: agent.characterSeed,
@@ -873,15 +900,23 @@ public struct ProjectCanvasView: View {
                     Text(message.senderName)
                         .font(HelmType.label(textScale, weight: .semibold))
                         .foregroundStyle(HelmInk.primary)
-                    if let agent = senderAgent {
-                        Text(agent.role.displayName)
+                    if let ledger {
+                        Text("· \(store.displayMachineName(ledger.machineName))")
+                            .font(HelmType.meta(textScale, weight: .medium))
+                            .foregroundStyle(HelmInk.secondary)
+                            .lineLimit(1)
+                    } else if let agent = senderAgent {
+                        Text("· \(agent.role.displayName)")
                             .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.secondary)
                     }
+                    Text("·")
+                        .foregroundStyle(HelmInk.muted)
                     Text(message.createdAt, format: .dateTime.hour().minute())
                         .font(HelmType.meta(textScale))
-                        .foregroundStyle(HelmInk.secondary)
-                    Spacer(minLength: 0)
+                        .foregroundStyle(HelmInk.muted)
+                    Spacer(minLength: 8)
+                    messageOverflowMenu(message: message, project: project)
                 }
 
                 HelmMarkdownView(message.content, highlightedMentions: store.selectedProjectAgents.map(\.name))
@@ -889,9 +924,8 @@ public struct ProjectCanvasView: View {
                 taggedAgentChips(message: message, isUser: false)
 
                 messageAttachments(message: message, linkedTask: linkedTask, workSteps: workSteps, isUser: false)
-
-                saveAsRoutineButton(message: message)
             }
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -959,27 +993,18 @@ public struct ProjectCanvasView: View {
     }
 
     @ViewBuilder
-    private func saveAsRoutineButton(message: ChatMessage) -> some View {
+    private func messageOverflowMenu(message: ChatMessage, project: Project) -> some View {
         if message.senderKind == .agent || message.senderKind == .orchestrator {
-            let ledger = message.relatedTaskID.flatMap { store.ledgerEntry(forTaskID: $0) }
             let online = store.onlineMachines
-
-            HStack(spacing: 12) {
-                if let ledger {
-                    HStack(spacing: 4) {
-                        Image(systemName: "cpu")
-                            .font(HelmType.meta(textScale))
-                            .foregroundStyle(HelmAccent.primary)
-                        Text("Ran on \(ledger.machineName)")
-                            .font(HelmType.meta(textScale, weight: .medium))
-                            .foregroundStyle(HelmInk.secondary)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(HelmSurface.well, in: Capsule())
+            Menu {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(message.content, forType: .string)
+                } label: {
+                    Label("Copy reply", systemImage: "doc.on.doc")
                 }
 
-                if online.count > 1, let project = store.selectedProject {
+                if online.count > 1 {
                     Menu {
                         Button {
                             let msgs = store.selectedChatMessages
@@ -1019,14 +1044,11 @@ public struct ProjectCanvasView: View {
                             }
                         }
                     } label: {
-                        Label("Run on…", systemImage: "arrow.triangle.2.circlepath")
-                            .font(HelmType.meta(textScale, weight: .medium))
-                            .foregroundStyle(HelmInk.secondary)
+                        Label("Re-run this prompt on…", systemImage: "arrow.triangle.2.circlepath")
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("Re-run this task on another machine")
                 }
+
+                Divider()
 
                 Button {
                     let messages = store.selectedChatMessages
@@ -1035,7 +1057,7 @@ public struct ProjectCanvasView: View {
                         ?? String(message.content.prefix(280))
                     let agentIDs: [UUID] = message.senderAgentID.map { [$0] }
                         ?? (messages.prefix(index).last(where: { $0.senderKind == .user })?.mentionedAgentIDs ?? [])
-                    let suggestedTitle = String(originPrompt.split(separator: "\n").first.map(String.init) ?? "Saved Routine").prefix(48)
+                    let suggestedTitle = String(originPrompt.split(separator: "\n").first.map(String.init) ?? "Scheduled Automation").prefix(48)
                     saveAsRoutineSeed = RoutineEditorSeed(
                         title: String(suggestedTitle),
                         prompt: originPrompt,
@@ -1043,13 +1065,19 @@ public struct ProjectCanvasView: View {
                         schedule: .daily(hour: 9, minute: 0)
                     )
                 } label: {
-                    Label("Save as Routine", systemImage: "clock.arrow.circlepath")
-                        .font(HelmType.meta(textScale, weight: .medium))
-                        .foregroundStyle(HelmInk.secondary)
+                    Label("Schedule this prompt as an Automation…", systemImage: "clock.arrow.circlepath")
                 }
-                .buttonStyle(.plain)
-                .help("Repeat this request on a schedule")
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(HelmType.meta(textScale, weight: .semibold))
+                    .foregroundStyle(HelmInk.muted)
+                    .frame(width: 24, height: 22)
+                    .contentShape(Rectangle())
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Reply actions: copy, re-run on another machine, or automate this prompt")
         }
     }
 
@@ -1209,7 +1237,7 @@ public struct ProjectCanvasView: View {
             return store.selectedProjectAgents.first
         }()
         let online = store.onlineMachines
-        let runningMachineName = liveDispatch?.machineName ?? store.machines.first(where: { $0.role == .local })?.name ?? "This Mac"
+        let runningMachineName = store.displayMachineName(liveDispatch?.machineName ?? "This Mac")
         let placementDetail = liveDispatch?.placementReason ?? "Auto"
         let backendTag = liveDispatch?.backendName ?? agent?.backend.rawValue ?? "claude"
         let liveStepText = liveDispatch?.latestStep ?? latest?.summary
@@ -1569,9 +1597,9 @@ public struct ProjectCanvasView: View {
                 .help("Send (⌘↩)")
             }
         }
-        .frame(maxWidth: 780)
+        .frame(maxWidth: 860)
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 24)
+        .padding(.horizontal, 28)
         .padding(.vertical, 12)
         .background(HelmSurface.canvas)
     }
@@ -1656,11 +1684,22 @@ public struct ProjectCanvasView: View {
         }
     }
 
-    // MARK: - Full-Width Tasks Canvas
+    // MARK: - Full-Width Tasks Canvas (Actionable, Filtered, Click-to-Inspect)
 
     private func tasksCanvasView(project: Project) -> some View {
-        let tasks = store.selectedProjectTasks
-        let tasksByID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
+        let allTasks = store.selectedProjectTasks.sorted { $0.updatedAt > $1.updatedAt }
+        let attentionCount = allTasks.filter { $0.status == .needsHuman || $0.status == .failed || $0.status == .blocked }.count
+        let activeCount = allTasks.filter { $0.status == .running || $0.status == .queued }.count
+        let completedCount = allTasks.filter { $0.status == .done || $0.status == .cancelled }.count
+        let filteredTasks: [DelegatedTask] = allTasks.filter { task in
+            switch taskFilter {
+            case .all: return true
+            case .needsAttention: return task.status == .needsHuman || task.status == .failed || task.status == .blocked
+            case .active: return task.status == .running || task.status == .queued
+            case .completed: return task.status == .done || task.status == .cancelled
+            }
+        }
+        let tasksByID = Dictionary(uniqueKeysWithValues: allTasks.map { ($0.id, $0) })
         let agentsByID = Dictionary(uniqueKeysWithValues: store.selectedProjectAgents.map { ($0.id, $0) })
 
         return ScrollViewReader { proxy in
@@ -1670,22 +1709,37 @@ public struct ProjectCanvasView: View {
                         Text("Tasks")
                             .font(HelmType.display(textScale))
                             .foregroundStyle(HelmInk.primary)
-                        Text("\(tasks.count) task\(tasks.count == 1 ? "" : "s") in \(project.name). Select a dependency to jump to it.")
+                        Text("Click any task to inspect its full prompt, tool steps, and output — or retry, move to another machine, or dismiss holds.")
                             .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.secondary)
                     }
 
-                    if tasks.isEmpty {
-                        Text("No tasks yet. Message an agent in chat or run a project goal to track tasks here.")
-                            .font(HelmType.body(textScale))
-                            .lineSpacing(HelmType.bodyLineSpacing)
-                            .foregroundStyle(HelmInk.secondary)
-                            .padding(.vertical, 12)
+                    // Filter Pills
+                    HStack(spacing: 8) {
+                        taskFilterPill(.all, count: allTasks.count)
+                        taskFilterPill(.needsAttention, count: attentionCount, tint: attentionCount > 0 ? HelmSemantic.attention : nil)
+                        taskFilterPill(.active, count: activeCount, tint: activeCount > 0 ? HelmSemantic.steady : nil)
+                        taskFilterPill(.completed, count: completedCount)
+                        Spacer(minLength: 0)
+                    }
+
+                    if filteredTasks.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(allTasks.isEmpty ? "No tasks yet" : "No tasks in \(taskFilter.rawValue)")
+                                .font(HelmType.heading(textScale))
+                                .foregroundStyle(HelmInk.primary)
+                            Text(allTasks.isEmpty ? "Send a message in Team Chat or run an Automation to track work here." : "Switch filter above to view other tasks.")
+                                .font(HelmType.body(textScale))
+                                .foregroundStyle(HelmInk.secondary)
+                        }
+                        .padding(.vertical, 16)
                     } else {
-                        ForEach(tasks) { task in
-                            let isSelected = store.selectedTaskID == task.id
+                        ForEach(filteredTasks) { task in
+                            let isSelected = store.selectedTaskID == task.id && showTaskDetailDrawer
                             let agent = agentsByID[task.assignedAgentID]
-                            let unblocks = tasks.filter { $0.waitingOn.contains(task.id) }
+                            let ledger = store.ledgerEntry(forTaskID: task.id)
+                            let unblocks = allTasks.filter { $0.waitingOn.contains(task.id) }
+                            let needsAction = task.status == .needsHuman || task.status == .failed || task.status == .blocked
 
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(alignment: .top, spacing: 10) {
@@ -1695,10 +1749,14 @@ public struct ProjectCanvasView: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                     Spacer(minLength: 8)
                                     TaskStatusBadge(status: task.status)
+                                    Image(systemName: "chevron.right")
+                                        .font(HelmType.meta(textScale, weight: .semibold))
+                                        .foregroundStyle(HelmInk.muted)
+                                        .padding(.top, 3)
                                 }
 
-                                if let agent {
-                                    HStack(spacing: 7) {
+                                HStack(spacing: 8) {
+                                    if let agent {
                                         AgentCharacterCanvas(
                                             seed: agent.characterSeed,
                                             state: agent.activityState,
@@ -1710,19 +1768,64 @@ public struct ProjectCanvasView: View {
                                             .font(HelmType.meta(textScale))
                                             .foregroundStyle(HelmInk.secondary)
                                     }
+                                    if let ledger {
+                                        Text("· \(store.displayMachineName(ledger.machineName))")
+                                            .font(HelmType.meta(textScale, weight: .medium))
+                                            .foregroundStyle(HelmInk.secondary)
+                                    }
+                                    Spacer(minLength: 0)
+                                    Text(task.updatedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+                                        .font(HelmType.meta(textScale))
+                                        .foregroundStyle(HelmInk.muted)
                                 }
 
-                                if let summary = task.resultSummary, !summary.isEmpty {
-                                    Text(summary)
-                                        .font(HelmType.body(textScale))
-                                        .lineSpacing(HelmType.bodyLineSpacing)
-                                        .foregroundStyle(HelmInk.secondary)
-                                        .lineLimit(isSelected ? 10 : 3)
-                                } else if let err = task.errorSummary, !err.isEmpty {
+                                if let err = task.errorSummary, !err.isEmpty, needsAction {
                                     Text(err)
-                                        .font(HelmType.body(textScale))
+                                        .font(HelmType.meta(textScale))
                                         .foregroundStyle(HelmSemantic.attention)
-                                        .lineLimit(3)
+                                        .lineLimit(2)
+                                } else if let summary = task.resultSummary, !summary.isEmpty {
+                                    Text(summary)
+                                        .font(HelmType.meta(textScale))
+                                        .foregroundStyle(HelmInk.secondary)
+                                        .lineLimit(2)
+                                }
+
+                                if needsAction {
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            store.selectTask(task.id)
+                                            showTaskDetailDrawer = true
+                                        } label: {
+                                            Label("Inspect", systemImage: "doc.text.magnifyingglass")
+                                        }
+                                        .buttonStyle(HelmSecondaryButtonStyle())
+
+                                        Button {
+                                            Task {
+                                                await store.rerouteTaskToMachine(
+                                                    projectID: project.id,
+                                                    taskID: task.id,
+                                                    targetMachineID: nil,
+                                                    channel: task.conversationChannel,
+                                                    agentID: task.assignedAgentID
+                                                )
+                                            }
+                                        } label: {
+                                            Label("Retry", systemImage: "arrow.clockwise")
+                                        }
+                                        .buttonStyle(HelmTintedButtonStyle())
+
+                                        Button {
+                                            Task { await store.cancelOrDismissTask(taskID: task.id) }
+                                        } label: {
+                                            Text("Dismiss")
+                                                .font(HelmType.meta(textScale, weight: .medium))
+                                                .foregroundStyle(HelmInk.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.top, 2)
                                 }
 
                                 if !task.waitingOn.isEmpty {
@@ -1740,21 +1843,12 @@ public struct ProjectCanvasView: View {
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous)
-                                    .strokeBorder(isSelected ? HelmAccent.primary.opacity(0.35) : HelmSurface.line, lineWidth: 1)
+                                    .strokeBorder(isSelected ? HelmAccent.primary.opacity(0.45) : HelmSurface.line, lineWidth: 1)
                             )
-                            .overlay(alignment: .topLeading) {
-                                if isSelected {
-                                    Capsule()
-                                        .fill(HelmAccent.primary)
-                                        .frame(width: 3, height: 20)
-                                        .padding(.leading, 5)
-                                        .padding(.top, 14)
-                                        .allowsHitTesting(false)
-                                }
-                            }
                             .contentShape(RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
                             .onTapGesture {
-                                store.selectTask(isSelected ? nil : task.id)
+                                store.selectTask(task.id)
+                                showTaskDetailDrawer = true
                             }
                             .id(task.id)
                         }
@@ -1768,6 +1862,262 @@ public struct ProjectCanvasView: View {
             .onChange(of: store.selectedTaskID) { _, taskID in
                 if let taskID { proxy.scrollTo(taskID, anchor: .top) }
             }
+        }
+    }
+
+    private func taskFilterPill(_ filter: TaskFilter, count: Int, tint: Color? = nil) -> some View {
+        let active = taskFilter == filter
+        return Button {
+            taskFilter = filter
+        } label: {
+            HStack(spacing: 5) {
+                Text(filter.rawValue)
+                    .font(HelmType.meta(textScale, weight: active ? .semibold : .medium))
+                Text("\(count)")
+                    .font(HelmType.meta(textScale, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(active ? HelmAccent.primary : (tint ?? HelmInk.muted))
+            }
+            .foregroundStyle(active ? HelmAccent.primary : HelmInk.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(active ? HelmAccent.primarySoft : HelmSurface.well, in: Capsule())
+            .overlay(Capsule().strokeBorder(active ? HelmAccent.primary.opacity(0.35) : HelmSurface.line, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func taskDetailOverlayDrawer(project: Project, task: DelegatedTask) -> some View {
+        let agent = store.selectedProjectAgents.first(where: { $0.id == task.assignedAgentID })
+        let ledger = store.ledgerEntry(forTaskID: task.id)
+        let steps = store.workEntries(forTaskID: task.id)
+        let linkedAlert = store.selectedProjectOpenExceptions.first(where: { $0.taskID == task.id })
+        let online = store.onlineMachines
+        let needsAction = task.status == .needsHuman || task.status == .failed || task.status == .blocked
+
+        return GeometryReader { geo in
+            let panelWidth = min(560, max(400, geo.size.width * 0.54))
+
+            ZStack(alignment: .trailing) {
+                Color.black
+                    .opacity(colorScheme == .dark ? 0.38 : 0.16)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        showTaskDetailDrawer = false
+                    }
+
+                VStack(spacing: 0) {
+                    // Drawer Header
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                TaskStatusBadge(status: task.status)
+                                if let ledger {
+                                    Text(store.displayMachineName(ledger.machineName))
+                                        .font(HelmType.meta(textScale, weight: .medium))
+                                        .foregroundStyle(HelmInk.secondary)
+                                }
+                            }
+                            Text(task.title)
+                                .font(HelmType.heading(textScale))
+                                .foregroundStyle(HelmInk.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let agent {
+                                Text("\(agent.name) · \(agent.backend.displayName) · Updated \(task.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(HelmType.meta(textScale))
+                                    .foregroundStyle(HelmInk.secondary)
+                            }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Button {
+                            showTaskDetailDrawer = false
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                                .foregroundStyle(HelmInk.secondary)
+                                .frame(width: 28, height: 28)
+                                .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut(.escape, modifiers: [])
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .background(HelmSurface.sidebar)
+
+                    Divider().overlay(HelmSurface.line)
+
+                    // Action Bar
+                    HStack(spacing: 8) {
+                        if linkedAlert != nil {
+                            Button {
+                                showTaskDetailDrawer = false
+                                store.showExceptionsDrawer = true
+                            } label: {
+                                Label("Review Hold", systemImage: "exclamationmark.triangle.fill")
+                            }
+                            .buttonStyle(HelmPrimaryButtonStyle())
+                        }
+
+                        Button {
+                            showTaskDetailDrawer = false
+                            store.selectChatChannel(task.conversationChannel)
+                        } label: {
+                            Label("Open in Chat", systemImage: "bubble.left.and.bubble.right")
+                        }
+                        .buttonStyle(HelmSecondaryButtonStyle())
+
+                        Menu {
+                            Button {
+                                showTaskDetailDrawer = false
+                                Task {
+                                    await store.rerouteTaskToMachine(
+                                        projectID: project.id,
+                                        taskID: task.id,
+                                        targetMachineID: nil,
+                                        channel: task.conversationChannel,
+                                        agentID: task.assignedAgentID
+                                    )
+                                }
+                            } label: {
+                                Label("Auto (Smart Compute)", systemImage: "sparkles")
+                            }
+                            Divider()
+                            ForEach(online) { machine in
+                                Button {
+                                    showTaskDetailDrawer = false
+                                    Task {
+                                        await store.rerouteTaskToMachine(
+                                            projectID: project.id,
+                                            taskID: task.id,
+                                            targetMachineID: machine.id,
+                                            channel: task.conversationChannel,
+                                            agentID: task.assignedAgentID
+                                        )
+                                    }
+                                } label: {
+                                    Text("\(machine.name) · \(machine.compactLoadSummary)")
+                                }
+                            }
+                        } label: {
+                            Label(needsAction ? "Retry on…" : "Re-run on…", systemImage: "arrow.clockwise")
+                                .font(HelmType.label(textScale, weight: .medium))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+                        .fixedSize()
+
+                        Spacer(minLength: 4)
+
+                        if needsAction || task.status == .running || task.status == .queued {
+                            Button {
+                                showTaskDetailDrawer = false
+                                Task { await store.cancelOrDismissTask(taskID: task.id) }
+                            } label: {
+                                Text("Dismiss")
+                                    .font(HelmType.meta(textScale, weight: .semibold))
+                                    .foregroundStyle(HelmSemantic.critical)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(HelmSurface.well.opacity(0.55))
+
+                    Divider().overlay(HelmSurface.line)
+
+                    // Scrollable Details
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            if let err = task.errorSummary, !err.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Label("What Blocked This Task", systemImage: "exclamationmark.triangle.fill")
+                                        .font(HelmType.label(textScale, weight: .semibold))
+                                        .foregroundStyle(HelmSemantic.attention)
+                                    Text(err)
+                                        .font(HelmType.body(textScale))
+                                        .foregroundStyle(HelmInk.primary)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(HelmSemantic.attentionSoft, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+                            }
+
+                            if let summary = task.resultSummary, !summary.isEmpty {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("Result")
+                                        .font(HelmType.label(textScale, weight: .semibold))
+                                        .foregroundStyle(HelmInk.secondary)
+                                    HelmMarkdownView(summary, highlightedMentions: store.selectedProjectAgents.map(\.name))
+                                }
+                            }
+
+                            if !steps.isEmpty {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("Execution Steps (\(steps.count))")
+                                        .font(HelmType.label(textScale, weight: .semibold))
+                                        .foregroundStyle(HelmInk.secondary)
+                                    ForEach(steps) { step in
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack {
+                                                Text(step.toolName ?? step.phase.rawValue.capitalized)
+                                                    .font(HelmType.code(textScale, weight: .semibold))
+                                                    .foregroundStyle(HelmAccent.primary)
+                                                Spacer()
+                                                Text(step.createdAt, format: .dateTime.hour().minute().second())
+                                                    .font(HelmType.code(textScale))
+                                                    .foregroundStyle(HelmInk.muted)
+                                            }
+                                            Text(step.summary)
+                                                .font(HelmType.meta(textScale))
+                                                .foregroundStyle(HelmInk.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        .padding(9)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+                                    }
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Task Instructions")
+                                    .font(HelmType.label(textScale, weight: .semibold))
+                                    .foregroundStyle(HelmInk.secondary)
+                                Text(task.instructions)
+                                    .font(HelmType.code(textScale))
+                                    .foregroundStyle(HelmInk.secondary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+                            }
+                        }
+                        .padding(18)
+                    }
+                }
+                .frame(width: panelWidth)
+                .frame(maxHeight: .infinity)
+                .background(HelmSurface.sidebar)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(HelmSurface.lineStrong).frame(width: 1)
+                }
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.14), radius: 24, x: -8, y: 0)
+                .transition(effectiveReduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
     }
 
@@ -1790,37 +2140,163 @@ public struct ProjectCanvasView: View {
         }
     }
 
-    // MARK: - Full-Width Memory Canvas
+    // MARK: - Full-Width Memory Canvas (Team Work Ledger + Project Rules & Notes)
 
     private func memoryCanvasView(project: Project) -> some View {
         let memory = store.selectedProjectSharedState
+        let ledger = Array(store.selectedProjectWorkLedger.reversed())
         let exec = store.selectedLatestExecutionResult
         let obs = store.selectedLatestBrowserObservation
 
         return ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Shared Memory")
-                        .font(HelmType.display(textScale))
-                        .foregroundStyle(HelmInk.primary)
-                    Text("Verified facts, rules, and diagnostics for \(project.name).")
-                        .font(HelmType.meta(textScale))
-                        .foregroundStyle(HelmInk.secondary)
+            VStack(alignment: .leading, spacing: 24) {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Memory")
+                            .font(HelmType.display(textScale))
+                            .foregroundStyle(HelmInk.primary)
+                        Text("Shared context every agent reads automatically — what teammates finished across machines and rules you’ve pinned for \(project.name).")
+                            .font(HelmType.meta(textScale))
+                            .foregroundStyle(HelmInk.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        withAnimation(HelmMotion.micro) {
+                            showAddMemoryComposer.toggle()
+                            memorySaveError = nil
+                        }
+                    } label: {
+                        Label(showAddMemoryComposer ? "Close" : "Add Rule / Note", systemImage: showAddMemoryComposer ? "xmark" : "plus")
+                    }
+                    .buttonStyle(HelmPrimaryButtonStyle())
                 }
 
+                if showAddMemoryComposer {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Pin a Rule or Note for All Agents")
+                            .font(HelmType.heading(textScale))
+                            .foregroundStyle(HelmInk.primary)
+                        TextField("Title (e.g. Never commit secrets, Preferred coding style)", text: $newMemoryTitle)
+                            .textFieldStyle(.roundedBorder)
+                            .font(HelmType.body(textScale))
+                        TextEditor(text: $newMemoryContent)
+                            .font(HelmType.body(textScale))
+                            .scrollContentBackground(.hidden)
+                            .padding(8)
+                            .frame(minHeight: 80, maxHeight: 140)
+                            .background(HelmSurface.canvas, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+                        HStack {
+                            Toggle("Pin as authoritative project rule", isOn: $newMemoryIsRule)
+                                .toggleStyle(.checkbox)
+                                .font(HelmType.meta(textScale))
+                            Spacer()
+                            Button("Save") {
+                                Task {
+                                    do {
+                                        try await store.addMemoryNote(
+                                            projectID: project.id,
+                                            title: newMemoryTitle,
+                                            content: newMemoryContent,
+                                            isRule: newMemoryIsRule
+                                        )
+                                        newMemoryTitle = ""
+                                        newMemoryContent = ""
+                                        memorySaveError = nil
+                                        showAddMemoryComposer = false
+                                    } catch {
+                                        memorySaveError = error.localizedDescription
+                                    }
+                                }
+                            }
+                            .buttonStyle(HelmPrimaryButtonStyle())
+                            .disabled(newMemoryTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newMemoryContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        if let memorySaveError {
+                            Text(memorySaveError)
+                                .font(HelmType.meta(textScale))
+                                .foregroundStyle(HelmSemantic.critical)
+                        }
+                    }
+                    .padding(16)
+                    .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous).strokeBorder(HelmAccent.primary.opacity(0.3), lineWidth: 1))
+                }
+
+                // Section 1: Team Work Ledger (cross-machine completed agent work)
                 VStack(alignment: .leading, spacing: 10) {
-                    Label("Shared Memory (\(memory.count))", systemImage: "brain")
+                    Label("Team Work Ledger (\(ledger.count))", systemImage: "list.bullet.rectangle.portrait")
+                        .font(HelmType.heading(textScale))
+                        .foregroundStyle(HelmInk.primary)
+
+                    if ledger.isEmpty {
+                        Text("No completed cross-machine work recorded yet. As agents finish work, concise summaries and touched files appear here so every teammate stays in sync.")
+                            .font(HelmType.body(textScale))
+                            .lineSpacing(HelmType.bodyLineSpacing)
+                            .foregroundStyle(HelmInk.secondary)
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(HelmSurface.well.opacity(0.6), in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
+                    } else {
+                        ForEach(ledger.prefix(25)) { entry in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Text(entry.agentName)
+                                        .font(HelmType.label(textScale, weight: .semibold))
+                                        .foregroundStyle(HelmInk.primary)
+                                    Text(store.displayMachineName(entry.machineName))
+                                        .font(HelmType.meta(textScale, weight: .medium))
+                                        .foregroundStyle(HelmAccent.primary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(HelmAccent.primarySoft, in: Capsule())
+                                    Spacer(minLength: 8)
+                                    Text(entry.createdAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+                                        .font(HelmType.meta(textScale))
+                                        .foregroundStyle(HelmInk.muted)
+                                }
+                                HelmMarkdownView(entry.summary)
+                                if !entry.touchedFiles.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 6) {
+                                            ForEach(entry.touchedFiles.prefix(8), id: \.self) { file in
+                                                Text(file)
+                                                    .font(HelmType.code(textScale))
+                                                    .foregroundStyle(HelmInk.secondary)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 3)
+                                                    .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+                        }
+                    }
+                }
+
+                // Section 2: Pinned Project Rules & Verified Facts
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Project Rules & Notes (\(memory.count))", systemImage: "brain")
                         .font(HelmType.heading(textScale))
                         .foregroundStyle(HelmInk.primary)
 
                     if memory.isEmpty {
-                        Text("No shared memory notes yet. Verified facts and project rules captured by your agents appear here.")
+                        Text("No pinned rules or notes yet. Click “Add Rule / Note” above to save guidelines every agent in \(project.name) should follow.")
                             .font(HelmType.body(textScale))
                             .lineSpacing(HelmType.bodyLineSpacing)
                             .foregroundStyle(HelmInk.secondary)
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(HelmSurface.well.opacity(0.6), in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
                     } else {
                         ForEach(memory, id: \.id) { item in
-                            VStack(alignment: .leading, spacing: 5) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 8) {
                                     Text(item.title.isEmpty ? item.key : item.title)
                                         .font(HelmType.label(textScale, weight: .semibold))
@@ -1829,18 +2305,12 @@ public struct ProjectCanvasView: View {
                                     Spacer(minLength: 8)
                                     TrustLevelBadge(trustLevel: item.trustLevel)
                                 }
-                                Text(item.content)
-                                    .font(HelmType.body(textScale))
-                                    .lineSpacing(HelmType.bodyLineSpacing)
-                                    .foregroundStyle(HelmInk.secondary)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                HelmMarkdownView(item.content)
                             }
-                            .padding(.vertical, 12)
+                            .padding(14)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .overlay(alignment: .bottom) {
-                                Rectangle().fill(HelmSurface.line).frame(height: 1)
-                            }
+                            .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
                         }
                     }
                 }

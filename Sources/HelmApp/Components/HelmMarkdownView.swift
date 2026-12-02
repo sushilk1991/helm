@@ -10,14 +10,15 @@ public enum HelmMarkdownBlock: Equatable, Sendable {
     case orderedList([String])
     case code(language: String?, code: String)
     case blockquote(String)
+    case table(headers: [String], rows: [[String]])
     case horizontalRule
 }
 
-// MARK: - Block Parser (line-oriented, tolerant of partial streaming text)
+// MARK: - Block Parser (line-oriented, supports GFM tables, H1-H6, nested bullets, tolerant of partial streaming text)
 
 public enum HelmMarkdownParser {
     public static func parse(_ markdown: String) -> [HelmMarkdownBlock] {
-        let lines = markdown.components(separatedBy: "\n")
+        let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var blocks: [HelmMarkdownBlock] = []
         var paragraph: [String] = []
         var unordered: [String] = []
@@ -43,7 +44,9 @@ public enum HelmMarkdownParser {
         }
         func flushAll() { flushParagraph(); flushLists(); flushQuote() }
 
-        for rawLine in lines {
+        var i = 0
+        while i < lines.count {
+            let rawLine = lines[i]
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
 
             if inCode {
@@ -55,6 +58,7 @@ public enum HelmMarkdownParser {
                 } else {
                     codeLines.append(rawLine)
                 }
+                i += 1
                 continue
             }
 
@@ -63,36 +67,71 @@ public enum HelmMarkdownParser {
                 inCode = true
                 let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
                 codeLanguage = lang.isEmpty ? nil : lang
+                i += 1
                 continue
             }
 
             if trimmed.isEmpty {
                 flushAll()
+                i += 1
                 continue
+            }
+
+            // GFM Pipe Table: header line + delimiter line (`| --- | --- |`) + 0+ body rows
+            if i + 1 < lines.count,
+               trimmed.contains("|"),
+               isTableDelimiterLine(lines[i + 1].trimmingCharacters(in: .whitespaces)) {
+                let headers = splitTableRow(trimmed)
+                if headers.count >= 2 {
+                    flushAll()
+                    var rows: [[String]] = []
+                    var j = i + 2
+                    while j < lines.count {
+                        let rowTrimmed = lines[j].trimmingCharacters(in: .whitespaces)
+                        guard !rowTrimmed.isEmpty, rowTrimmed.contains("|"), !rowTrimmed.hasPrefix("```") else {
+                            break
+                        }
+                        var cells = splitTableRow(rowTrimmed)
+                        if cells.count < headers.count {
+                            cells.append(contentsOf: Array(repeating: "", count: headers.count - cells.count))
+                        } else if cells.count > headers.count {
+                            cells = Array(cells.prefix(headers.count))
+                        }
+                        rows.append(cells)
+                        j += 1
+                    }
+                    blocks.append(.table(headers: headers, rows: rows))
+                    i = j
+                    continue
+                }
             }
 
             if isHorizontalRule(trimmed) {
                 flushAll()
                 blocks.append(.horizontalRule)
+                i += 1
                 continue
             }
 
             if let heading = parseHeading(trimmed) {
                 flushAll()
                 blocks.append(.heading(level: heading.level, text: heading.text))
+                i += 1
                 continue
             }
 
             if trimmed.hasPrefix(">") {
                 flushParagraph(); flushLists()
                 quote.append(String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces))
+                i += 1
                 continue
             }
 
-            if let item = unorderedItem(trimmed) {
+            if let item = unorderedItem(rawLine: rawLine, trimmed: trimmed) {
                 flushParagraph(); flushQuote()
                 if !ordered.isEmpty { blocks.append(.orderedList(ordered)); ordered.removeAll() }
                 unordered.append(item)
+                i += 1
                 continue
             }
 
@@ -100,11 +139,13 @@ public enum HelmMarkdownParser {
                 flushParagraph(); flushQuote()
                 if !unordered.isEmpty { blocks.append(.unorderedList(unordered)); unordered.removeAll() }
                 ordered.append(item)
+                i += 1
                 continue
             }
 
             flushLists(); flushQuote()
             paragraph.append(trimmed)
+            i += 1
         }
 
         if inCode {
@@ -112,6 +153,46 @@ public enum HelmMarkdownParser {
         }
         flushAll()
         return blocks
+    }
+
+    private static func isTableDelimiterLine(_ trimmed: String) -> Bool {
+        guard trimmed.contains("-") && trimmed.contains("|") else { return false }
+        let stripped = trimmed
+            .trimmingCharacters(in: CharacterSet(charactersIn: "| "))
+        guard !stripped.isEmpty else { return false }
+        let cells = stripped.split(separator: "|", omittingEmptySubsequences: false)
+        guard cells.count >= 2 else { return false }
+        for cell in cells {
+            let c = cell.trimmingCharacters(in: .whitespaces)
+            guard !c.isEmpty else { return false }
+            let core = c.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+            guard core.count >= 2, core.allSatisfy({ $0 == "-" }) else { return false }
+        }
+        return true
+    }
+
+    private static func splitTableRow(_ trimmed: String) -> [String] {
+        var line = trimmed
+        if line.hasPrefix("|") { line.removeFirst() }
+        if line.hasSuffix("|") && !line.hasSuffix("\\|") { line.removeLast() }
+        var cells: [String] = []
+        var current = ""
+        var escaped = false
+        for ch in line {
+            if escaped {
+                current.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "|" {
+                cells.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        cells.append(current.trimmingCharacters(in: .whitespaces))
+        return cells
     }
 
     private static func isHorizontalRule(_ trimmed: String) -> Bool {
@@ -125,15 +206,17 @@ public enum HelmMarkdownParser {
         for ch in trimmed {
             if ch == "#" { level += 1 } else { break }
         }
-        guard (1...3).contains(level) else { return nil }
+        guard (1...6).contains(level) else { return nil }
         let rest = trimmed.dropFirst(level)
         guard rest.first == " " || rest.first == "\t" else { return nil }
         return (level, rest.trimmingCharacters(in: .whitespaces))
     }
 
-    private static func unorderedItem(_ trimmed: String) -> String? {
+    private static func unorderedItem(rawLine: String, trimmed: String) -> String? {
+        let leadingSpaces = rawLine.prefix(while: { $0 == " " || $0 == "\t" }).count
+        let indentPrefix = leadingSpaces >= 2 ? "  " : ""
         if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
-            return String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            return indentPrefix + String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
         }
         if trimmed == "-" || trimmed == "*" { return "" }
         return nil
@@ -171,7 +254,7 @@ public struct HelmMarkdownView: View {
 
     public var body: some View {
         let blocks = HelmMarkdownParser.parse(markdown)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 11) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
                 blockView(block, index: index)
             }
@@ -184,25 +267,28 @@ public struct HelmMarkdownView: View {
     private func blockView(_ block: HelmMarkdownBlock, index: Int) -> some View {
         switch block {
         case .heading(let level, let text):
-            inlineText(text, font: headingFont(level), color: HelmInk.primary)
-                .padding(.top, index == 0 ? 0 : 6)
+            inlineText(text, baseSize: headingSize(level), baseWeight: headingWeight(level), color: HelmInk.primary)
+                .padding(.top, index == 0 ? 0 : (level <= 2 ? 10 : 6))
         case .paragraph(let text):
-            inlineText(text, font: HelmType.body(textScale), color: HelmInk.primary)
+            inlineText(text, baseSize: 14.0 * textScale, baseWeight: .regular, color: HelmInk.primary)
                 .lineSpacing(HelmType.bodyLineSpacing)
         case .unorderedList(let items):
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, rawItem in
+                    let isNested = rawItem.hasPrefix("  ")
+                    let item = isNested ? String(rawItem.dropFirst(2)) : rawItem
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("•")
+                        Text(isNested ? "◦" : "•")
                             .font(HelmType.body(textScale))
-                            .foregroundStyle(HelmAccent.primary)
-                        inlineText(item, font: HelmType.body(textScale), color: HelmInk.primary)
+                            .foregroundStyle(isNested ? HelmInk.secondary : HelmAccent.primary)
+                        inlineText(item, baseSize: 14.0 * textScale, baseWeight: .regular, color: HelmInk.primary)
                             .lineSpacing(HelmType.bodyLineSpacing)
                     }
+                    .padding(.leading, isNested ? 18 : 2)
                 }
             }
         case .orderedList(let items):
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(items.enumerated()), id: \.offset) { itemIndex, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("\(itemIndex + 1).")
@@ -210,7 +296,7 @@ public struct HelmMarkdownView: View {
                             .monospacedDigit()
                             .foregroundStyle(HelmInk.secondary)
                             .frame(minWidth: 22, alignment: .trailing)
-                        inlineText(item, font: HelmType.body(textScale), color: HelmInk.primary)
+                        inlineText(item, baseSize: 14.0 * textScale, baseWeight: .regular, color: HelmInk.primary)
                             .lineSpacing(HelmType.bodyLineSpacing)
                     }
                 }
@@ -222,23 +308,86 @@ public struct HelmMarkdownView: View {
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
                     .fill(HelmAccent.primary.opacity(0.55))
                     .frame(width: 3)
-                inlineText(text, font: HelmType.body(textScale), color: HelmInk.secondary)
+                inlineText(text, baseSize: 14.0 * textScale, baseWeight: .regular, color: HelmInk.secondary)
                     .lineSpacing(HelmType.bodyLineSpacing)
             }
+            .padding(.vertical, 2)
+        case .table(let headers, let rows):
+            tableBlock(headers: headers, rows: rows)
         case .horizontalRule:
             Rectangle()
                 .fill(HelmSurface.lineStrong)
                 .frame(height: 1)
-                .padding(.vertical, 4)
+                .padding(.vertical, 6)
         }
     }
 
-    private func headingFont(_ level: Int) -> Font {
+    private func headingSize(_ level: Int) -> CGFloat {
         switch level {
-        case 1: return HelmType.display(textScale)
-        case 2: return .system(size: 17.5 * textScale, weight: .bold)
-        default: return HelmType.heading(textScale)
+        case 1: return 20.0 * textScale
+        case 2: return 17.0 * textScale
+        case 3: return 15.2 * textScale
+        default: return 14.0 * textScale
         }
+    }
+
+    private func headingWeight(_ level: Int) -> Font.Weight {
+        switch level {
+        case 1, 2: return .bold
+        default: return .semibold
+        }
+    }
+
+    private func tableBlock(headers: [String], rows: [[String]]) -> some View {
+        let colCount = max(1, headers.count)
+        let colWidth: CGFloat = colCount <= 3 ? 210 : (colCount == 4 ? 175 : 155)
+
+        return ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                // Header Row
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, header in
+                        inlineText(header, baseSize: 12.5 * textScale, baseWeight: .semibold, color: HelmInk.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .frame(minWidth: colWidth, maxWidth: colWidth + 90, alignment: .leading)
+                        if colIdx < headers.count - 1 {
+                            Rectangle().fill(HelmSurface.line).frame(width: 1)
+                        }
+                    }
+                }
+                .background(HelmSurface.well)
+
+                Rectangle().fill(HelmSurface.lineStrong).frame(height: 1)
+
+                // Body Rows
+                ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
+                            inlineText(cell, baseSize: 12.8 * textScale, baseWeight: .regular, color: HelmInk.primary)
+                                .lineSpacing(3)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .frame(minWidth: colWidth, maxWidth: colWidth + 90, alignment: .leading)
+                            if colIdx < row.count - 1 {
+                                Rectangle().fill(HelmSurface.line.opacity(0.6)).frame(width: 1)
+                            }
+                        }
+                    }
+                    .background(rowIdx.isMultiple(of: 2) ? HelmSurface.elevated : HelmSurface.well.opacity(0.42))
+
+                    if rowIdx < rows.count - 1 {
+                        Rectangle().fill(HelmSurface.line).frame(height: 1)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous)
+                    .strokeBorder(HelmSurface.lineStrong, lineWidth: 1)
+            )
+        }
+        .padding(.vertical, 2)
     }
 
     private func codeBlock(language: String?, code: String, id: Int) -> some View {
@@ -281,30 +430,34 @@ public struct HelmMarkdownView: View {
         )
     }
 
-    private func inlineText(_ raw: String, font: Font, color: Color) -> some View {
-        Text(styledInline(raw, font: font, color: color))
+    private func inlineText(_ raw: String, baseSize: CGFloat, baseWeight: Font.Weight, color: Color) -> some View {
+        Text(styledInline(raw, baseSize: baseSize, baseWeight: baseWeight, color: color))
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Inline Markdown via Foundation, then normalized: base font/color, tinted code chips,
-    /// and links kept styled but inert so agent output can never navigate the app away.
-    private func styledInline(_ raw: String, font: Font, color: Color) -> AttributedString {
+    /// Inline Markdown via Foundation, preserving **bold**, *italic*, and `code` intents cleanly,
+    /// while keeping links styled but inert so agent output can never navigate the app away.
+    private func styledInline(_ raw: String, baseSize: CGFloat, baseWeight: Font.Weight, color: Color) -> AttributedString {
         var options = AttributedString.MarkdownParsingOptions()
         options.interpretedSyntax = .inlineOnlyPreservingWhitespace
         options.failurePolicy = .returnPartiallyParsedIfPossible
         var result = (try? AttributedString(markdown: raw, options: options)) ?? AttributedString(raw)
-        result.font = font
         result.foregroundColor = color
 
-        // Inline-code chips only ever apply here (paragraph/heading/list runs).
-        // Fenced blocks render through `codeBlock` and never pass through `styledInline`.
         for run in result.runs {
             let range = run.range
-            if let intent = run.inlinePresentationIntent, intent.contains(.code) {
-                result[range].font = HelmType.code(textScale, weight: .semibold)
+            let intent = run.inlinePresentationIntent ?? []
+            if intent.contains(.code) {
+                result[range].font = .system(size: max(11, baseSize - 1.2), weight: .medium, design: .monospaced)
                 result[range].backgroundColor = HelmSurface.inlineCodeBackground
                 result[range].foregroundColor = HelmInk.primary
+            } else {
+                let isBold = intent.contains(.stronglyEmphasized) || baseWeight == .bold || baseWeight == .semibold
+                let isItalic = intent.contains(.emphasized)
+                var f = Font.system(size: baseSize, weight: isBold ? .semibold : baseWeight)
+                if isItalic { f = f.italic() }
+                result[range].font = f
             }
             if run.link != nil {
                 result[range].link = nil

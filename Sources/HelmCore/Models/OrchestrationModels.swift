@@ -443,6 +443,7 @@ public struct RemoteFleetSnapshot: Codable, Sendable {
     public let mailByProject: [String: [AgentMailMessage]]
     public let openExceptionsByProject: [String: [ExceptionAlert]]
     public let routinesByProject: [String: [ProjectRoutine]]
+    public let sharedStateByProject: [String: [RunSharedStateSummary]]
     public let liveActivities: [LiveDispatchActivity]
 
     public init(
@@ -460,6 +461,7 @@ public struct RemoteFleetSnapshot: Codable, Sendable {
         mailByProject: [String: [AgentMailMessage]],
         openExceptionsByProject: [String: [ExceptionAlert]],
         routinesByProject: [String: [ProjectRoutine]],
+        sharedStateByProject: [String: [RunSharedStateSummary]] = [:],
         liveActivities: [LiveDispatchActivity]
     ) {
         self.hubName = hubName
@@ -476,6 +478,7 @@ public struct RemoteFleetSnapshot: Codable, Sendable {
         self.mailByProject = mailByProject
         self.openExceptionsByProject = openExceptionsByProject
         self.routinesByProject = routinesByProject
+        self.sharedStateByProject = sharedStateByProject
         self.liveActivities = liveActivities
     }
 }

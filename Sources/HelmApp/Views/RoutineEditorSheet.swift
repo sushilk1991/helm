@@ -106,10 +106,10 @@ public struct RoutineEditorSheet: View {
                     .frame(width: 30, height: 30)
                     .background(HelmAccent.primarySoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(seed.existingRoutineID == nil ? "New Routine" : "Edit Routine")
+                    Text(seed.existingRoutineID == nil ? "New Automation" : "Edit Automation")
                         .font(HelmType.display(textScale))
                         .foregroundStyle(HelmInk.primary)
-                    Text(resolvedSchedule.humanDisplayString)
+                    Text(scheduleMode == .webhook ? "Runs whenever its Tailscale webhook URL is called" : resolvedSchedule.humanDisplayString)
                         .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
                 }

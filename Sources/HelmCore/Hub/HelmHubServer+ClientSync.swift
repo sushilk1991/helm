@@ -98,6 +98,87 @@ extension HelmHubServer {
             }
         }
 
+        if req.method == "POST", path.hasPrefix("/api/v1/client/tasks/"), path.hasSuffix("/cancel") {
+            let parts = path.split(separator: "/").map(String.init)
+            guard parts.count == 6, let taskID = UUID(uuidString: parts[4]) else {
+                return .json(400, ["error": "Invalid task ID."])
+            }
+            guard let delegate, let handler = delegate.onClientCancelTask else {
+                return .json(503, ["error": "Task cancel unavailable."])
+            }
+            do {
+                try await handler(taskID)
+                return .json(200, ["ok": true])
+            } catch {
+                return .json(500, ["error": error.localizedDescription])
+            }
+        }
+
+        if req.method == "POST", path == "/api/v1/client/memory/add" {
+            guard let body = req.jsonObject,
+                  let pidStr = body["project_id"] as? String,
+                  let projectID = UUID(uuidString: pidStr),
+                  let title = (body["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let content = (body["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty, !content.isEmpty else {
+                return .json(400, ["error": "Required fields: 'project_id', 'title', 'content'."])
+            }
+            let isRule = (body["is_rule"] as? Bool) ?? false
+            guard let delegate, let handler = delegate.onClientAddMemoryNote else {
+                return .json(503, ["error": "Memory write unavailable."])
+            }
+            do {
+                try await handler(projectID, title, content, isRule)
+                return .json(200, ["ok": true])
+            } catch {
+                return .json(500, ["error": error.localizedDescription])
+            }
+        }
+
+        if req.method == "POST", path == "/api/v1/client/routines/save" {
+            guard let delegate, let handler = delegate.onClientSaveRoutine else {
+                return .json(503, ["error": "Routine save unavailable."])
+            }
+            do {
+                let data = try await handler(req.body)
+                return .jsonData(200, data)
+            } catch {
+                return .json(500, ["error": error.localizedDescription])
+            }
+        }
+
+        if req.method == "POST", path.hasPrefix("/api/v1/client/routines/"), path.hasSuffix("/delete") {
+            let parts = path.split(separator: "/").map(String.init)
+            guard parts.count == 6, let rid = UUID(uuidString: parts[4]) else {
+                return .json(400, ["error": "Invalid routine ID."])
+            }
+            guard let delegate, let handler = delegate.onClientDeleteRoutine else {
+                return .json(503, ["error": "Routine delete unavailable."])
+            }
+            do {
+                try await handler(rid)
+                return .json(200, ["ok": true])
+            } catch {
+                return .json(500, ["error": error.localizedDescription])
+            }
+        }
+
+        if req.method == "POST", path.hasPrefix("/api/v1/client/routines/"), path.hasSuffix("/run") {
+            let parts = path.split(separator: "/").map(String.init)
+            guard parts.count == 6, let rid = UUID(uuidString: parts[4]) else {
+                return .json(400, ["error": "Invalid routine ID."])
+            }
+            guard let delegate, let handler = delegate.onClientRunRoutine else {
+                return .json(503, ["error": "Routine run unavailable."])
+            }
+            do {
+                let data = try await handler(rid)
+                return .jsonData(200, data)
+            } catch {
+                return .json(500, ["error": error.localizedDescription])
+            }
+        }
+
         return .json(404, ["error": "Not found: \(path)"])
     }
 

@@ -81,6 +81,34 @@ extension HelmControlPlane {
             onClientSetAgentMachine: { [weak self] agentID, machineID in
                 guard let self else { return }
                 try await self.setAgentPreferredMachine(agentID: agentID, machineID: machineID)
+            },
+            onClientCancelTask: { [weak self] taskID in
+                guard let self else { return }
+                try await self.cancelOrDismissTask(taskID: taskID)
+            },
+            onClientAddMemoryNote: { [weak self] projectID, title, content, isRule in
+                guard let self else { return }
+                try await self.addHumanMemoryNote(projectID: projectID, title: title, content: content, isRule: isRule)
+            },
+            onClientSaveRoutine: { [weak self] bodyData in
+                guard let self else { throw ControlPlaneError.invalidInput("Hub unavailable.") }
+                let routine = try HelmJSON.makeDecoder().decode(ProjectRoutine.self, from: bodyData)
+                let saved: ProjectRoutine
+                if (try? await self.database.fetchRoutine(id: routine.id)) != nil {
+                    saved = try await self.updateRoutine(routine)
+                } else {
+                    saved = try await self.createRoutine(routine)
+                }
+                return try HelmJSON.makeEncoder().encode(saved)
+            },
+            onClientDeleteRoutine: { [weak self] routineID in
+                guard let self else { return }
+                try await self.deleteRoutine(id: routineID)
+            },
+            onClientRunRoutine: { [weak self] routineID in
+                guard let self else { throw ControlPlaneError.invalidInput("Hub unavailable.") }
+                let run = try await self.runRoutineNow(routineID: routineID)
+                return try HelmJSON.makeEncoder().encode(run)
             }
         )
         await hubServer.setDelegate(delegate)
@@ -348,6 +376,47 @@ extension HelmControlPlane {
         )
     }
 
+    public func cancelOrDismissTask(taskID: UUID) async throws {
+        try? await database.fenceActiveDispatches(taskID: taskID)
+        for idx in liveActivities.indices where liveActivities[idx].taskID == taskID && liveActivities[idx].isRunning {
+            liveActivities[idx].isRunning = false
+            liveActivities[idx].latestStep = "Dismissed"
+        }
+        guard var task = try await database.fetchTask(id: taskID) else { return }
+        task.status = .cancelled
+        task.completedAt = Date()
+        task.updatedAt = Date()
+        try await database.updateTask(task)
+        // Resolve any open exception alerts linked to this task so it leaves Needs Attention cleanly
+        let openAlerts = (try? await database.listExceptions(projectID: task.projectID, openOnly: true)) ?? []
+        for alert in openAlerts where alert.taskID == taskID {
+            _ = try? await resolveException(exceptionID: alert.id, resolution: .abort)
+        }
+        try? await refreshProjectFleetState(projectID: task.projectID)
+    }
+
+    public func addHumanMemoryNote(projectID: UUID, title: String, content: String, isRule: Bool) async throws {
+        guard try await database.fetchProject(id: projectID) != nil else {
+            throw ControlPlaneError.projectNotFound(projectID)
+        }
+        let slug = title.lowercased()
+            .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let key = "human.\(isRule ? "rule" : "note").\(slug.isEmpty ? UUID().uuidString.prefix(8).lowercased() : slug)"
+        let req = SharedStateWriteRequest(
+            projectID: projectID,
+            scope: .projectShared,
+            category: isRule ? .rule : .fact,
+            key: key,
+            title: title,
+            content: content,
+            claimedTrust: .humanAuthoritative,
+            provenance: ProvenanceRecord(source: .humanOwner),
+            pinned: true
+        )
+        _ = try await sharedStateStore.write(req)
+    }
+
     internal func buildClientSnapshotData() async -> Data? {
         let currentProjects = (try? await database.listProjects()) ?? self.projects
         var currentMachines = (try? await database.listMachines()) ?? self.machines
@@ -366,6 +435,7 @@ extension HelmControlPlane {
         var mailMap: [String: [AgentMailMessage]] = [:]
         var excMap: [String: [ExceptionAlert]] = [:]
         var routinesMap: [String: [ProjectRoutine]] = [:]
+        var sharedStateMap: [String: [RunSharedStateSummary]] = [:]
 
         for p in currentProjects {
             let k = p.id.uuidString
@@ -377,6 +447,7 @@ extension HelmControlPlane {
             mailMap[k] = (try? await database.listProjectMail(projectID: p.id, limit: 60)) ?? []
             excMap[k] = (try? await database.listExceptions(projectID: p.id, openOnly: true)) ?? []
             routinesMap[k] = (try? await database.listRoutines(projectID: p.id)) ?? []
+            sharedStateMap[k] = (try? await listSharedState(projectID: p.id)) ?? []
         }
 
         let hubName = currentMachines.first(where: { $0.role == .local })?.name
@@ -385,7 +456,7 @@ extension HelmControlPlane {
         let snap = RemoteFleetSnapshot(
             hubName: hubName,
             hubURL: tailscaleHubBaseURL,
-            version: "0.6.0",
+            version: "0.6.1",
             machines: currentMachines,
             projects: currentProjects,
             agentsByProject: agentsMap,
@@ -396,6 +467,7 @@ extension HelmControlPlane {
             mailByProject: mailMap,
             openExceptionsByProject: excMap,
             routinesByProject: routinesMap,
+            sharedStateByProject: sharedStateMap,
             liveActivities: self.liveActivities
         )
         return try? HelmJSON.makeEncoder().encode(snap)

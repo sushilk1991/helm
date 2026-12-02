@@ -213,6 +213,86 @@ public enum RemoteHubClient {
         try await postJSON(url: url, authToken: authToken, payload: payload)
     }
 
+    public static func cancelTask(hubURL: String, authToken: String?, taskID: UUID) async throws {
+        let clean = hubURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(clean)/api/v1/client/tasks/\(taskID.uuidString)/cancel") else {
+            throw ControlPlaneError.invalidInput("Invalid Hub URL.")
+        }
+        try await postJSON(url: url, authToken: authToken, payload: [:])
+    }
+
+    public static func addMemoryNote(
+        hubURL: String,
+        authToken: String?,
+        projectID: UUID,
+        title: String,
+        content: String,
+        isRule: Bool
+    ) async throws {
+        let clean = hubURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(clean)/api/v1/client/memory/add") else {
+            throw ControlPlaneError.invalidInput("Invalid Hub URL.")
+        }
+        try await postJSON(url: url, authToken: authToken, payload: [
+            "project_id": projectID.uuidString,
+            "title": title,
+            "content": content,
+            "is_rule": isRule,
+        ])
+    }
+
+    public static func saveRoutine(hubURL: String, authToken: String?, routine: ProjectRoutine) async throws -> ProjectRoutine {
+        let clean = hubURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(clean)/api/v1/client/routines/save") else {
+            throw ControlPlaneError.invalidInput("Invalid Hub URL.")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let authToken, !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try HelmJSON.makeEncoder().encode(routine)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+            throw ControlPlaneError.invalidInput("Save automation failed: \(msg)")
+        }
+        return try HelmJSON.makeDecoder().decode(ProjectRoutine.self, from: data)
+    }
+
+    public static func deleteRoutine(hubURL: String, authToken: String?, routineID: UUID) async throws {
+        let clean = hubURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(clean)/api/v1/client/routines/\(routineID.uuidString)/delete") else {
+            throw ControlPlaneError.invalidInput("Invalid Hub URL.")
+        }
+        try await postJSON(url: url, authToken: authToken, payload: [:])
+    }
+
+    public static func runRoutineNow(hubURL: String, authToken: String?, routineID: UUID) async throws -> RoutineRunRecord {
+        let clean = hubURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(clean)/api/v1/client/routines/\(routineID.uuidString)/run") else {
+            throw ControlPlaneError.invalidInput("Invalid Hub URL.")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 30.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let authToken, !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = Data("{}".utf8)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+            throw ControlPlaneError.invalidInput("Run automation failed: \(msg)")
+        }
+        return try HelmJSON.makeDecoder().decode(RoutineRunRecord.self, from: data)
+    }
+
     private static func postJSON(url: URL, authToken: String?, payload: [String: Any]) async throws {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"

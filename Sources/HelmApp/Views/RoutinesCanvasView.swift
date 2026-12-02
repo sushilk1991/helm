@@ -30,10 +30,10 @@ public struct RoutinesCanvasView: View {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Automations & Bots")
+                        Text("Automations")
                             .font(HelmType.display(textScale))
                             .foregroundStyle(HelmInk.primary)
-                        Text("Scheduled workflows and webhook-triggered bots for \(project.name). Run locally or target any connected Tailscale machine.")
+                        Text("Run prompts automatically on a schedule (daily, hourly, weekly) or trigger bots externally over Tailscale webhooks for \(project.name).")
                             .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -47,44 +47,67 @@ public struct RoutinesCanvasView: View {
                     .buttonStyle(HelmPrimaryButtonStyle())
                 }
 
-                // 1-Click Bot Templates
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Quick-Start Bot Templates")
+                // 2-Column Responsive Starter Templates Grid (no horizontal clipping)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Starter Templates")
                         .font(HelmType.label(textScale, weight: .semibold))
                         .foregroundStyle(HelmInk.secondary)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(BotTemplate.builtIn) { template in
-                                Button {
-                                    editorSeed = RoutineEditorSeed(
-                                        title: template.title,
-                                        prompt: template.prompt,
-                                        schedule: template.schedule,
-                                        triggerKind: template.triggerKind
-                                    )
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: template.icon)
-                                                .foregroundStyle(HelmAccent.primary)
-                                            Text(template.title)
-                                                .font(HelmType.label(textScale, weight: .semibold))
-                                                .foregroundStyle(HelmInk.primary)
-                                                .lineLimit(1)
-                                        }
-                                        Text(template.subtitle)
-                                            .font(HelmType.meta(textScale))
-                                            .foregroundStyle(HelmInk.secondary)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 320, maximum: 460), spacing: 12)],
+                        alignment: .leading,
+                        spacing: 12
+                    ) {
+                        ForEach(BotTemplate.builtIn) { template in
+                            Button {
+                                editorSeed = RoutineEditorSeed(
+                                    title: template.title,
+                                    prompt: template.prompt,
+                                    schedule: template.schedule,
+                                    triggerKind: template.triggerKind
+                                )
+                            } label: {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(alignment: .center, spacing: 8) {
+                                        Image(systemName: template.icon)
+                                            .font(HelmType.label(textScale, weight: .semibold))
+                                            .foregroundStyle(HelmAccent.primary)
+                                            .frame(width: 26, height: 26)
+                                            .background(HelmAccent.primarySoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                                        Text(template.title)
+                                            .font(HelmType.label(textScale, weight: .semibold))
+                                            .foregroundStyle(HelmInk.primary)
+                                            .fixedSize(horizontal: false, vertical: true)
+
+                                        Spacer(minLength: 4)
+
+                                        Text(template.triggerKind == .webhook ? "Webhook" : template.schedule.humanDisplayString)
+                                            .font(HelmType.meta(textScale, weight: .medium))
+                                            .foregroundStyle(HelmAccent.primary)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(HelmAccent.primarySoft, in: Capsule())
                                     }
-                                    .padding(10)
-                                    .frame(width: 230, alignment: .leading)
-                                    .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+
+                                    Text(template.subtitle)
+                                        .font(HelmType.meta(textScale))
+                                        .foregroundStyle(HelmInk.secondary)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+
+                                    HStack {
+                                        Spacer()
+                                        Label("Use template", systemImage: "arrow.right")
+                                            .font(HelmType.meta(textScale, weight: .semibold))
+                                            .foregroundStyle(HelmAccent.primary)
+                                    }
                                 }
-                                .buttonStyle(.plain)
+                                .padding(14)
+                                .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
+                                .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
                             }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -107,21 +130,30 @@ public struct RoutinesCanvasView: View {
                     .background(HelmSemantic.criticalSoft, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
                 }
 
-                if routines.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("No routines yet")
-                            .font(HelmType.heading(textScale))
-                            .foregroundStyle(HelmInk.primary)
-                        Text("Create a daily, hourly, or weekly automation — or save any completed chat reply as a routine from Team Chat.")
-                            .font(HelmType.body(textScale))
-                            .lineSpacing(HelmType.bodyLineSpacing)
-                            .foregroundStyle(HelmInk.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.vertical, 12)
-                } else {
-                    ForEach(routines) { routine in
-                        routineCard(routine)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Active Automations (\(routines.count))")
+                        .font(HelmType.label(textScale, weight: .semibold))
+                        .foregroundStyle(HelmInk.secondary)
+
+                    if routines.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("No automations configured yet")
+                                .font(HelmType.heading(textScale))
+                                .foregroundStyle(HelmInk.primary)
+                            Text("Pick any starter template above, click New Automation, or choose “Schedule this prompt as an Automation…” from any reply’s ⋯ menu in Team Chat.")
+                                .font(HelmType.body(textScale))
+                                .lineSpacing(HelmType.bodyLineSpacing)
+                                .foregroundStyle(HelmInk.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(HelmSurface.well.opacity(0.65), in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+                    } else {
+                        ForEach(routines) { routine in
+                            routineCard(routine)
+                        }
                     }
                 }
             }
@@ -137,7 +169,7 @@ public struct RoutinesCanvasView: View {
             RoutineEditorSheet(store: store, projectID: project.id, seed: seed)
                 .environment(\.helmTextScale, textScale)
         }
-        .alert("Delete Routine?", isPresented: Binding(
+        .alert("Delete Automation?", isPresented: Binding(
             get: { routinePendingDelete != nil },
             set: { if !$0 { routinePendingDelete = nil } }
         ), presenting: routinePendingDelete) { routine in
@@ -183,15 +215,17 @@ public struct RoutinesCanvasView: View {
                         }
                     }
                     if routine.triggerKind == .webhook {
+                        let hookURL = "\(store.activeHubDisplayURL)/api/v1/hooks/\(routine.id.uuidString)"
+                        let curlCmd = "curl -X POST \(hookURL) -H \"Authorization: Bearer \(routine.webhookToken ?? "<token>")\" -H \"Content-Type: application/json\" -d '{\"message\":\"Run check\"}'"
                         HStack(spacing: 8) {
-                            Text(store.controlPlane.webhookURL(for: routine))
+                            Text(hookURL)
                                 .font(HelmType.code(textScale))
                                 .foregroundStyle(HelmInk.muted)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Button {
                                 NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(store.controlPlane.webhookCurlCommand(for: routine), forType: .string)
+                                NSPasteboard.general.setString(curlCmd, forType: .string)
                             } label: {
                                 Label("Copy Webhook curl", systemImage: "doc.on.doc")
                                     .font(HelmType.meta(textScale, weight: .medium))

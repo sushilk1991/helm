@@ -847,6 +847,10 @@ public final class HelmWorkspaceStore {
     }
 
     public func reloadAll() async {
+        if isConnectedAsRemoteNode {
+            await pullRemoteSnapshotOnce()
+            return
+        }
         do {
             try await controlPlane.reloadFromStore()
             for project in controlPlane.projects {
@@ -869,6 +873,10 @@ public final class HelmWorkspaceStore {
     }
 
     public func refreshProjectDetails(projectID: UUID, notifyExceptions: Bool = true) async {
+        if isConnectedAsRemoteNode {
+            await pullRemoteSnapshotOnce()
+            return
+        }
         do {
             _ = try await controlPlane.listAgents(projectID: projectID)
             _ = try await controlPlane.listTasks(projectID: projectID)
@@ -1625,6 +1633,10 @@ public final class HelmWorkspaceStore {
     }
 
     public func refreshRoutines(projectID: UUID? = nil) async {
+        if isConnectedAsRemoteNode {
+            await pullRemoteSnapshotOnce()
+            return
+        }
         guard let id = projectID ?? selectedProject?.id else { return }
         if let list = try? await controlPlane.listRoutines(projectID: id) {
             routinesByProject[id] = list
@@ -1632,6 +1644,10 @@ public final class HelmWorkspaceStore {
     }
 
     public func refreshRoutineRuns(routineID: UUID) async {
+        if isConnectedAsRemoteNode {
+            await pullRemoteSnapshotOnce()
+            return
+        }
         if let runs = try? await controlPlane.listRoutineRuns(routineID: routineID, limit: 20) {
             routineRunsByRoutine[routineID] = runs
         }
@@ -1639,6 +1655,11 @@ public final class HelmWorkspaceStore {
 
     @discardableResult
     public func createRoutine(_ routine: ProjectRoutine) async throws -> ProjectRoutine {
+        if isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL {
+            let saved = try await RemoteHubClient.saveRoutine(hubURL: hubURL, authToken: connectedRemoteAuthToken, routine: routine)
+            await pullRemoteSnapshotOnce()
+            return saved
+        }
         let created = try await controlPlane.createRoutine(routine)
         await refreshRoutines(projectID: created.projectID)
         return created
@@ -1646,12 +1667,23 @@ public final class HelmWorkspaceStore {
 
     @discardableResult
     public func updateRoutine(_ routine: ProjectRoutine) async throws -> ProjectRoutine {
+        if isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL {
+            let saved = try await RemoteHubClient.saveRoutine(hubURL: hubURL, authToken: connectedRemoteAuthToken, routine: routine)
+            await pullRemoteSnapshotOnce()
+            return saved
+        }
         let updated = try await controlPlane.updateRoutine(routine)
         await refreshRoutines(projectID: updated.projectID)
         return updated
     }
 
     public func deleteRoutine(id: UUID, projectID: UUID? = nil) async throws {
+        if isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL {
+            try await RemoteHubClient.deleteRoutine(hubURL: hubURL, authToken: connectedRemoteAuthToken, routineID: id)
+            routineRunsByRoutine.removeValue(forKey: id)
+            await pullRemoteSnapshotOnce()
+            return
+        }
         try await controlPlane.deleteRoutine(id: id)
         routineRunsByRoutine.removeValue(forKey: id)
         await refreshRoutines(projectID: projectID)
@@ -1659,6 +1691,11 @@ public final class HelmWorkspaceStore {
 
     @discardableResult
     public func runRoutineNow(routineID: UUID) async throws -> RoutineRunRecord {
+        if isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL {
+            let run = try await RemoteHubClient.runRoutineNow(hubURL: hubURL, authToken: connectedRemoteAuthToken, routineID: routineID)
+            await pullRemoteSnapshotOnce()
+            return run
+        }
         let run = try await controlPlane.runRoutineNow(routineID: routineID)
         await refreshRoutines(projectID: run.projectID)
         await refreshRoutineRuns(routineID: routineID)

@@ -17,6 +17,11 @@ public struct HelmHubDelegate: Sendable {
     public let onClientRerouteTask: (@Sendable (UUID, UUID?, UUID?, String?, String?, UUID?) async throws -> [String: String])?
     public let onClientResolveException: (@Sendable (UUID, String, String?) async throws -> Void)?
     public let onClientSetAgentMachine: (@Sendable (UUID, UUID?) async throws -> Void)?
+    public let onClientCancelTask: (@Sendable (UUID) async throws -> Void)?
+    public let onClientAddMemoryNote: (@Sendable (UUID, String, String, Bool) async throws -> Void)?
+    public let onClientSaveRoutine: (@Sendable (Data) async throws -> Data)?
+    public let onClientDeleteRoutine: (@Sendable (UUID) async throws -> Void)?
+    public let onClientRunRoutine: (@Sendable (UUID) async throws -> Data)?
 
     public init(
         onDelegateTask: @escaping @Sendable (UUID, UUID, UUID?, String, String?) async throws -> String,
@@ -30,7 +35,12 @@ public struct HelmHubDelegate: Sendable {
         onClientSendChat: (@Sendable (UUID, String, String, UUID?) async throws -> [String: String])? = nil,
         onClientRerouteTask: (@Sendable (UUID, UUID?, UUID?, String?, String?, UUID?) async throws -> [String: String])? = nil,
         onClientResolveException: (@Sendable (UUID, String, String?) async throws -> Void)? = nil,
-        onClientSetAgentMachine: (@Sendable (UUID, UUID?) async throws -> Void)? = nil
+        onClientSetAgentMachine: (@Sendable (UUID, UUID?) async throws -> Void)? = nil,
+        onClientCancelTask: (@Sendable (UUID) async throws -> Void)? = nil,
+        onClientAddMemoryNote: (@Sendable (UUID, String, String, Bool) async throws -> Void)? = nil,
+        onClientSaveRoutine: (@Sendable (Data) async throws -> Data)? = nil,
+        onClientDeleteRoutine: (@Sendable (UUID) async throws -> Void)? = nil,
+        onClientRunRoutine: (@Sendable (UUID) async throws -> Data)? = nil
     ) {
         self.onDelegateTask = onDelegateTask
         self.onMailSent = onMailSent
@@ -44,6 +54,11 @@ public struct HelmHubDelegate: Sendable {
         self.onClientRerouteTask = onClientRerouteTask
         self.onClientResolveException = onClientResolveException
         self.onClientSetAgentMachine = onClientSetAgentMachine
+        self.onClientCancelTask = onClientCancelTask
+        self.onClientAddMemoryNote = onClientAddMemoryNote
+        self.onClientSaveRoutine = onClientSaveRoutine
+        self.onClientDeleteRoutine = onClientDeleteRoutine
+        self.onClientRunRoutine = onClientRunRoutine
     }
 }
 
@@ -195,7 +210,7 @@ public actor HelmHubServer {
             return .json(200, [
                 "ok": true,
                 "service": "helm-hub",
-                "version": "0.6.0",
+                "version": "0.6.1",
                 "port": Int(port),
                 "hub_name": localName,
                 "online_machines": onlineCount,

@@ -91,6 +91,9 @@ extension HelmWorkspaceStore {
         do {
             let snap = try await RemoteHubClient.fetchSnapshot(hubURL: hubURL, authToken: connectedRemoteAuthToken)
             self.connectedRemoteHubName = snap.hubName
+            if let err = self.bannerErrorMessage, err.lowercased().contains("project not found") {
+                self.bannerErrorMessage = nil
+            }
             controlPlane.applyRemoteSnapshot(snap)
             for p in snap.projects {
                 let k = p.id.uuidString
@@ -98,6 +101,7 @@ extension HelmWorkspaceStore {
                 chatMessagesByProject[p.id] = msgs
                 workFeedByProject[p.id] = snap.workFeedByProject[k] ?? []
                 routinesByProject[p.id] = snap.routinesByProject[k] ?? []
+                sharedStateByProject[p.id] = snap.sharedStateByProject[k] ?? []
                 if let pending = pendingChatMessagesByProject[p.id], !pending.isEmpty {
                     let persistedContents = Set(msgs.filter { $0.senderKind == .user }.map(\.content))
                     let remaining = pending.filter { !persistedContents.contains($0.content) }
@@ -191,5 +195,68 @@ extension HelmWorkspaceStore {
         if let url = URL(string: activeHubDisplayURL) {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    /// Resolves legacy `"This Mac"` labels into the actual Hub machine's friendly name (e.g. `Anviti’s Mac mini`).
+    public func displayMachineName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.lowercased() == "this mac" {
+            if let hubName = connectedRemoteHubName, !hubName.isEmpty {
+                return hubName
+            }
+            if let local = machines.first(where: { $0.role == .local }), !local.name.isEmpty {
+                return local.name
+            }
+            return Host.current().localizedName ?? "Mac"
+        }
+        return trimmed
+    }
+
+    public func cancelOrDismissTask(taskID: UUID) async {
+        bannerErrorMessage = nil
+        if isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL {
+            do {
+                try await RemoteHubClient.cancelTask(hubURL: hubURL, authToken: connectedRemoteAuthToken, taskID: taskID)
+                await pullRemoteSnapshotOnce()
+            } catch {
+                bannerErrorMessage = error.localizedDescription
+            }
+            return
+        }
+        do {
+            try await controlPlane.cancelOrDismissTask(taskID: taskID)
+            if let pid = selectedProject?.id {
+                await refreshProjectDetails(projectID: pid, notifyExceptions: false)
+            }
+        } catch {
+            bannerErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func addMemoryNote(projectID: UUID, title: String, content: String, isRule: Bool) async throws {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, !cleanContent.isEmpty else {
+            throw ControlPlaneError.invalidInput("Title and content are required.")
+        }
+        if isConnectedAsRemoteNode, let hubURL = connectedRemoteHubURL {
+            try await RemoteHubClient.addMemoryNote(
+                hubURL: hubURL,
+                authToken: connectedRemoteAuthToken,
+                projectID: projectID,
+                title: cleanTitle,
+                content: cleanContent,
+                isRule: isRule
+            )
+            await pullRemoteSnapshotOnce()
+            return
+        }
+        try await controlPlane.addHumanMemoryNote(
+            projectID: projectID,
+            title: cleanTitle,
+            content: cleanContent,
+            isRule: isRule
+        )
+        await refreshProjectDetails(projectID: projectID, notifyExceptions: false)
     }
 }

@@ -152,7 +152,7 @@ public struct ProjectCanvasView: View {
                     .foregroundStyle(HelmAccent.primary)
                     .frame(width: 28, height: 28)
                     .background(HelmAccent.primarySoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                Text("Automations & Bots")
+                Text("Automations")
                     .font(.system(size: 15 * textScale, weight: .semibold, design: .rounded))
                     .foregroundStyle(HelmInk.primary)
                 Text("· \(project.name)")

@@ -2,15 +2,17 @@ import AppKit
 import HelmCore
 import SwiftUI
 
-/// First-class full-width Routines canvas: schedules, Run Now, receipts, recent runs.
+/// Automations canvas: recurring prompts and Monitor/Improve goals, their status, last result and run history.
 public struct RoutinesCanvasView: View {
     @Bindable var store: HelmWorkspaceStore
     let project: Project
 
     @Environment(\.helmTextScale) private var textScale
 
+    @State private var showChanges = false
     @State private var editorSeed: RoutineEditorSeed?
     @State private var expandedRoutineIDs: Set<UUID> = []
+    @State private var expandedSummaryIDs: Set<UUID> = []
     @State private var runningRoutineIDs: Set<UUID> = []
     @State private var hoveredTrashRoutineID: UUID?
     @State private var routinePendingDelete: ProjectRoutine?
@@ -22,18 +24,19 @@ public struct RoutinesCanvasView: View {
     }
 
     private var routines: [ProjectRoutine] {
-        store.routinesByProject[project.id] ?? store.controlPlane.routinesByProject[project.id] ?? []
+        let source = store.isConnectedAsRemoteNode ? store.routinesByProject : store.controlPlane.routinesByProject
+        return source[project.id] ?? []
     }
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Automations")
+                        Text("Goals & schedules")
                             .font(HelmType.display(textScale))
                             .foregroundStyle(HelmInk.primary)
-                        Text("Run prompts automatically on a schedule (daily, hourly, weekly) or trigger bots externally over Tailscale webhooks for \(project.name).")
+                        Text("Monitor changes or prepare a local patch for review.")
                             .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -45,72 +48,11 @@ public struct RoutinesCanvasView: View {
                         Label("New Automation", systemImage: "plus")
                     }
                     .buttonStyle(HelmPrimaryButtonStyle())
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                    .help("New Automation (⇧⌘N)")
                 }
 
-                // 2-Column Responsive Starter Templates Grid (no horizontal clipping)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Starter Templates")
-                        .font(HelmType.label(textScale, weight: .semibold))
-                        .foregroundStyle(HelmInk.secondary)
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 320, maximum: 460), spacing: 12)],
-                        alignment: .leading,
-                        spacing: 12
-                    ) {
-                        ForEach(BotTemplate.builtIn) { template in
-                            Button {
-                                editorSeed = RoutineEditorSeed(
-                                    title: template.title,
-                                    prompt: template.prompt,
-                                    schedule: template.schedule,
-                                    triggerKind: template.triggerKind
-                                )
-                            } label: {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    HStack(alignment: .center, spacing: 8) {
-                                        Image(systemName: template.icon)
-                                            .font(HelmType.label(textScale, weight: .semibold))
-                                            .foregroundStyle(HelmAccent.primary)
-                                            .frame(width: 26, height: 26)
-                                            .background(HelmAccent.primarySoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-
-                                        Text(template.title)
-                                            .font(HelmType.label(textScale, weight: .semibold))
-                                            .foregroundStyle(HelmInk.primary)
-                                            .fixedSize(horizontal: false, vertical: true)
-
-                                        Spacer(minLength: 4)
-
-                                        Text(template.triggerKind == .webhook ? "Webhook" : template.schedule.humanDisplayString)
-                                            .font(HelmType.meta(textScale, weight: .medium))
-                                            .foregroundStyle(HelmAccent.primary)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background(HelmAccent.primarySoft, in: Capsule())
-                                    }
-
-                                    Text(template.subtitle)
-                                        .font(HelmType.meta(textScale))
-                                        .foregroundStyle(HelmInk.secondary)
-                                        .multilineTextAlignment(.leading)
-                                        .fixedSize(horizontal: false, vertical: true)
-
-                                    HStack {
-                                        Spacer()
-                                        Label("Use template", systemImage: "arrow.right")
-                                            .font(HelmType.meta(textScale, weight: .semibold))
-                                            .foregroundStyle(HelmAccent.primary)
-                                    }
-                                }
-                                .padding(14)
-                                .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
-                                .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
+                examplesRow
 
                 if let actionError {
                     HStack(spacing: 6) {
@@ -131,16 +73,12 @@ public struct RoutinesCanvasView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Active Automations (\(routines.count))")
-                        .font(HelmType.label(textScale, weight: .semibold))
-                        .foregroundStyle(HelmInk.secondary)
-
                     if routines.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("No automations configured yet")
+                            Text("No automations yet")
                                 .font(HelmType.heading(textScale))
                                 .foregroundStyle(HelmInk.primary)
-                            Text("Pick any starter template above, click New Automation, or choose “Schedule this prompt as an Automation…” from any reply’s ⋯ menu in Team Chat.")
+                            Text("New from template above, press New Automation, or choose “Schedule this prompt as an Automation…” from a reply’s ⋯ menu in Team Chat.")
                                 .font(HelmType.body(textScale))
                                 .lineSpacing(HelmType.bodyLineSpacing)
                                 .foregroundStyle(HelmInk.secondary)
@@ -165,6 +103,9 @@ public struct RoutinesCanvasView: View {
         .task {
             await store.refreshRoutines(projectID: project.id)
         }
+        .sheet(isPresented: $showChanges) {
+            WorkspaceChanges(root: project.workspaceRoot)
+        }
         .sheet(item: $editorSeed) { seed in
             RoutineEditorSheet(store: store, projectID: project.id, seed: seed)
                 .environment(\.helmTextScale, textScale)
@@ -185,64 +126,127 @@ public struct RoutinesCanvasView: View {
         }
     }
 
+    // MARK: Examples
+
+    private struct RoutineExample: Identifiable, Sendable {
+        let id: String
+        let title: String
+        let detail: String
+        let icon: String
+        let makeSeed: @Sendable () -> RoutineEditorSeed
+    }
+
+    private static let examples: [RoutineExample] = [
+        RoutineExample(
+            id: "research", title: "Competitor research", detail: "Monitor · Mondays 9 AM", icon: "text.magnifyingglass",
+            makeSeed: {
+                RoutineEditorSeed(
+                    title: "Competitor research",
+                    prompt: "Compare two public alternatives to this product. Cite dated primary sources for recent changes, then propose one feature with a measurable acceptance check. Use only public product names in searches.",
+                    schedule: .weekly(weekday: 2, hour: 9, minute: 0), mode: .monitor, webSearch: true
+                )
+            }
+        ),
+        RoutineExample(
+            id: "ci", title: "Watch CI", detail: "Monitor · every 6 hours", icon: "checkmark.shield",
+            makeSeed: {
+                RoutineEditorSeed(
+                    title: "Keep main green",
+                    prompt: "Review recent GitHub Actions runs and open issues. Report failing runs, relevant commit links and one next action. Flag missing coverage.",
+                    schedule: .intervalHours(6),
+                    mode: .monitor
+                )
+            }
+        ),
+        RoutineExample(
+            id: "regression", title: "Fix a regression", detail: "Improve · run manually", icon: "wrench.and.screwdriver",
+            makeSeed: {
+                RoutineEditorSeed(
+                    title: "Fix a regression",
+                    prompt: "Reproduce the failing behavior, add a regression test that fails, fix the cause, and rerun the affected tests. The goal is met when the new test passes and nothing else regresses.",
+                    schedule: .manual,
+                    mode: .improve
+                )
+            }
+        ),
+    ]
+
+    private var examplesRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("New from template")
+                .font(HelmType.label(textScale, weight: .semibold))
+                .foregroundStyle(HelmInk.secondary)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], alignment: .leading, spacing: 10) {
+                ForEach(Self.examples) { example in
+                    Button {
+                        editorSeed = example.makeSeed()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: example.icon)
+                                .font(HelmType.label(textScale, weight: .medium))
+                                .foregroundStyle(HelmAccent.primary)
+                                .frame(width: 20)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(example.title)
+                                    .font(HelmType.label(textScale, weight: .semibold))
+                                    .foregroundStyle(HelmInk.primary)
+                                Text(example.detail)
+                                    .font(HelmType.meta(textScale))
+                                    .foregroundStyle(HelmInk.secondary)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Opens the editor prefilled. Nothing runs until you create it.")
+                }
+            }
+        }
+    }
+
+    // MARK: Card
+
     private func routineCard(_ routine: ProjectRoutine) -> some View {
         let isExpanded = expandedRoutineIDs.contains(routine.id)
-        let isRunning = runningRoutineIDs.contains(routine.id)
+        let isRunning = runningRoutineIDs.contains(routine.id) || routine.lastRunStatus == "running"
+        let isGoal = routine.mode != .chat
+        let isLockedOnRemote = isGoal && store.isConnectedAsRemoteNode
         let targetAgents = routine.targetAgentIDs.compactMap { id in
             store.selectedProjectAgents.first(where: { $0.id == id })
         }
         let runs = store.routineRunsByRoutine[routine.id] ?? []
+        let status = Self.status(for: routine, isRunning: isRunning)
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(routine.title)
                             .font(HelmType.heading(textScale))
                             .foregroundStyle(HelmInk.primary)
                             .lineLimit(1)
-                        Label(
-                            routine.triggerKind == .webhook ? "Webhook Bot" : routine.schedule.humanDisplayString,
-                            systemImage: routine.triggerKind == .webhook ? "bolt.horizontal.circle" : "calendar"
-                        )
-                        .font(HelmType.meta(textScale, weight: .medium))
-                        .foregroundStyle(HelmAccent.primary)
-                        if let mid = routine.targetMachineID,
-                           let machine = store.machines.first(where: { $0.id == mid }) {
-                            Label(machine.name, systemImage: "network")
-                                .font(HelmType.meta(textScale))
+                        if isGoal {
+                            Text(RoutineModeCopy.title(routine.mode))
+                                .font(HelmType.meta(textScale, weight: .medium))
                                 .foregroundStyle(HelmInk.secondary)
                         }
                     }
-                    if routine.triggerKind == .webhook && !store.isConnectedAsRemoteNode {
-                        let hookURL = "\(store.activeHubDisplayURL)/api/v1/hooks/\(routine.id.uuidString)"
-                        let curlCmd = "curl -X POST \(hookURL) -H \"Authorization: Bearer \(routine.webhookToken ?? "<token>")\" -H \"Content-Type: application/json\" -d '{\"message\":\"Run check\"}'"
-                        HStack(spacing: 8) {
-                            Text(hookURL)
-                                .font(HelmType.code(textScale))
-                                .foregroundStyle(HelmInk.muted)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(curlCmd, forType: .string)
-                            } label: {
-                                Label("Copy Webhook curl", systemImage: "doc.on.doc")
-                                    .font(HelmType.meta(textScale, weight: .medium))
-                            }
-                            .buttonStyle(HelmSecondaryButtonStyle())
-                        }
-                    }
-                    Text(routine.prompt)
+                    Text(Self.detailLine(routine, agents: targetAgents, machineName: routine.targetMachineID.flatMap { mid in
+                        store.machines.first(where: { $0.id == mid })?.name
+                    }))
                         .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.secondary)
-                        .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                HelmRoutineSwitch(
-                    label: routine.title,
-                    isOn: Binding(
+                statusLabel(status, isRunning: isRunning)
+                Toggle(routine.isEnabled ? "Pause \(routine.title)" : "Resume \(routine.title)", isOn: Binding(
                         get: { routine.isEnabled },
                         set: { on in
                             var updated = routine
@@ -252,65 +256,73 @@ public struct RoutinesCanvasView: View {
                                 catch { actionError = error.localizedDescription }
                             }
                         }
-                    )
-                )
-                .help(routine.isEnabled ? "Disable routine" : "Enable routine")
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+                .disabled(isRunning || isLockedOnRemote)
+                .help(isLockedOnRemote
+                      ? "Pause or resume this goal from Helm on the hub Mac"
+                      : (routine.isEnabled ? "Pause" : "Resume"))
             }
 
-            HStack(spacing: 8) {
-                if targetAgents.isEmpty {
-                    Text("Team Chat · coordinator")
-                        .font(HelmType.meta(textScale))
-                        .foregroundStyle(HelmInk.secondary)
-                } else {
-                    HStack(spacing: -4) {
-                        ForEach(targetAgents) { agent in
-                            AgentCharacterCanvas(seed: agent.characterSeed, state: agent.activityState, size: 20, showStageBacking: true, interactive: false)
-                        }
-                    }
-                    Text(targetAgents.map(\.name).joined(separator: ", "))
-                        .font(HelmType.meta(textScale))
-                        .foregroundStyle(HelmInk.secondary)
+            Text(routine.prompt)
+                .font(HelmType.meta(textScale))
+                .foregroundStyle(HelmInk.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(routine.prompt)
+
+            if routine.triggerKind == .webhook && !store.isConnectedAsRemoteNode {
+                let hookURL = "\(store.activeHubDisplayURL)/api/v1/hooks/\(routine.id.uuidString)"
+                let curlCmd = "curl -X POST \(hookURL) -H \"Authorization: Bearer \(routine.webhookToken ?? "<token>")\" -H \"Content-Type: application/json\" -d '{\"message\":\"Run check\"}'"
+                HStack(spacing: 8) {
+                    Text(hookURL)
+                        .font(HelmType.code(textScale))
+                        .foregroundStyle(HelmInk.muted)
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(curlCmd, forType: .string)
+                    } label: {
+                        Label("Copy curl", systemImage: "doc.on.doc")
+                            .font(HelmType.meta(textScale, weight: .medium))
+                    }
+                    .buttonStyle(HelmSecondaryButtonStyle())
+                    .help("Copies a curl command with the bearer token")
                 }
-                Spacer(minLength: 8)
-                Text(Self.routineMetadataText(routine))
-                    .font(HelmType.meta(textScale))
-                    .foregroundStyle(routine.lastRunStatus == "failed" ? HelmSemantic.critical : HelmInk.secondary)
-                    .lineLimit(1)
             }
 
             if let summary = routine.lastRunSummary, !summary.isEmpty {
-                Text(summary)
-                    .font(HelmType.meta(textScale))
-                    .foregroundStyle(HelmInk.secondary)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
+                lastResult(routine, summary: summary)
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    runNow(routine)
-                } label: {
-                    if isRunning {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("Running…")
-                        }
-                    } else {
-                        Label("Run Now", systemImage: "play.fill")
-                    }
+            HStack(spacing: 12) {
+                if routine.lastRunStatus == "review" && !isLockedOnRemote {
+                    Button("Review changes") { showChanges = true }
+                        .buttonStyle(HelmTintedButtonStyle())
                 }
-                .buttonStyle(HelmTintedButtonStyle())
-                .disabled(isRunning)
+                if !isRunning {
+                    Button { runNow(routine) } label: {
+                        Label(routine.lastRunStatus == "review" ? "Run again" : "Run", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(HelmAccent.primary)
+                    .disabled(isLockedOnRemote)
+                    .help("Run once now")
+                }
 
                 Button("Edit") {
                     editorSeed = RoutineEditorSeed(routine: routine)
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(HelmAccent.primary)
+                .foregroundStyle(isLockedOnRemote ? HelmInk.muted : HelmAccent.primary)
+                .disabled(isRunning || isLockedOnRemote)
+                .help(isLockedOnRemote ? "Edit this goal from Helm on the hub Mac" : "Edit")
 
-                Button(isExpanded ? "Hide Runs" : "Recent Runs") {
+                Button(isExpanded ? "Hide History" : "History") {
                     if isExpanded {
                         expandedRoutineIDs.remove(routine.id)
                     } else {
@@ -332,58 +344,23 @@ public struct RoutinesCanvasView: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { hoveredTrashRoutineID = $0 ? routine.id : nil }
-                .accessibilityLabel("Delete routine")
-                .help("Delete routine")
+                .accessibilityLabel("Delete \(routine.title)")
+                .disabled(isRunning || isLockedOnRemote)
+                .help("Delete")
             }
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 8) {
                     if runs.isEmpty {
-                        Text("No runs recorded yet. Press Run Now to create the first receipt.")
+                        Text("No runs yet. Press Run to create the first receipt.")
                             .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.secondary)
                     } else {
                         ForEach(runs.prefix(5)) { run in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: run.status == "completed" ? "checkmark.circle.fill" : (run.status == "failed" ? "exclamationmark.circle.fill" : "clock.fill"))
-                                        .font(HelmType.meta(textScale))
-                                        .foregroundStyle(run.status == "completed" ? HelmSemantic.steady : (run.status == "failed" ? HelmSemantic.critical : HelmSemantic.attention))
-                                    Text(run.status.capitalized)
-                                        .font(HelmType.label(textScale, weight: .semibold))
-                                        .foregroundStyle(HelmInk.primary)
-                                    Text(run.startedAt.formatted(date: .abbreviated, time: .shortened))
-                                        .font(HelmType.meta(textScale))
-                                        .foregroundStyle(HelmInk.secondary)
-                                    Spacer(minLength: 8)
-                                    if let receipt = run.receiptRelativePath {
-                                        Button {
-                                            let url = project.workspaceRoot.appendingPathComponent(receipt)
-                                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                                        } label: {
-                                            Label(receipt, systemImage: "doc.text")
-                                                .font(HelmType.code(textScale))
-                                        }
-                                        .buttonStyle(.plain)
-                                        .foregroundStyle(HelmAccent.primary)
-                                    }
-                                }
-                                if !run.summary.isEmpty {
-                                    Text(run.summary)
-                                        .font(HelmType.meta(textScale))
-                                        .foregroundStyle(HelmInk.secondary)
-                                        .lineLimit(3)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .padding(9)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+                            runRow(run)
                         }
                     }
                 }
-                .padding(.leading, 18)
             }
         }
         .padding(14)
@@ -392,14 +369,170 @@ public struct RoutinesCanvasView: View {
         .overlay(RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
     }
 
-    /// Structured schedule metadata, e.g. "Last run: Nov 26, 10:30 PM · Next: Nov 27, 9:00 AM"
-    /// (or "Never run · Next: Dec 1, 8:30 AM" before the first run).
-    static func routineMetadataText(_ routine: ProjectRoutine) -> String {
-        let format = Date.FormatStyle.dateTime.month(.abbreviated).day().hour().minute()
-        let lastPart = routine.lastRunAt.map { "Last run: \($0.formatted(format))" } ?? "Never run"
-        let nextPart = (routine.isEnabled ? routine.nextRunAt : nil)
-            .map { "Next: \($0.formatted(format))" }
-        return [lastPart, nextPart].compactMap { $0 }.joined(separator: " · ")
+    /// The latest result stays readable in full: collapsed to a few lines, one click to show everything.
+    private func lastResult(_ routine: ProjectRoutine, summary: String) -> some View {
+        let isLong = summary.count > 280 || summary.filter(\.isNewline).count >= 4
+        let isShowingAll = expandedSummaryIDs.contains(routine.id)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("Last result")
+                    .font(HelmType.meta(textScale, weight: .semibold))
+                    .foregroundStyle(HelmInk.primary)
+                if let last = routine.lastRunAt {
+                    Text(last.formatted(Self.dateFormat))
+                        .font(HelmType.meta(textScale))
+                        .foregroundStyle(HelmInk.muted)
+                }
+                Spacer(minLength: 8)
+                if isLong {
+                    Button(isShowingAll ? "Show less" : "Show all") {
+                        if isShowingAll { expandedSummaryIDs.remove(routine.id) } else { expandedSummaryIDs.insert(routine.id) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(HelmType.meta(textScale, weight: .medium))
+                    .foregroundStyle(HelmAccent.primary)
+                }
+            }
+            Text(summary)
+                .font(HelmType.meta(textScale))
+                .foregroundStyle(HelmInk.secondary)
+                .lineLimit(isShowingAll ? nil : 4)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+    }
+
+    /// History rows show the full summary so evidence (test output, check names) is never cut off.
+    private func runRow(_ run: RoutineRunRecord) -> some View {
+        let status = Self.status(raw: run.status)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: status.symbol)
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(status.color)
+                Text(status.label)
+                    .font(HelmType.label(textScale, weight: .semibold))
+                    .foregroundStyle(HelmInk.primary)
+                Text(run.startedAt.formatted(Self.dateFormat))
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(HelmInk.secondary)
+                Spacer(minLength: 8)
+                if let receipt = run.receiptRelativePath {
+                    Button {
+                        let url = project.workspaceRoot.appendingPathComponent(receipt)
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } label: {
+                        Label("Receipt", systemImage: "doc.text")
+                            .font(HelmType.meta(textScale, weight: .medium))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(HelmAccent.primary)
+                    .help("Show \(receipt) in Finder")
+                }
+            }
+            if !run.summary.isEmpty {
+                Text(run.summary)
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(HelmInk.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+    }
+
+    private func statusLabel(_ status: RoutineStatus, isRunning: Bool) -> some View {
+        HStack(spacing: 5) {
+            if isRunning {
+                ProgressView().controlSize(.mini)
+            } else {
+                Image(systemName: status.symbol)
+            }
+            Text(status.label)
+        }
+        .font(HelmType.meta(textScale, weight: .medium))
+        .foregroundStyle(status.color)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Status: \(status.label)")
+    }
+
+    // MARK: Status and schedule text
+
+    struct RoutineStatus {
+        let label: String
+        let symbol: String
+        let color: Color
+    }
+
+    private static let dateFormat = Date.FormatStyle.dateTime.month(.abbreviated).day().hour().minute()
+
+    /// Status for a raw run status. Goal states (met, blocked, review) come from Monitor/Improve runs.
+    static func status(raw: String?) -> RoutineStatus {
+        switch raw?.lowercased() {
+        case "running":
+            return RoutineStatus(label: "Running", symbol: "arrow.triangle.2.circlepath", color: HelmAccent.primary)
+        case "completed":
+            return RoutineStatus(label: "Completed", symbol: "checkmark.circle.fill", color: HelmSemantic.steady)
+        case "met":
+            return RoutineStatus(label: "Goal met", symbol: "checkmark.seal.fill", color: HelmSemantic.steady)
+        case "blocked":
+            return RoutineStatus(label: "Blocked", symbol: "hand.raised.fill", color: HelmSemantic.attention)
+        case "review", "awaiting_review", "needs_review":
+            return RoutineStatus(label: "Awaiting review", symbol: "eye.fill", color: HelmSemantic.attention)
+        case "failed":
+            return RoutineStatus(label: "Failed", symbol: "exclamationmark.circle.fill", color: HelmSemantic.critical)
+        case "interrupted":
+            return RoutineStatus(label: "Interrupted", symbol: "exclamationmark.triangle.fill", color: HelmSemantic.attention)
+        case "paused":
+            return RoutineStatus(label: "Paused", symbol: "pause.circle.fill", color: HelmInk.secondary)
+        case nil, "":
+            return RoutineStatus(label: "Not run yet", symbol: "circle", color: HelmInk.muted)
+        case let other?:
+            return RoutineStatus(label: other.capitalized, symbol: "circle.fill", color: HelmInk.secondary)
+        }
+    }
+
+    /// Goal outcomes that auto-pause win over "Paused" so the user sees why it stopped.
+    static func status(for routine: ProjectRoutine, isRunning: Bool) -> RoutineStatus {
+        if isRunning { return status(raw: "running") }
+        let raw = routine.lastRunStatus?.lowercased()
+        if ["met", "blocked", "review", "awaiting_review", "needs_review"].contains(raw ?? "") {
+            return status(raw: raw)
+        }
+        if !routine.isEnabled && raw != "interrupted" && raw != "failed" { return status(raw: "paused") }
+        if routine.mode == .monitor && raw == "completed" {
+            return RoutineStatus(label: "Checked", symbol: "clock", color: HelmInk.secondary)
+        }
+        return status(raw: raw)
+    }
+
+    /// e.g. "Every 6 hours · next Dec 12, 3:00 PM · Forge · acme/app · runs swift test"
+    static func detailLine(_ routine: ProjectRoutine, agents: [AgentProfile], machineName: String?) -> String {
+        var parts: [String] = []
+        switch routine.triggerKind {
+        case .webhook:
+            parts.append("Webhook")
+        case .manual:
+            parts.append("Manual")
+        case .schedule:
+            parts.append(routine.schedule.humanDisplayString)
+            if routine.isEnabled, let next = routine.nextRunAt {
+                parts.append("next \(next.formatted(dateFormat))")
+            }
+        }
+        if !routine.isEnabled {
+            parts.append("paused")
+        }
+        parts.append(agents.isEmpty ? "coordinator" : agents.map(\.name).joined(separator: ", "))
+        if let machineName { parts.append(machineName) }
+        if let repo = routine.githubRepo, !repo.isEmpty { parts.append(repo) }
+        if routine.mode == .improve, let check = routine.deliveryCheck { parts.append("runs \(check.rawValue)") }
+        return parts.joined(separator: " · ")
     }
 
     private func runNow(_ routine: ProjectRoutine) {
@@ -412,36 +545,50 @@ public struct RoutinesCanvasView: View {
                 actionError = error.localizedDescription
             }
             runningRoutineIDs.remove(routine.id)
-            await store.refreshRoutineRuns(routineID: routine.id)
         }
     }
 }
 
-private struct HelmRoutineSwitch: View {
-    let label: String
-    @Binding var isOn: Bool
+/// The working tree can change after a run, so never present it as an immutable receipt.
+private struct WorkspaceChanges: View {
+    let root: URL
+    @Environment(\.dismiss) private var dismiss
+    @State private var changes: String?
 
     var body: some View {
-        Button {
-            withAnimation(HelmMotion.micro) {
-                isOn.toggle()
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Current changes · " + root.lastPathComponent).font(.headline)
+            Text("Compared with HEAD. New files are listed by name. Nothing has been published by Helm.")
+                .foregroundStyle(.secondary)
+            ScrollView([.horizontal, .vertical]) {
+                if let changes {
+                    Text(verbatim: changes).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                } else { ProgressView() }
             }
-        } label: {
-            ZStack(alignment: isOn ? .trailing : .leading) {
-                Capsule()
-                    .fill(isOn ? HelmAccent.primary : HelmSurface.lineStrong)
-                    .frame(width: 40, height: 22)
-                Circle()
-                    .fill(Color.white)
-                    .shadow(color: Color.black.opacity(0.22), radius: 1.5, x: 0, y: 1)
-                    .frame(width: 18, height: 18)
-                    .padding(2)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            HStack {
+                Button("Open checkout") { NSWorkspace.shared.open(root) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(.isToggle)
-        .accessibilityValue(isOn ? "On" : "Off")
+        .padding(20)
+        .frame(width: 720, height: 480)
+        .task {
+            do {
+                let status = try await git(["status", "--short", "--untracked-files=normal"])
+                guard !status.isEmpty else { changes = "The checkout is clean."; return }
+                let diff = try await git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--"])
+                changes = status + "\n" + String(diff.prefix(80000))
+                    + (diff.count > 80000 ? "\n… Open the checkout for the full diff." : "")
+            } catch { changes = error.localizedDescription }
+        }
+    }
+
+    private func git(_ arguments: [String]) async throws -> String {
+        let result = try await ProcessRunner.run(executableURL: URL(fileURLWithPath: "/usr/bin/git"),
+            arguments: arguments, currentDirectoryURL: root, timeoutSeconds: 15)
+        guard result.exitCode == 0 else { throw ControlPlaneError.invalidInput("Could not read the Git checkout.") }
+        return result.stdout
     }
 }

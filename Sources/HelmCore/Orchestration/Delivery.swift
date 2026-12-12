@@ -6,10 +6,19 @@ public enum DeliveryCheck: String, Codable, CaseIterable, Sendable {
     case python = "python3 -B -m unittest discover"
     case npm = "npm test"
 
+    func command(in root: URL) -> String {
+        // unittest skips a tests directory without __init__.py during root discovery.
+        if self == .python, (try? root.appendingPathComponent("tests")
+            .resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            return rawValue + " -s tests"
+        }
+        return rawValue
+    }
+
     func run(in root: URL, timeout: TimeInterval) async throws -> ProcessOutput {
         var env = ProcessRunner.sanitizedEnvironment(extra: ["CI": "true"])
         env["PATH"] = CLIAuthService.augmentedPATH(from: env["PATH"])
-        var args = rawValue.split(separator: " ").map(String.init)
+        var args = command(in: root).split(separator: " ").map(String.init)
         if let baton = env["PATH"]?.split(separator: ":").map({ String($0) + "/baton" })
             .first(where: FileManager.default.isExecutableFile(atPath:)) {
             args = [baton, "run", "--lane", "auto", "--"] + args
@@ -31,12 +40,13 @@ private func verifyCheckout(_ root: URL) async throws {
 // Delivery items use the same persistent queue and recovery path as goal tasks.
 // One checkout, one writer, a fresh reviewer for every attempt.
 extension HelmDatabase {
-    public func enqueueDelivery(projectID: UUID, agentID: UUID, items: [String], check: DeliveryCheck? = nil) async throws {
+    @discardableResult
+    public func enqueueDelivery(projectID: UUID, agentID: UUID, items: [String], check: DeliveryCheck? = nil) async throws -> UUID {
         guard let root = try fetchProject(id: projectID)?.workspaceRoot else {
             throw ControlPlaneError.projectNotFound(projectID)
         }
         try await verifyCheckout(root)
-        try inTransaction {
+        return try inTransaction {
             guard let project = try fetchProject(id: projectID),
                   project.workspaceRoot == root, project.sandboxTrustPolicy != .sandboxed,
                   let agent = try fetchAgent(id: agentID), agent.projectID == projectID,
@@ -55,10 +65,11 @@ extension HelmDatabase {
             let checklist = lines.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
             try insertChatMessage(ChatMessage(projectID: projectID, channelKind: .crew, senderKind: .user,
                 senderName: "You", content: "Build & review\n\n" + checklist))
-            var root: UUID?
+            let batchID = UUID()
             var prior: UUID?
             for (index, line) in lines.enumerated() {
-                let task = DelegatedTask(projectID: projectID, parentTaskID: root, assignedAgentID: agentID,
+                let task = DelegatedTask(id: index == 0 ? batchID : UUID(), projectID: projectID,
+                    parentTaskID: index == 0 ? nil : batchID, assignedAgentID: agentID,
                     title: String(line.prefix(100)), instructions: """
                     Checklist for context:
                     \(checklist)
@@ -67,9 +78,9 @@ extension HelmDatabase {
                     """, status: prior == nil ? .queued : .blocked,
                     waitingOn: prior.map { [$0] } ?? [], hasExternalSideEffect: true, taskKind: .delivery, deliveryCheck: check)
                 try insertTask(task)
-                root = root ?? task.id
                 prior = task.id
             }
+            return batchID
         }
     }
 
@@ -158,11 +169,15 @@ extension AgentWorkerRunner {
                 let output = try await suite.run(in: root, timeout: timeout)
                 try Task.checkCancellation()
                 let tail = String((output.stdout + output.stderr).suffix(1800))
+                let command = suite.command(in: root)
+                if suite == .python && tail.contains("Ran 0 tests in ") {
+                    return hold("No Python tests discovered by \(command). Check the test location.")
+                }
                 guard output.exitCode == 0 else {
                     return .retryableError(toolName: "tests", argumentsJSON: "{}",
-                        message: "\(suite.rawValue) exited \(output.exitCode)\n\(tail)")
+                        message: "\(command) exited \(output.exitCode)\n\(tail)")
                 }
-                receipt = "\(suite.rawValue) exited 0\n\(tail)"
+                receipt = "\(command) exited 0\n\(tail)"
                 onProgress?()
             }
             try await verifyCheckout(root)

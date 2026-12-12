@@ -15,9 +15,28 @@ Helm coordinates coding agents from a Mac. Team Chat keeps work visible as a che
 
 Each item uses a fresh local Codex writer and a separate read-only Codex session. A failing suite or rejected review sends feedback to the writer for up to three attempts before a hold. Malformed evidence or a provider error pauses work for inspection. A passing review is a model judgment. The selected host suite must also exit successfully. Review the final Git diff and untracked files yourself before merging. Helm never automatically merges checklist work. Keep other writers out of this checkout, including projects pointed at the same folder.
 
+## Recurring goals · development build
+
+On the hub Mac, open **Automations**. Choose **Competitor research**, **Watch CI**, **Fix a regression** or **New Automation**. Choose one local Codex agent with no machine pin. Give it a goal, acceptance criteria and a schedule. Ordinary **Prompt** automations still use Team Chat.
+
+- **Monitor** reads the workspace and records changes in chat and History. Enter a GitHub owner/repository to include the latest five Actions runs and five open issues via authenticated `gh-axi`. A completed observation says nothing about whether CI passed. Live web search is optional and sends queries off the Mac. Use a public workspace for competitor research.
+- **Improve** requires a clean, trusted, dedicated Git checkout. The planner can report the goal met, identify a blocker or send one change through Build & review. A reported goal met is a planner judgment. A patch gets a separate reviewer. **Review changes** shows the current checkout relative to HEAD and lists untracked files. Every Improve run pauses its schedule. Inspect and integrate or discard the patch before resuming. No automatic publishing or release.
+- The Mac app checks schedules while open. For unattended monitors, run the following against the same database from a recurring job in the logged-in user session. Without `--monitors-only`, a tick can also start due Improve jobs. Manual Run works even while a schedule is paused. Interrupted runs pause for inspection. Each project can have one active automation per database.
+
+```sh
+helmctl --db "$DB" loop add --mode monitor --project "$PROJECT" --agent "$AGENT" \
+  --title "Watch CI" --goal "Report failing runs and new regressions with links" \
+  --hours 24 --github "$REPO"
+helmctl --db "$DB" loop tick --monitors-only
+helmctl --db "$DB" loop list
+helmctl --db "$DB" loop history --id "$ID"
+```
+
+Use `loop run`, `loop pause` or `loop resume` with the same ID. Omit `--hours` for manual runs. For Improve, use `--mode improve` and optionally `--suite swift|python|npm`. Python discovery starts in `tests/` when present. The CLI scheduler only checks existing schedules. It does not install a background service.
+
 ## Machines and Helm Remote · development build
 
-- **Pair each client.** Open **Machines → Add Machine** on the hub. New connections require a one-time code, including the web console. Use **iPhone** for phone codes. Remove any old devices you no longer trust. Existing pairings remain valid until removed. Update both ends together and back up the database before opening this build. It migrates to schema 7.
+- **Pair each client.** Open **Machines → Add Machine** on the hub. New connections require a one-time code, including the web console. Use **iPhone** for phone codes. Remove any old devices you no longer trust. Existing pairings remain valid until removed. Update both ends together and back up the database before opening this build. It migrates to schema 8.
 - **Run remote sessions.** Mac nodes expect `~/Code/<project-folder>`. Re-pair older nodes that advertised a different root. For Python runners pass the parent of your project folders via `--workspace`. A requested machine must offer the chosen CLI and folder. Helm does not copy files, synchronize Git revisions or merge work between machines. Use the same branch and revision before handing off.
 - **Reconnect.** After first pairing, `helmctl node join --hub <same-url>` reuses the local credential. The Mac app and CLI share `~/.helm-client.json`. Run one runner per pairing. Keep the hub private and restrict network access to trusted devices.
 - **Use an iPhone.** Generate the Xcode project and run the HelmRemote scheme on iOS 18 or later. A device build requires signing. Connect both devices to the same tailnet. Direct a private Tailscale Serve HTTPS origin to the running hub, normally port 7420. Enter the origin such as `https://mac.tailnet.ts.net` and the iPhone pairing code. The app stores its credential in Keychain. For a disconnected preview, use the Debug launch argument `--demo`.

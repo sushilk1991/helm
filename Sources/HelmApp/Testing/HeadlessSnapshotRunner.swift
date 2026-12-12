@@ -185,6 +185,11 @@ public enum HeadlessSnapshotRunner {
             let routinesStore = try await buildSeededStore(withException: false, reduceMotion: reduceMotion)
             routinesStore.showProjectCanvas(.routines)
             await routinesStore.refreshRoutines(projectID: proj1ID)
+            if let goal = routinesStore.selectedProjectRoutines.first(where: { $0.mode == .monitor }) {
+                let editor = RoutineEditorSheet(store: routinesStore, projectID: proj1ID, seed: RoutineEditorSeed(routine: goal))
+                try renderOffscreenPNG(rootView: editor, size: CGSize(width: 580, height: 660), isDark: true,
+                    to: snapshotDirectory.appendingPathComponent("helm_dark_goal_editor\(suffix).png"))
+            }
 
             let exceptionDrawerStore = try await buildSeededStore(withException: true, reduceMotion: reduceMotion)
             let stallAlert = ExceptionAlert(
@@ -533,25 +538,25 @@ public enum HeadlessSnapshotRunner {
         }
 
         // Two realistic routines for the Routines canvas snapshots.
-        let routine1 = ProjectRoutine(
+        var routine1 = ProjectRoutine(
             id: UUID(uuidString: "00000000-0000-0000-0000-000000000A01")!,
             projectID: proj1ID,
-            title: "Daily Growth & Star Audit",
-            prompt: "Audit repository growth signals, summarize new stars and contributor activity, and post a concise digest.",
-            targetAgentIDs: [agentResearcherID],
+            title: "Watch CI and incoming bugs",
+            prompt: "Report failing checks on main and issues affecting telemetry delivery.",
+            targetAgentIDs: [agentCoderID],
             schedule: .daily(hour: 9, minute: 0),
             isEnabled: true,
             lastRunAt: fixedEpoch.addingTimeInterval(-3600),
             lastRunStatus: "completed",
-            lastRunSummary: "Chart: 3 new stars, 2 first-time contributors; no anomalies.",
+            lastRunSummary: "The latest main build passed. One new issue reports a timeout on reconnect.",
             createdAt: fixedEpoch,
             updatedAt: fixedEpoch
         )
-        let routine2 = ProjectRoutine(
+        var routine2 = ProjectRoutine(
             id: UUID(uuidString: "00000000-0000-0000-0000-000000000A02")!,
             projectID: proj1ID,
-            title: "Weekly Test & Dependency Sweep",
-            prompt: "Run the full test suite, check for outdated dependencies, and file a summary with any failures.",
+            title: "Recover dropped telemetry",
+            prompt: "Reproduce the reconnect timeout, fix the retry policy and verify event delivery.",
             targetAgentIDs: [agentCoderID],
             schedule: .weekly(weekday: 2, hour: 8, minute: 30),
             isEnabled: true,
@@ -560,6 +565,14 @@ public enum HeadlessSnapshotRunner {
             createdAt: fixedEpoch.addingTimeInterval(10),
             updatedAt: fixedEpoch.addingTimeInterval(10)
         )
+        routine1.mode = .monitor
+        routine1.githubRepo = "harbor/telemetry"
+        routine2.mode = .improve
+        routine2.isEnabled = false
+        routine2.nextRunAt = nil
+        routine2.lastRunStatus = "review"
+        routine2.lastRunSummary = "The retry queue now survives reconnects. All 32 tests passed and the reviewer verified the fix."
+        routine2.deliveryCheck = .swift
         for routine in [routine1, routine2] {
             try await db.insertRoutine(routine)
         }
@@ -570,7 +583,7 @@ public enum HeadlessSnapshotRunner {
             startedAt: fixedEpoch.addingTimeInterval(-3600),
             completedAt: fixedEpoch.addingTimeInterval(-3540),
             status: "completed",
-            summary: "Chart: 3 new stars, 2 first-time contributors; no anomalies.",
+            summary: "The latest main build passed. One new issue reports a timeout on reconnect.",
             receiptRelativePath: ".helm/routines/daily-growth-star-audit.md"
         ))
 

@@ -100,6 +100,9 @@ extension HelmControlPlane {
             onClientSaveRoutine: { [weak self] bodyData in
                 guard let self else { throw ControlPlaneError.invalidInput("Hub unavailable.") }
                 let routine = try HelmJSON.makeDecoder().decode(ProjectRoutine.self, from: bodyData)
+                guard routine.mode == .chat, try await self.database.fetchRoutine(id: routine.id)?.mode ?? .chat == .chat else {
+                    throw ControlPlaneError.invalidInput("Configure goal loops on the hub Mac.")
+                }
                 let saved: ProjectRoutine
                 if (try? await self.database.fetchRoutine(id: routine.id)) != nil {
                     saved = try await self.updateRoutine(routine)
@@ -110,10 +113,16 @@ extension HelmControlPlane {
             },
             onClientDeleteRoutine: { [weak self] routineID in
                 guard let self else { return }
+                guard try await self.database.fetchRoutine(id: routineID)?.mode == .chat else {
+                    throw ControlPlaneError.invalidInput("Delete goal loops on the hub Mac.")
+                }
                 try await self.deleteRoutine(id: routineID)
             },
             onClientRunRoutine: { [weak self] routineID in
                 guard let self else { throw ControlPlaneError.invalidInput("Hub unavailable.") }
+                guard try await self.database.fetchRoutine(id: routineID)?.mode == .chat else {
+                    throw ControlPlaneError.invalidInput("Start goal loops on the hub Mac.")
+                }
                 let run = try await self.runRoutineNow(routineID: routineID)
                 return try HelmJSON.makeEncoder().encode(run)
             }
@@ -704,22 +713,9 @@ extension HelmControlPlane {
     }
 
     private func triggerWebhookRoutine(routineID: UUID, payload: String?) async throws -> String {
-        guard var routine = try await database.fetchRoutine(id: routineID) else {
-            throw HelmDatabaseError.notFound("Routine \(routineID.uuidString)")
+        guard let run = try await executeRoutine(id: routineID, webhookPayload: payload ?? "") else {
+            throw ControlPlaneError.invalidInput("This project is busy.")
         }
-        let originalPrompt = routine.prompt
-        if let payload, !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            routine.prompt = "\(originalPrompt)\n\n[Incoming Webhook Payload]\n\(payload)"
-            try await database.updateRoutine(routine)
-            defer {
-                var restored = routine
-                restored.prompt = originalPrompt
-                Task { try? await self.database.updateRoutine(restored) }
-            }
-            let run = try await runRoutineNow(routineID: routineID)
-            return run.summary
-        }
-        let run = try await runRoutineNow(routineID: routineID)
         return run.summary
     }
 

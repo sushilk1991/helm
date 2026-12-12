@@ -69,6 +69,11 @@ public enum HelmCLIRunner {
             }
         }
 
+        if group == "loop" {
+            guard !isScopedAgentCaller else { throw ControlPlaneError.invalidInput("Goal loops require the operator CLI.") }
+            return try await handleLoop(args: tail, dbPath: dbPath)
+        }
+
         switch group {
         case "project":
             return try await handleProject(args: tail, dbPath: dbPath)
@@ -110,6 +115,72 @@ public enum HelmCLIRunner {
             return CLIExecutionOutput(exitCode: 69, stdout: payload, stderr: "browser act is scheduled for Milestone M3.\n")
         default:
             return CLIExecutionOutput(exitCode: 2, stdout: "", stderr: encodeErrorJSON("Unknown command '\(group)'."))
+        }
+    }
+
+    @MainActor
+    private static func handleLoop(args: [String], dbPath: String) async throws -> CLIExecutionOutput {
+        guard let sub = args.first else { throw ControlPlaneError.invalidInput("Choose add, list, run, tick, history, pause or resume.") }
+        let flags = try parseFlags(Array(args.dropFirst()))
+        let cp = try HelmControlPlane(databasePath: dbPath)
+        func id(_ name: String) throws -> UUID {
+            guard let value = UUID(uuidString: try requireFlag(name, in: flags)) else {
+                throw ControlPlaneError.invalidInput("Invalid --\(name) UUID.")
+            }
+            return value
+        }
+        func output<T: Encodable>(_ item: T, failed: Bool = false) throws -> CLIExecutionOutput {
+            CLIExecutionOutput(exitCode: failed ? 1 : 0, stdout: try encodeJSON(item), stderr: "")
+        }
+        switch sub {
+        case "add":
+            guard let mode = RoutineMode(rawValue: try requireFlag("mode", in: flags)), mode != .chat else {
+                throw ControlPlaneError.invalidInput("Choose monitor or improve.")
+            }
+            var schedule = RoutineScheduleKind.manual
+            if let raw = flags.values["hours"] {
+                guard let hours = Int(raw), (1...8760).contains(hours) else {
+                    throw ControlPlaneError.invalidInput("Use an interval of 1 to 8760 hours.")
+                }
+                schedule = .intervalHours(hours)
+            }
+            var loop = ProjectRoutine(projectID: try id("project"), title: try requireFlag("title", in: flags),
+                prompt: try requireFlag("goal", in: flags), targetAgentIDs: [try id("agent")], schedule: schedule)
+            loop.mode = mode
+            loop.githubRepo = flags.values["github"]
+            if flags.booleans.contains("web-search") {
+                guard mode == .monitor else { throw ControlPlaneError.invalidInput("Web search is for monitors only.") }
+                loop.webSearch = true
+            }
+            if let name = flags.values["suite"] {
+                let suites: [String: DeliveryCheck] = ["swift": .swift, "python": .python, "npm": .npm]
+                guard mode == .improve, let suite = suites[name] else {
+                    throw ControlPlaneError.invalidInput("Select swift, python or npm for an improve loop.")
+                }
+                loop.deliveryCheck = suite
+            }
+            return try output(try await cp.createRoutine(loop))
+        case "list":
+            var loops: [ProjectRoutine] = []
+            for project in try await cp.listProjects() {
+                loops += try await cp.listRoutines(projectID: project.id).filter { $0.mode != .chat }
+            }
+            return try output(loops)
+        case "tick":
+            guard flags.values.isEmpty, flags.booleans.isSubset(of: ["monitors-only"]) else {
+                throw ControlPlaneError.invalidInput("Use loop tick with optional --monitors-only.")
+            }
+            let runs = try await cp.runDueRoutines(modes: flags.booleans.contains("monitors-only") ? [.monitor] : [.monitor, .improve])
+            return try output(runs, failed: runs.contains { $0.status == "failed" })
+        case "run", "history", "pause", "resume":
+            guard var loop = try await cp.database.fetchRoutine(id: try id("id")), loop.mode != .chat else {
+                throw ControlPlaneError.invalidInput("Unknown goal loop.")
+            }
+            if sub == "history" { return try output(try await cp.listRoutineRuns(routineID: loop.id)) }
+            if sub == "run" { return try output(try await cp.runRoutineNow(routineID: loop.id)) }
+            loop.isEnabled = sub == "resume"
+            return try output(try await cp.updateRoutine(loop))
+        default: throw ControlPlaneError.invalidInput("Unknown loop command.")
         }
     }
 
@@ -633,7 +704,7 @@ public enum HelmCLIRunner {
                 let val = String(stripped[stripped.index(after: eqIdx)...])
                 parsed.values[key] = val
                 idx += 1
-            } else if ["simulate-stall", "simulate-drift", "simulate-decision", "simulate-cycle", "open-only", "wait", "apply-template"].contains(stripped) {
+            } else if ["simulate-stall", "simulate-drift", "simulate-decision", "simulate-cycle", "open-only", "wait", "apply-template", "web-search", "monitors-only"].contains(stripped) {
                 parsed.booleans.insert(stripped)
                 idx += 1
             } else if idx + 1 < args.count {
@@ -670,6 +741,8 @@ public enum HelmCLIRunner {
     private static func usageText() -> String {
         """
         Usage:
+          helmctl loop add --project <uuid> --agent <uuid> --title <str> --goal <str> --mode monitor|improve [--hours <N>] [--github owner/repo] [--web-search] [--suite swift|python|npm] [--db <path>]
+          helmctl loop list | tick [--monitors-only] | run|pause|resume|history --id <uuid> [--db <path>]
           helmctl project create --name <str> --goal <str> --workspace <dir> [--trust-policy sandboxed|standardWorkspace|trustedFullAccess] [--db <path>]
           helmctl project list [--db <path>]
           helmctl project show --id <uuid> [--db <path>]

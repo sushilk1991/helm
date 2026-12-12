@@ -213,4 +213,42 @@ struct Phase2RoutinesAndMentionsTests {
         try await cp.deleteRoutine(id: created.id)
         #expect(try await cp.listRoutines(projectID: project.id).isEmpty)
     }
+
+    @MainActor @Test func silentDispatchCannotEarnACompletedReceipt() async throws {
+        let (cp, project, _, _, _, ws) = try await makeChatFixture()
+        defer { try? FileManager.default.removeItem(at: ws) }
+        cp.chatDispatchHook = { _, _, _ in [] }
+        let routine = try await cp.createRoutine(ProjectRoutine(
+            projectID: project.id, title: "Silent", prompt: "Check CI", schedule: .manual))
+        _ = try? await cp.runRoutineNow(routineID: routine.id)
+        let history = try await cp.listRoutineRuns(routineID: routine.id)
+        #expect(history.first?.status == "failed")
+    }
+
+    @Test("Two schedulers share a claim and a lost owner pauses the run without replay")
+    func interruptedGoal() async throws {
+        let root = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("state.sqlite").path
+        let db = try HelmDatabase(path: path)
+        let other = try HelmDatabase(path: path)
+        let project = Project(name: "Demo", goal: "Watch", workspaceRoot: root)
+        try await db.insertProject(project)
+        var goal = ProjectRoutine(projectID: project.id, title: "Watch", prompt: "CI", nextRunAt: .distantPast)
+        goal.mode = .monitor
+        try await db.insertRoutine(goal)
+        do {
+            let claim = try await db.claimRoutine(id: goal.id, dueAt: Date(), webhook: false, modes: [.monitor])
+            defer { withExtendedLifetime(claim) {} }
+            #expect(claim != nil)
+            try await other.recoverInterruptedRoutines()
+            #expect(try await other.hasRunningRoutine(projectID: project.id))
+            let duplicate = try await other.claimRoutine(id: goal.id, dueAt: nil, webhook: false, modes: [.monitor])
+            #expect(duplicate == nil)
+        }
+        try await other.recoverInterruptedRoutines()
+        let saved = try #require(try await other.fetchRoutine(id: goal.id))
+        #expect(!saved.isEnabled && saved.nextRunAt == nil)
+        #expect(saved.lastRunStatus == "interrupted")
+    }
 }

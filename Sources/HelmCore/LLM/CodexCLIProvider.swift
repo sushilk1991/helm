@@ -4,7 +4,10 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
     public let kind: LLMBackendKind = .codexCLI
     public let executablePath: String
 
-    public init(executablePath: String = CodexCLIProvider.resolveExecutablePath()) {
+    private let webSearch: Bool
+
+    public init(executablePath: String = CodexCLIProvider.resolveExecutablePath(), webSearch: Bool = false) {
+        self.webSearch = webSearch
         self.executablePath = executablePath
     }
 
@@ -53,6 +56,7 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
             execURL = URL(fileURLWithPath: effectivePath)
         }
 
+        if webSearch { args.append("--search") }
         args.append(contentsOf: [
             "exec", "-",
             "--json",
@@ -72,12 +76,16 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
             processEnv["CODEX_HOME"] = helmDir
         }
 
+        let directory = request.validatedWorkingDirectory
+        guard request.workingDirectory == nil || directory != nil else {
+            throw LLMProviderError.modelUnavailable("The requested workspace is unavailable.")
+        }
         let output: ProcessOutput
         do {
             output = try await ProcessRunner.run(
                 executableURL: execURL,
                 arguments: args,
-                currentDirectoryURL: request.validatedWorkingDirectory,
+                currentDirectoryURL: directory,
                 environment: processEnv,
                 stdinData: Data(combinedPrompt.utf8),
                 timeoutSeconds: request.timeoutSeconds

@@ -113,6 +113,9 @@ public actor HelmDatabase {
                     if lockedVersion < 7 {
                         try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV7SQL)
                     }
+                    if lockedVersion < 8 {
+                        try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV8SQL)
+                    }
                     try Self.execRaw(on: opened, sql: "PRAGMA user_version = \(HelmDatabaseSchema.currentVersion);")
                 }
                 try Self.execRaw(on: opened, sql: "COMMIT;")
@@ -1322,9 +1325,11 @@ public actor HelmDatabase {
 
     public func reconcileOrphanedRunsOnBoot(now: Date = Date()) throws -> Int {
         try inTransaction {
+            try recoverInterruptedRoutines()
             var reconciledCount = 0
             let projects = try listProjects()
             for project in projects {
+                if try hasRunningRoutine(projectID: project.id) { continue }
                 let tasks = try listTasks(projectID: project.id)
                 for var task in tasks where task.status == .running {
                     reconciledCount += 1
@@ -1989,8 +1994,9 @@ public actor HelmDatabase {
         INSERT INTO project_routines (
             id, project_id, title, prompt, target_agent_ids_json, schedule_json,
             is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
-            created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot,
+            mode, github_repo, delivery_check, web_search
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -2011,7 +2017,15 @@ public actor HelmDatabase {
         try bindText(stmt, index: 15, value: routine.triggerKind.rawValue)
         try bindOptionalText(stmt, index: 16, value: routine.webhookToken)
         try bindInt(stmt, index: 17, value: routine.isBot ? 1 : 0)
+        try bindRoutinePolicy(routine, stmt, from: 18)
         try stepDone(stmt)
+    }
+
+    private func bindRoutinePolicy(_ routine: ProjectRoutine, _ stmt: OpaquePointer, from index: Int32) throws {
+        try bindText(stmt, index: index, value: routine.mode.rawValue)
+        try bindOptionalText(stmt, index: index + 1, value: routine.githubRepo)
+        try bindOptionalText(stmt, index: index + 2, value: routine.deliveryCheck?.rawValue)
+        try bindInt(stmt, index: index + 3, value: routine.webSearch == true ? 1 : 0)
     }
 
     public func updateRoutine(_ routine: ProjectRoutine) throws {
@@ -2020,7 +2034,8 @@ public actor HelmDatabase {
             title = ?, prompt = ?, target_agent_ids_json = ?, schedule_json = ?,
             is_enabled = ?, last_run_at = ?, next_run_at = ?, last_run_status = ?,
             last_run_summary = ?, updated_at = ?, target_machine_id = ?,
-            trigger_kind = ?, webhook_token = ?, is_bot = ?
+            trigger_kind = ?, webhook_token = ?, is_bot = ?,
+            mode = ?, github_repo = ?, delivery_check = ?, web_search = ?
         WHERE id = ?;
         """
         let stmt = try prepare(sql)
@@ -2039,7 +2054,8 @@ public actor HelmDatabase {
         try bindText(stmt, index: 12, value: routine.triggerKind.rawValue)
         try bindOptionalText(stmt, index: 13, value: routine.webhookToken)
         try bindInt(stmt, index: 14, value: routine.isBot ? 1 : 0)
-        try bindText(stmt, index: 15, value: routine.id.uuidString)
+        try bindRoutinePolicy(routine, stmt, from: 15)
+        try bindText(stmt, index: 19, value: routine.id.uuidString)
         try stepDone(stmt)
         if sqlite3_changes(box.db) == 0 {
             throw HelmDatabaseError.notFound("Routine \(routine.id.uuidString)")
@@ -2047,7 +2063,7 @@ public actor HelmDatabase {
     }
 
     public func deleteRoutine(id: UUID) throws {
-        let stmt = try prepare("DELETE FROM project_routines WHERE id = ?;")
+        let stmt = try prepare("DELETE FROM project_routines WHERE id = ? AND last_run_status IS NOT 'running';")
         defer { sqlite3_finalize(stmt) }
         try bindText(stmt, index: 1, value: id.uuidString)
         try stepDone(stmt)
@@ -2060,7 +2076,8 @@ public actor HelmDatabase {
         let sql = """
         SELECT id, project_id, title, prompt, target_agent_ids_json, schedule_json,
                is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
-               created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot
+               created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot,
+            mode, github_repo, delivery_check, web_search
         FROM project_routines WHERE id = ?;
         """
         let stmt = try prepare(sql)
@@ -2078,7 +2095,8 @@ public actor HelmDatabase {
         let sql = """
         SELECT id, project_id, title, prompt, target_agent_ids_json, schedule_json,
                is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
-               created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot
+               created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot,
+            mode, github_repo, delivery_check, web_search
         FROM project_routines WHERE project_id = ? ORDER BY created_at ASC;
         """
         let stmt = try prepare(sql)
@@ -2165,7 +2183,7 @@ public actor HelmDatabase {
         else {
             throw HelmDatabaseError.invalidData("Malformed project_routines row")
         }
-        return ProjectRoutine(
+        var routine = ProjectRoutine(
             id: id,
             projectID: projectID,
             title: title,
@@ -2184,9 +2202,23 @@ public actor HelmDatabase {
             createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 11)),
             updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 12))
         )
+        guard let mode = columnText(stmt, index: 17).flatMap(RoutineMode.init(rawValue:)) else {
+            throw HelmDatabaseError.invalidData("Unknown routine mode")
+        }
+        routine.nextRunAt = columnOptionalDouble(stmt, index: 8).map(Date.init(timeIntervalSince1970:))
+        if mode != .chat { routine.mode = mode }
+        routine.githubRepo = columnText(stmt, index: 18)
+        if let check = columnText(stmt, index: 19) {
+            guard let suite = DeliveryCheck(rawValue: check) else {
+                throw HelmDatabaseError.invalidData("Unknown test suite")
+            }
+            routine.deliveryCheck = suite
+        }
+        if sqlite3_column_int(stmt, 20) != 0 { routine.webSearch = true }
+        return routine
     }
 
-    private func decodeRoutineRunRow(_ stmt: OpaquePointer) throws -> RoutineRunRecord {
+    func decodeRoutineRunRow(_ stmt: OpaquePointer) throws -> RoutineRunRecord {
         guard
             let idStr = columnText(stmt, index: 0), let id = UUID(uuidString: idStr),
             let routineStr = columnText(stmt, index: 1), let routineID = UUID(uuidString: routineStr),

@@ -1,7 +1,15 @@
 import Foundation
 
 public enum HelmDatabaseSchema {
-    public static let currentVersion: Int32 = 7
+    public static let currentVersion: Int32 = 8
+
+    public static let migrationV8SQL = """
+    ALTER TABLE project_routines ADD COLUMN mode TEXT NOT NULL DEFAULT 'chat';
+    ALTER TABLE project_routines ADD COLUMN github_repo TEXT;
+    ALTER TABLE project_routines ADD COLUMN delivery_check TEXT;
+    ALTER TABLE project_routines ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX idx_active_routines ON routine_runs(project_id) WHERE status = 'running';
+    """
 
     public static let migrationV7SQL = """
     ALTER TABLE tasks ADD COLUMN delivery_check TEXT;

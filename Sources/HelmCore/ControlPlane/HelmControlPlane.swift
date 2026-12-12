@@ -58,7 +58,7 @@ public final class HelmControlPlane: Sendable {
     internal let sandboxExecutor: (any SandboxExecutor)?
     internal let browserService: (any BrowserOCRService)?
     internal let environment: [String: String]
-    private var activeRunTasks: [UUID: Task<Void, Never>] = [:]
+    private(set) var activeRunTasks: [UUID: Task<Void, Never>] = [:]
     private var runGenerationByProject: [UUID: UInt64] = [:]
     private var hasReconciledBoot: Bool = false
     private var bootReconcileTask: Task<Void, Error>?
@@ -578,7 +578,7 @@ public final class HelmControlPlane: Sendable {
             messageID: messageID
         )
         try await refreshSnapshots(projectID: projectID)
-        return message
+        return message.message
     }
 
     public func listChatMessages(
@@ -648,10 +648,10 @@ public final class HelmControlPlane: Sendable {
             mentionedAgentIDs: mentionedAgentIDs,
             dispatchHookOverride: nil,
             messageID: messageID
-        )
+        ).message
     }
 
-    private func sendChatMessageImpl(
+    func sendChatMessageImpl(
         projectID: UUID,
         channel: ChatChannelKind,
         content: String,
@@ -663,7 +663,7 @@ public final class HelmControlPlane: Sendable {
         mentionedAgentIDs: [UUID] = [],
         dispatchHookOverride: ChatDispatchHook?,
         messageID: UUID = UUID()
-    ) async throws -> ChatMessage {
+    ) async throws -> (message: ChatMessage, replies: [ChatMessage]) {
         guard let project = try await database.fetchProject(id: projectID) else {
             throw ControlPlaneError.projectNotFound(projectID)
         }
@@ -769,9 +769,10 @@ public final class HelmControlPlane: Sendable {
                     limit: 200
                 )
             }
+            return (message, replies)
         }
 
-        return message
+        return (message, [])
     }
 
     private func validateChatMessageFields(
@@ -910,7 +911,7 @@ public final class HelmControlPlane: Sendable {
         }
     }
 
-    private func refreshSnapshots(projectID: UUID) async throws {
+    func refreshSnapshots(projectID: UUID) async throws {
         self.projects = try await database.listProjects()
         self.agentsByProject[projectID] = try await database.listAgents(projectID: projectID)
         self.tasksByProject[projectID] = try await database.listTasks(projectID: projectID)
@@ -959,20 +960,9 @@ public final class HelmControlPlane: Sendable {
         guard try await database.fetchProject(id: routine.projectID) != nil else {
             throw ControlPlaneError.projectNotFound(routine.projectID)
         }
-        var routine = routine
-        routine.title = routine.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        routine.prompt = routine.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !routine.title.isEmpty else {
-            throw ControlPlaneError.invalidInput("Routine title cannot be empty.")
-        }
-        guard !routine.prompt.isEmpty else {
-            throw ControlPlaneError.invalidInput("Routine prompt cannot be empty.")
-        }
-        let agents = try await database.listAgents(projectID: routine.projectID)
-        routine.targetAgentIDs = routine.targetAgentIDs.filter { id in agents.contains(where: { $0.id == id }) }
-        if routine.isEnabled, routine.nextRunAt == nil {
-            routine.nextRunAt = routine.schedule.nextFireDate(after: Date())
-        }
+        var routine = try await validatedRoutine(routine)
+        routine.nextRunAt = routine.isEnabled && routine.triggerKind == .schedule
+            ? routine.schedule.nextFireDate(after: Date()) : nil
         try await database.insertRoutine(routine)
         try await database.appendEvent(RunEvent(
             projectID: routine.projectID,
@@ -989,23 +979,20 @@ public final class HelmControlPlane: Sendable {
         guard let existing = try await database.fetchRoutine(id: routine.id) else {
             throw HelmDatabaseError.notFound("Routine \(routine.id.uuidString)")
         }
-        var routine = routine
-        routine.title = routine.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        routine.prompt = routine.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !routine.title.isEmpty else {
-            throw ControlPlaneError.invalidInput("Routine title cannot be empty.")
+        guard existing.projectID == routine.projectID else {
+            throw ControlPlaneError.invalidInput("Cannot move a routine between projects.")
         }
-        guard !routine.prompt.isEmpty else {
-            throw ControlPlaneError.invalidInput("Routine prompt cannot be empty.")
-        }
-        let agents = try await database.listAgents(projectID: existing.projectID)
-        routine.targetAgentIDs = routine.targetAgentIDs.filter { id in agents.contains(where: { $0.id == id }) }
-        // Recompute the next fire when the schedule or enabled flag changes.
-        if routine.schedule != existing.schedule || routine.isEnabled != existing.isEnabled {
-            routine.nextRunAt = routine.isEnabled ? routine.schedule.nextFireDate(after: Date()) : nil
+        var routine = try await validatedRoutine(routine)
+        routine.lastRunAt = existing.lastRunAt
+        routine.lastRunStatus = existing.lastRunStatus
+        routine.lastRunSummary = existing.lastRunSummary
+        routine.nextRunAt = existing.nextRunAt
+        if routine.schedule != existing.schedule || routine.isEnabled != existing.isEnabled || routine.triggerKind != existing.triggerKind {
+            routine.nextRunAt = routine.isEnabled && routine.triggerKind == .schedule
+                ? routine.schedule.nextFireDate(after: Date()) : nil
         }
         routine.updatedAt = Date()
-        try await database.updateRoutine(routine)
+        try await database.saveRoutineEdit(routine, previous: existing)
         try await refreshSnapshots(projectID: existing.projectID)
         return routine
     }
@@ -1013,6 +1000,9 @@ public final class HelmControlPlane: Sendable {
     public func deleteRoutine(id: UUID) async throws {
         guard let existing = try await database.fetchRoutine(id: id) else {
             throw HelmDatabaseError.notFound("Routine \(id.uuidString)")
+        }
+        guard existing.lastRunStatus != "running" else {
+            throw ControlPlaneError.invalidInput("Wait for this automation to finish before deleting it.")
         }
         try await database.deleteRoutine(id: id)
         try await refreshSnapshots(projectID: existing.projectID)
@@ -1031,84 +1021,7 @@ public final class HelmControlPlane: Sendable {
         try await database.listRoutineRuns(routineID: routineID, limit: limit)
     }
 
-    @discardableResult
-    public func runRoutineNow(routineID: UUID) async throws -> RoutineRunRecord {
-        guard var routine = try await database.fetchRoutine(id: routineID) else {
-            throw HelmDatabaseError.notFound("Routine \(routineID.uuidString)")
-        }
-        guard let project = try await database.fetchProject(id: routine.projectID) else {
-            throw ControlPlaneError.projectNotFound(routine.projectID)
-        }
-        let agents = try await database.listAgents(projectID: project.id)
-        let targets = routine.targetAgentIDs.filter { id in agents.contains(where: { $0.id == id }) }
-
-        var run = RoutineRunRecord(routineID: routine.id, projectID: project.id, status: "running", summary: "Running \(routine.title)…")
-        try await database.insertRoutineRun(run)
-
-        let startedAt = run.startedAt
-        do {
-            _ = try await sendChatMessageAndWait(
-                projectID: project.id,
-                channel: .crew,
-                content: routine.prompt,
-                senderKind: .user,
-                senderName: "Routine · \(routine.title)",
-                mentionedAgentIDs: targets
-            )
-            let messages = try await database.listChatMessages(projectID: project.id, channel: .crew, limit: 50)
-            let replies = messages.filter { $0.createdAt >= startedAt && $0.senderKind != .user }
-            let summaryBody = replies.isEmpty
-                ? "Routine dispatched to Team Chat."
-                : replies.map { "\($0.senderName): \(String($0.content.prefix(280)))" }.joined(separator: "\n\n")
-            let receiptPath = try Self.writeRoutineReceipt(
-                routine: routine,
-                project: project,
-                status: "completed",
-                summary: summaryBody,
-                startedAt: startedAt,
-                agentNames: targets.compactMap { id in agents.first(where: { $0.id == id })?.name }
-            )
-            run.completedAt = Date()
-            run.status = "completed"
-            run.summary = summaryBody
-            run.receiptRelativePath = receiptPath
-            try await database.updateRoutineRun(run)
-
-            routine.lastRunAt = startedAt
-            routine.lastRunStatus = "completed"
-            routine.lastRunSummary = String(summaryBody.prefix(500))
-            routine.nextRunAt = routine.isEnabled ? routine.schedule.nextFireDate(after: Date()) : nil
-            routine.updatedAt = Date()
-            try await database.updateRoutine(routine)
-            try await refreshSnapshots(projectID: project.id)
-            return run
-        } catch {
-            let failureSummary = error.localizedDescription
-            let receiptPath = try? Self.writeRoutineReceipt(
-                routine: routine,
-                project: project,
-                status: "failed",
-                summary: failureSummary,
-                startedAt: startedAt,
-                agentNames: targets.compactMap { id in agents.first(where: { $0.id == id })?.name }
-            )
-            run.completedAt = Date()
-            run.status = "failed"
-            run.summary = failureSummary
-            run.receiptRelativePath = receiptPath
-            try? await database.updateRoutineRun(run)
-            routine.lastRunAt = startedAt
-            routine.lastRunStatus = "failed"
-            routine.lastRunSummary = String(failureSummary.prefix(500))
-            routine.nextRunAt = routine.isEnabled ? routine.schedule.nextFireDate(after: Date()) : nil
-            routine.updatedAt = Date()
-            try? await database.updateRoutine(routine)
-            try? await refreshSnapshots(projectID: project.id)
-            throw error
-        }
-    }
-
-    private static func writeRoutineReceipt(
+    static func writeRoutineReceipt(
         routine: ProjectRoutine,
         project: Project,
         status: String,

@@ -1728,15 +1728,16 @@ public final class HelmWorkspaceStore {
     /// Runs each due enabled routine once. `runRoutineNow` advances `nextRunAt`
     /// past now, so a sleeping Mac catches up with a single run per routine.
     public func runDueRoutinesTick(now: Date = Date()) async {
-        for project in controlPlane.projects {
-            guard !Task.isCancelled else { return }
-            let routines = (try? await controlPlane.listRoutines(projectID: project.id)) ?? []
-            routinesByProject[project.id] = routines
-            for routine in routines where routine.isEnabled {
-                guard let next = routine.nextRunAt, next <= now else { continue }
-                _ = try? await controlPlane.runRoutineNow(routineID: routine.id)
-                routinesByProject[project.id] = (try? await controlPlane.listRoutines(projectID: project.id)) ?? routinesByProject[project.id] ?? []
+        guard !isConnectedAsRemoteNode else { return }
+        do {
+            let runs = try await controlPlane.runDueRoutines(now: now)
+            for id in Set(runs.map(\.projectID)) {
+                await refreshProjectDetails(projectID: id, notifyExceptions: true)
             }
+            for run in runs { await refreshRoutineRuns(routineID: run.routineID) }
+            routinesByProject = controlPlane.routinesByProject
+        } catch {
+            bannerErrorMessage = error.localizedDescription
         }
     }
 
@@ -1804,6 +1805,7 @@ public final class HelmWorkspaceStore {
             await pullRemoteSnapshotOnce()
             return run
         }
+        ensurePollingState(forceStart: true)
         let run = try await controlPlane.runRoutineNow(routineID: routineID)
         await refreshRoutines(projectID: run.projectID)
         await refreshRoutineRuns(routineID: routineID)

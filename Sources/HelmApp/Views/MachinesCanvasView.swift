@@ -275,10 +275,10 @@ public struct MachinesCanvasView: View {
     }
 
     private func remoteMachineCard(_ machine: MachineNode) -> some View {
-        let runnerCmd = store.controlPlane.remoteRunnerConnectCommand(for: machine)
-        let macCmd = store.controlPlane.macCLIConnectCommand(for: machine)
+        let isMac = machine.osName.lowercased().contains("mac")
+        let runnerCmd = isMac ? store.controlPlane.macCLIConnectCommand(for: machine)
+            : store.controlPlane.remoteRunnerConnectCommand(for: machine)
         let isCopiedRunner = copiedMachineID == machine.id && copiedKind == "runner"
-        let isCopiedMac = copiedMachineID == machine.id && copiedKind == "mac"
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
@@ -351,6 +351,9 @@ public struct MachinesCanvasView: View {
             if !store.isConnectedAsRemoteNode && machine.status == .pairing && machine.osName == "iOS" {
                 Text("Open Helm Remote on your iPhone. Enter the HTTPS address from Tailscale Serve and the pairing code above.")
                     .font(HelmType.meta(textScale)).foregroundStyle(HelmInk.secondary)
+            } else if !store.isConnectedAsRemoteNode && machine.status == .pairing && !isMac && HelmArtifact.origin != nil {
+                Text("Use the standard fleet hub for Python runners. Remote goal writers require Helm on a Mac.")
+                    .font(HelmType.meta(textScale)).foregroundStyle(HelmInk.secondary)
             } else if !store.isConnectedAsRemoteNode && machine.status == .pairing {
                 // 1-click connect commands
                 VStack(alignment: .leading, spacing: 6) {
@@ -365,21 +368,18 @@ public struct MachinesCanvasView: View {
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    HStack(spacing: 8) {
-                        Button {
-                            copyToPasteboard(runnerCmd, machineID: machine.id, kind: "runner")
-                        } label: {
-                            Label(isCopiedRunner ? "Copied!" : "Copy Connect Command", systemImage: isCopiedRunner ? "checkmark" : "doc.on.doc")
-                        }
-                        .buttonStyle(HelmSecondaryButtonStyle())
-                        if machine.osName.lowercased().contains("mac") {
-                            Button {
-                                copyToPasteboard(macCmd, machineID: machine.id, kind: "mac")
-                            } label: {
-                                Label(isCopiedMac ? "Copied!" : "Copy helmctl Command", systemImage: isCopiedMac ? "checkmark" : "terminal")
-                            }
-                            .buttonStyle(HelmSecondaryButtonStyle())
-                        }
+                    Button {
+                        copyToPasteboard(runnerCmd, machineID: machine.id, kind: "runner")
+                    } label: {
+                        Label(isCopiedRunner ? "Copied!" : isMac ? "Copy helmctl Command" : "Copy Connect Command",
+                              systemImage: isCopiedRunner ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(HelmSecondaryButtonStyle())
+                    if isMac && HelmArtifact.origin == nil {
+                        Button("Copy Python runner for ordinary sessions") {
+                            copyToPasteboard(store.controlPlane.remoteRunnerConnectCommand(for: machine),
+                                             machineID: machine.id, kind: "python")
+                        }.buttonStyle(.link)
                     }
                 }
             }

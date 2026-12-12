@@ -43,6 +43,25 @@ Choose **Continuous** in the Mac automation editor, select a schedule and a host
 - On a later cycle the planner can report the goal met. The suite must then pass before the schedule stops. A blocker, crash or failed check pauses writing. Inspect History before resuming. Two independent projects can run concurrently on one hub. Host tests run as the user. Use trusted repositories only. A clone is file isolation, not a security boundary.
 - To prepare a local source candidate, use `helmctl --db "$DB" loop candidate --id "$ID" --commit "$SHA" --out source.zip`. Use the full reviewed commit from History. Helm verifies the tip, retests it, exports a source ZIP and reports its SHA-256. No checkout, push, signing or deployment is performed on the primary branch.
 
+### Write a continuous goal on a second Mac
+
+In **Machines**, add a Mac and run its copied `helmctl node join` command on the writer. Both Macs need this version of Helm, Git and a signed-in Codex CLI. Keep the node running. The private Serve origin requires the same Tailscale owner identity as the reader and a separate machine pairing. The Python runner handles ordinary sessions only.
+
+In **Automations → Continuous → Writer**, choose a paired Mac or keep **This Mac**. Select the test suite on the hub. The CLI can list eligible Macs and assign one when creating a goal.
+
+```sh
+helmctl --db "$DB" loop writers
+helmctl --db "$DB" loop add --project "$PROJECT" --agent "$AGENT" \
+  --title "Recover dropped telemetry" --goal "Fix reconnects and verify delivery" \
+  --mode continuous --machine "$WRITER_ID" --hours 4 --suite swift
+```
+
+For unattended pairing, `node join` accepts `--code-file <path>` in place of `--code`. Keep that file private and remove it after pairing. Use `--config <file>` to store this pairing separately from the desktop client. To reconnect, repeat the command with the same hub and config and omit the code.
+
+- The hub sends a shallow Git pack containing the selected commit and its tracked tree. The worker has a temporary checkout. It needs no existing clone. Uncommitted edits and earlier history stay on the hub. Committed secrets travel with the tree. Use trusted repositories and devices. Submodule contents and external LFS objects are outside this transfer.
+- The worker returns a binary-capable diff and tree ID. The hub checks the base and reconstructed tree, runs the suite and an independent review on the candidate, then advances only the local goal branch. The first update checks the source HEAD atomically. Later updates check the previous goal tip.
+- Transfers support SHA-1 repositories, a 32 MiB compressed pack and a 2 MiB patch. A lost claim expires after 60 seconds without progress. Helm gives the same Mac up to two more claims with new IDs and discards late replies. An unclaimed request times out after two minutes. A failed run pauses the goal. Inspect History and resume after the writer reconnects. Helm never silently switches a pinned writer.
+
 ## Private artifacts
 
 **Review brief** creates a report from a project. Goal reports automatically get a stable link and section discussions. Questions and ordinary feedback get a document-only Codex reply under the original note. The service resumes unanswered notes after a restart. On a goal’s own report the latest six feedback notes also inform its next run.

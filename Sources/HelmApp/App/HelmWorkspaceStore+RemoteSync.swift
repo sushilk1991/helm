@@ -7,7 +7,7 @@ extension HelmWorkspaceStore {
     // MARK: - Unified Multi-Machine Sync (Single View Across All Macs)
 
     public var activeHubDisplayURL: String {
-        connectedRemoteHubURL ?? controlPlane.tailscaleHubBaseURL
+        connectedRemoteHubURL ?? HelmArtifact.origin ?? controlPlane.tailscaleHubBaseURL
     }
 
     public var selectedTargetMachineID: UUID? {

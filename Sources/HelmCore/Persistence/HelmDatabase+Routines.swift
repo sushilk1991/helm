@@ -88,6 +88,7 @@ extension HelmDatabase {
     func finishRoutine(_ run: RoutineRunRecord, pause: Bool, preserveDeadline: Date? = nil) throws {
         try inTransaction {
             guard var latest = try fetchRoutine(id: run.routineID) else { return }
+            try clearGoalPatches(projectID: run.projectID)
             try updateRoutineRun(run)
             latest.lastRunAt = run.startedAt
             latest.lastRunStatus = run.status

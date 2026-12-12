@@ -13,6 +13,35 @@ struct GoalCheckoutTests {
 
     private func read(_ url: URL) throws -> String { try String(contentsOf: url, encoding: .utf8) }
 
+    @Test("A partial patch or a changed source tip cannot advance the first goal revision")
+    func patchIntegrity() async throws {
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: source) }
+        try await git(["init", "-q", "-b", "main"], in: source)
+        let commit = ["-c", "user.email=test@example.org", "-c", "user.name=Test", "commit", "--no-gpg-sign", "--allow-empty", "-qm"]
+        try await git(commit + ["initial"], in: source)
+        let hub = try await GoalCheckout.open(source: source, routineID: UUID())
+        defer { hub.remove() }
+        let binary = Data([0, 1, 255, 2])
+        try binary.write(to: source.appendingPathComponent("asset"))
+        try await git(["add", "asset"], in: source)
+        let patchURL = hub.directory.appendingPathComponent("binary.patch")
+        try await git(["diff", "--cached", "--binary", "--output=" + patchURL.path], in: source)
+        let diff = try Data(contentsOf: patchURL)
+        let tree = try await git(["write-tree"], in: source)
+        await #expect(throws: ControlPlaneError.self) {
+            try await hub.apply(.init(base: hub.base, tree: "wrong", diff: diff, report: "passed"))
+        }
+        try await git(["reset", "--hard", hub.base], in: hub.clone)
+        _ = try await hub.apply(.init(base: hub.base, tree: tree, diff: diff, report: ""))
+        #expect(try Data(contentsOf: hub.clone.appendingPathComponent("asset")) == binary)
+        let candidate = try await hub.commit(message: "candidate")
+        try await git(commit + ["concurrent change"], in: source)
+        await #expect(throws: ControlPlaneError.self) { try await hub.integrate(candidate) }
+        #expect(try await git(["branch", "--list", "helm/goal-*"], in: source).isEmpty)
+    }
+
     @Test("A goal branch advances from committed bytes by compare-and-swap and leaves user work alone")
     func goalBranchAdvancesWithoutTouchingUserWork() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

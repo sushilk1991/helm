@@ -85,7 +85,12 @@ struct GoalCheckout: Sendable {
         _ = try await Self.git(["update-ref", handoff, commit], in: clone)
         _ = try await Self.git(["-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q", "--no-tags",
                                 "--no-write-fetch-head", "--no-recurse-submodules", clone.path, handoff], in: source)
-        _ = try await Self.git(["update-ref", "-m", "helm goal", branch, commit, expected], in: source)
+        if expected.isEmpty {
+            let transaction = "verify HEAD \(base)\ncreate \(branch) \(commit)\n"
+            try await Self.git(["update-ref", "-m", "helm goal", "--stdin"], in: source, input: Data(transaction.utf8))
+        } else {
+            try await Self.git(["update-ref", "-m", "helm goal", branch, commit, expected], in: source)
+        }
     }
 
     func remove() {
@@ -100,13 +105,13 @@ struct GoalCheckout: Sendable {
     /// Hooks never run: not the user's, not global ones, not any the writer installs in the clone.
     /// Returns nil for a non-zero exit when `allowFailure` is set.
     @discardableResult
-    static func git(_ args: [String], in root: URL, allowFailure: Bool) async throws -> String? {
+    static func git(_ args: [String], in root: URL, allowFailure: Bool, input: Data? = nil) async throws -> String? {
         var env = ProcessRunner.sanitizedEnvironment(extra: ["GIT_TERMINAL_PROMPT": "0"])
         env.removeValue(forKey: "GIT_DIR")
         env.removeValue(forKey: "GIT_WORK_TREE")
         let output = try await ProcessRunner.run(executableURL: URL(fileURLWithPath: "/usr/bin/git"),
             arguments: ["-c", "core.hooksPath=/dev/null"] + args, currentDirectoryURL: root,
-            environment: env, timeoutSeconds: 120)
+            environment: env, stdinData: input, timeoutSeconds: 120)
         guard output.exitCode == 0 else {
             if allowFailure { return nil }
             throw ControlPlaneError.invalidInput("git \(args.first ?? "") failed: "
@@ -115,8 +120,9 @@ struct GoalCheckout: Sendable {
         return output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func git(_ args: [String], in root: URL) async throws -> String {
-        try await git(args, in: root, allowFailure: false) ?? ""
+    @discardableResult
+    static func git(_ args: [String], in root: URL, input: Data? = nil) async throws -> String {
+        try await git(args, in: root, allowFailure: false, input: input) ?? ""
     }
 }
 

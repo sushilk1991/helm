@@ -182,7 +182,7 @@ public struct RoutineEditorSheet: View {
     /// Explains why Save is unavailable, beyond the obvious empty title or goal.
     private var blockingReason: String? {
         if isLockedOnRemote {
-            return "Goals run only on the hub Mac. Open Helm there to create or change this one."
+            return "Goals are managed on the hub Mac. Open Helm there to create or change this one."
         }
         guard isGoal else { return nil }
         if codexAgents.isEmpty {
@@ -214,6 +214,7 @@ public struct RoutineEditorSheet: View {
                     modeSection
                         .disabled(store.isConnectedAsRemoteNode && openedAsGoal)
                     Group {
+                        if mode == .continuous { machineSection }
                         textSection
                         if isGoal { repositorySection }
                         agentSection
@@ -241,6 +242,12 @@ public struct RoutineEditorSheet: View {
         .frame(width: 580, height: 660)
         .background(HelmSurface.canvas)
         .onAppear(perform: applySeed)
+        .task(id: mode) {
+            if mode == .continuous && !isLockedOnRemote && HelmArtifact.origin != nil {
+                do { try await store.controlPlane.reloadMachines() }
+                catch { saveError = error.localizedDescription }
+            }
+        }
         .onChange(of: mode) { _, newMode in
             if newMode == .continuous && (scheduleMode == .manual || scheduleMode == .webhook) {
                 scheduleMode = .daily
@@ -347,7 +354,7 @@ public struct RoutineEditorSheet: View {
             sectionLabel(isGoal ? "Codex agent" : "Agents")
             if isGoal {
                 if codexAgents.isEmpty {
-                    Text("Monitor and Improve need a Codex agent set to Automatic machine selection. Add one from the crew panel.")
+                    Text("Goals need a Codex agent set to Automatic machine selection. Add one from the crew panel.")
                         .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmSemantic.attention)
                         .fixedSize(horizontal: false, vertical: true)
@@ -359,7 +366,7 @@ public struct RoutineEditorSheet: View {
                     }
                     .labelsHidden()
                     .fixedSize()
-                    Text("Runs on this Mac.")
+                    Text(mode == .continuous ? "Plans and reviews on this Mac." : "Runs on this Mac.")
                         .font(HelmType.meta(textScale))
                         .foregroundStyle(HelmInk.muted)
                 }
@@ -480,15 +487,26 @@ public struct RoutineEditorSheet: View {
 
     private var machineSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            sectionLabel("Machine")
-            Picker("Machine", selection: $selectedMachineID) {
-                Text("Automatic").tag(Optional<UUID>.none)
-                ForEach(store.machines) { machine in
-                    Text("\(machine.name) (\(machine.osName))").tag(Optional(machine.id))
+            let remoteWriter = mode == .continuous
+            let choices = store.machines.filter { !remoteWriter || $0.supportsGoalPatches }
+            sectionLabel(remoteWriter ? "Writer" : "Machine")
+            Picker(remoteWriter ? "Writer" : "Machine", selection: $selectedMachineID) {
+                Text(remoteWriter ? "This Mac" : "Automatic").tag(Optional<UUID>.none)
+                if let id = selectedMachineID, !choices.contains(where: { $0.id == id }) {
+                    Text("Unavailable machine").tag(Optional(id))
+                }
+                ForEach(choices) { machine in
+                    Text(remoteWriter ? machine.name + (machine.status == .online ? "" : " · Offline")
+                         : "\(machine.name) (\(machine.osName))").tag(Optional(machine.id))
                 }
             }
             .labelsHidden()
             .fixedSize()
+            if remoteWriter {
+                Text(selectedMachineID == nil ? "The writer and reviewer run on this Mac." :
+                    "The writer receives the committed files. This Mac tests and reviews the returned patch.")
+                    .font(HelmType.meta(textScale)).foregroundStyle(HelmInk.secondary)
+            }
         }
     }
 
@@ -588,11 +606,11 @@ public struct RoutineEditorSheet: View {
             return
         }
         guard blockingReason == nil else { return }
-        // Goals: exactly one local Codex agent, no machine override, never a webhook.
+        // Only continuous goals can select an isolated remote writer.
         let agentIDs = isGoal
             ? (resolvedCodexAgentID.map { [$0] } ?? [])
             : agents.map(\.id).filter { selectedAgentIDs.contains($0) }
-        let machineID = isGoal ? nil : selectedMachineID
+        let machineID = !isGoal || mode == .continuous ? selectedMachineID : nil
         let repo = isGoal && !trimmedRepo.isEmpty ? trimmedRepo : nil
         let check = mode == .improve || mode == .continuous ? deliveryCheck : nil
         let schedule = resolvedSchedule

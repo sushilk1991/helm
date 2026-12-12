@@ -33,14 +33,14 @@ enum AgentAndNodeCLICommand {
         return CLIExecutionOutput(exitCode: 2, stdout: "", stderr: "{\"error\":\"Unsupported command\"}")
     }
 
-    // MARK: - `helmctl node join --hub <url> --code <CODE> [--name <Name>]`
+    // MARK: - `helmctl node join --hub <url> --code <CODE> [--name <Name>] [--config <file>]`
 
     private static func handleNode(_ args: [String]) async -> CLIExecutionOutput {
         guard let sub = args.first else {
             return CLIExecutionOutput(
                 exitCode: 2,
                 stdout: "",
-                stderr: "Usage: helmctl node join --hub http://<tailscale-host>:7420 --code <PAIR-CODE> [--name <Name>]"
+                stderr: "Usage: helmctl node join --hub http://<tailscale-host>:7420 --code <PAIR-CODE> [--name <Name>] [--config <file>]"
             )
         }
         guard sub == "join" else {
@@ -58,10 +58,12 @@ enum AgentAndNodeCLICommand {
         let client = HelmNodeClient()
         do {
             let cfg: HelmNodeClient.Config
-            if let code = flags["code"], !code.isEmpty {
+            let file = flags["config"].map { URL(fileURLWithPath: $0) }
+            let pairingCode = try flags["code-file"].map { try String(contentsOfFile: $0, encoding: .utf8) } ?? flags["code"]
+            if let code = pairingCode, !code.isEmpty {
                 cfg = try await client.pair(hubURL: hub, pairingCode: code, machineName: name)
-                try RemoteHubClient.saveConfig(cfg)
-            } else if let saved = RemoteHubClient.loadSavedConfig(),
+                try RemoteHubClient.saveConfig(cfg, to: file ?? RemoteHubClient.clientConfigURL)
+            } else if let saved = RemoteHubClient.loadSavedConfig(from: file),
                       saved.hubURL == hub.trimmingCharacters(in: CharacterSet(charactersIn: "/")) {
                 cfg = saved
             } else {

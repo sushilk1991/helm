@@ -36,7 +36,7 @@ public actor HelmNodeClient {
         let ts = await TailscaleDiscovery.discover()
         let harnesses = Self.detectLocalHarnesses()
         let telemetry = Self.runnerTelemetry(activeDispatches: 0)
-        let caps = telemetry.embedding(into: ["native", "macos", "git"])
+        let caps = telemetry.embedding(into: ["native", "macos", "git", GoalPatchJob.action])
         let body: [String: Any] = [
             "code": pairingCode.trimmingCharacters(in: .whitespacesAndNewlines),
             "name": machineName,
@@ -97,8 +97,28 @@ public actor HelmNodeClient {
             if let poll = await pollOnce(config: config),
                (poll["has_work"] as? Bool) == true,
                let dispatchID = poll["dispatch_id"] as? String,
-               let sessionToken = poll["session_token"] as? String,
                let payload = poll["payload"] as? [String: Any] {
+                if poll["action"] as? String == GoalPatchJob.action {
+                    await sendHeartbeat(config: config, activeTask: "Writing isolated goal patch")
+                    do {
+                        guard let agent = (poll["agent_id"] as? String).flatMap(UUID.init(uuidString:)) else {
+                            throw ControlPlaneError.invalidInput("Missing goal agent.")
+                        }
+                        let job = try JSONDecoder().decode(GoalPatchJob.self, from: JSONSerialization.data(withJSONObject: payload))
+                        let result = try await writePatch(job, agent: agent, config: config, dispatchID: dispatchID)
+                        let encoder = JSONEncoder()
+                        encoder.outputFormatting = .withoutEscapingSlashes
+                        let encoded = try encoder.encode(result)
+                        await sendComplete(config: config, dispatchID: dispatchID, ok: true,
+                            output: String(decoding: encoded, as: UTF8.self), files: [], sessionID: nil, retry: true)
+                    } catch {
+                        await sendComplete(config: config, dispatchID: dispatchID, ok: false,
+                            output: String(error.localizedDescription.prefix(1000)), files: [], sessionID: nil, retry: true)
+                    }
+                    await sendHeartbeat(config: config, activeTask: "")
+                    continue
+                }
+                guard let sessionToken = poll["session_token"] as? String else { continue }
                 let backendRaw = (payload["backend"] as? String) ?? ""
                 // Fail closed on an unparseable or not-installed provider:
                 // never default to claude or substitute another harness.
@@ -169,6 +189,25 @@ public actor HelmNodeClient {
         }
     }
 
+    private func writePatch(_ job: GoalPatchJob, agent: UUID, config: Config,
+                            dispatchID: String) async throws -> GoalPatchJob.Result {
+        try await withThrowingTaskGroup(of: GoalPatchJob.Result.self) { group in
+            group.addTask { try await job.write(agentID: agent) }
+            group.addTask {
+                while true {
+                    try await Task.sleep(for: .seconds(12))
+                    let status = await self.sendEvent(config: config, dispatchID: dispatchID, step: "Writing goal patch")
+                    if [401, 403, 404, 409].contains(status) {
+                        throw ControlPlaneError.invalidInput("Hub withdrew the patch request.")
+                    }
+                }
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw CancellationError() }
+            return result
+        }
+    }
+
     private func sendHeartbeat(config: Config, activeTask: String) async {
         guard let url = URL(string: "\(config.hubURL)/api/v1/machines/heartbeat") else { return }
         var req = URLRequest(url: url)
@@ -176,7 +215,7 @@ public actor HelmNodeClient {
         req.setValue("Bearer \(config.authToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let telemetry = Self.runnerTelemetry(activeDispatches: activeTask.isEmpty ? 0 : 1)
-        let caps = telemetry.embedding(into: ["native", "macos", "git"])
+        let caps = telemetry.embedding(into: ["native", "macos", "git", GoalPatchJob.action])
         let body: [String: Any] = [
             "os": "macOS",
             "harnesses": Self.detectLocalHarnesses(),
@@ -198,17 +237,21 @@ public actor HelmNodeClient {
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 
-    private func sendEvent(config: Config, dispatchID: String, step: String) async {
-        guard let url = URL(string: "\(config.hubURL)/api/v1/dispatches/\(dispatchID)/event") else { return }
+    @discardableResult
+    private func sendEvent(config: Config, dispatchID: String, step: String) async -> Int {
+        guard let url = URL(string: "\(config.hubURL)/api/v1/dispatches/\(dispatchID)/event") else { return 0 }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("Bearer \(config.authToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["step": step])
-        _ = try? await URLSession.shared.data(for: req)
+        req.timeoutInterval = 10
+        let response = try? await URLSession.shared.data(for: req)
+        return (response?.1 as? HTTPURLResponse)?.statusCode ?? 0
     }
 
-    private func sendComplete(config: Config, dispatchID: String, ok: Bool, output: String, files: [String], sessionID: String?) async {
+    private func sendComplete(config: Config, dispatchID: String, ok: Bool, output: String, files: [String],
+                              sessionID: String?, retry: Bool = false) async {
         guard let url = URL(string: "\(config.hubURL)/api/v1/dispatches/\(dispatchID)/complete") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -222,8 +265,17 @@ public actor HelmNodeClient {
         if let sessionID, !sessionID.isEmpty {
             payload["session_id"] = sessionID
         }
-        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        _ = try? await URLSession.shared.data(for: req)
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
+        if retry { req.timeoutInterval = 8 }
+        for attempt in 0..<(retry ? 4 : 1) {
+            if attempt > 0 { try? await Task.sleep(for: .seconds(1 << (attempt - 1))) }
+            guard !Task.isCancelled else { return }
+            let response = try? await URLSession.shared.data(for: req)
+            let status = (response?.1 as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 200 || status == 409 { return }
+            if [400, 401, 403, 404].contains(status) { break }
+        }
+        lastStatusMessage = "Could not deliver dispatch result to hub."
     }
 
     /// Resolve exactly `<workingDirectory>/<projectFolderName>` on this Mac.

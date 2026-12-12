@@ -264,6 +264,27 @@ public actor HelmHubServer {
             return await handleClientSyncRoute(req, path: pathOnly)
         }
 
+        if let response = await workerRoute(req, pathOnly: pathOnly) { return response }
+
+        // 3. Scoped Agent Orchestration Endpoints (NEVER allows hold approvals or trust changes)
+        if pathOnly.hasPrefix("/api/v1/agent/") {
+            return await handleAgentEndpoint(req, path: pathOnly)
+        }
+
+        // 4. Webhook / Bot Triggers
+        if req.method == "POST", pathOnly.hasPrefix("/api/v1/hooks/") {
+            let idPart = String(pathOnly.dropFirst("/api/v1/hooks/".count))
+            if let routineID = UUID(uuidString: idPart) {
+                return await handleWebhookTrigger(req, routineID: routineID)
+            }
+        }
+
+        return .json(404, ["error": "Not found: \(pathOnly)"])
+    }
+
+    // MARK: - Machine Handlers
+
+    func workerRoute(_ req: HTTPRequest, pathOnly: String) async -> HTTPResponse? {
         // 1. Machine pairing (short pairing code from Helm UI)
         if req.method == "POST", pathOnly == "/api/v1/machines/pair" {
             return await handleMachinePair(req)
@@ -289,23 +310,8 @@ public actor HelmHubServer {
             }
         }
 
-        // 3. Scoped Agent Orchestration Endpoints (NEVER allows hold approvals or trust changes)
-        if pathOnly.hasPrefix("/api/v1/agent/") {
-            return await handleAgentEndpoint(req, path: pathOnly)
-        }
-
-        // 4. Webhook / Bot Triggers
-        if req.method == "POST", pathOnly.hasPrefix("/api/v1/hooks/") {
-            let idPart = String(pathOnly.dropFirst("/api/v1/hooks/".count))
-            if let routineID = UUID(uuidString: idPart) {
-                return await handleWebhookTrigger(req, routineID: routineID)
-            }
-        }
-
-        return .json(404, ["error": "Not found: \(pathOnly)"])
+        return nil
     }
-
-    // MARK: - Machine Handlers
 
     func handleMachinePair(_ req: HTTPRequest) async -> HTTPResponse {
         guard let body = req.jsonObject,
@@ -394,6 +400,11 @@ public actor HelmHubServer {
         do {
             if let item = try await database.claimNextPendingDispatch(machineID: machine.id) {
                 let payloadObj = (try? JSONSerialization.jsonObject(with: Data(item.payloadJSON.utf8)) as? [String: Any]) ?? [:]
+                if item.action == GoalPatchJob.action {
+                    // An isolated writer gets no hub agent privileges.
+                    return .json(200, ["has_work": true, "dispatch_id": item.dispatchID.uuidString,
+                        "agent_id": item.agentID.uuidString, "action": item.action, "payload": payloadObj])
+                }
                 let agentName = (payloadObj["agent_name"] as? String) ?? "Agent"
                 let grant = await tokenRegistry.issue(
                     projectID: item.projectID,
@@ -434,7 +445,9 @@ public actor HelmHubServer {
         }
         let step = (req.jsonObject?["step"] as? String) ?? "Working…"
         try? await database.touchDispatchActivity(dispatchID: dispatchID)
-        await delegate?.onLiveDispatchEvent(dispatchID, machine.name, step)
+        if existing.action != GoalPatchJob.action {
+            await delegate?.onLiveDispatchEvent(dispatchID, machine.name, step)
+        }
         return .json(200, ["ok": true])
     }
 
@@ -460,6 +473,13 @@ public actor HelmHubServer {
         }
         guard existing.status == .pending || existing.status == .dispatched else {
             return .json(409, ["ok": false, "fenced": true, "error": "Stale dispatch_id rejected."])
+        }
+        if existing.action == GoalPatchJob.action {
+            do {
+                let accepted = try await database.returnGoalPatch(id: dispatchID, machineID: machine.id, ok: ok,
+                    payload: ok ? output : String(output.prefix(1000)))
+                return accepted ? .json(200, ["accepted": true]) : .json(409, ["fenced": true])
+            } catch { return .json(503, ["error": "Could not store the patch. Retry delivery."]) }
         }
         await delegate?.onDispatchCompleted(dispatchID, ok, output, files)
         let accepted = (try? await database.completeDispatchFenced(

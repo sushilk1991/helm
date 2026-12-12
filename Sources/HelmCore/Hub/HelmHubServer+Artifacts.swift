@@ -16,10 +16,8 @@ extension HelmHubServer {
             if req.method == "GET", path == "/api/library" {
                 return .jsonData(200, try encoder.encode(await database.documentLibrary()))
             }
-            // The native client still needs an explicit phone pairing, even on the owner's tailnet.
-            if path == "/api/v1/machines/pair", req.method == "POST", req.jsonObject?["os"] as? String == "iOS" {
-                return await handleMachinePair(req)
-            }
+            // The owner's tailnet identity is additional to worker and phone pairing.
+            if let response = await workerRoute(req, pathOnly: path) { return response }
             if path.hasPrefix("/api/v1/client/") {
                 guard let client = await authenticatePairedClient(req), client.osName == "iOS" else {
                     return .json(401, ["error": "Pair this phone again."])

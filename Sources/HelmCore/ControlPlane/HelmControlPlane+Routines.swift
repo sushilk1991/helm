@@ -18,7 +18,7 @@ extension HelmControlPlane {
             routine.webSearch = nil
             return routine
         }
-        guard routine.triggerKind != .webhook, routine.targetMachineID == nil,
+        guard routine.triggerKind != .webhook, routine.targetMachineID == nil || routine.mode == .continuous,
               routine.targetAgentIDs.count == 1,
               let agent = agents.first(where: { $0.id == routine.targetAgentIDs.first }),
               agent.backend == .codexCLI, agent.preferredMachineID == nil else {
@@ -36,6 +36,9 @@ extension HelmControlPlane {
         if routine.mode == .monitor { routine.deliveryCheck = nil }
         if routine.mode == .improve || routine.mode == .continuous { routine.webSearch = nil }
         if routine.mode == .continuous {
+            if routine.isEnabled, let target = routine.targetMachineID, try await database.fetchMachine(id: target)?.supportsGoalPatches != true {
+                throw ControlPlaneError.invalidInput("Select a paired Mac running the current Helm node with Codex.")
+            }
             guard routine.triggerKind == .schedule, routine.deliveryCheck != nil else {
                 throw ControlPlaneError.invalidInput("A continuous goal needs a schedule and a host test suite.")
             }
@@ -255,7 +258,7 @@ extension HelmControlPlane {
             guard let check = routine.deliveryCheck else {
                 throw ControlPlaneError.invalidInput("A continuous goal needs a host test suite.")
             }
-            return try await advance(checkout, brief: brief, check: check, agent: agent, project: project)
+            return try await advance(checkout, brief: brief, check: check, agent: agent, project: project, machineID: routine.targetMachineID)
         }
         let deliveryID = try await database.enqueueDelivery(projectID: project.id, agentID: id, items: [brief], check: routine.deliveryCheck)
         try await startProject(projectID: project.id)
@@ -278,14 +281,27 @@ extension HelmControlPlane {
     /// tested in a clean checkout and swapped onto the goal branch. Every attempt stays in
     /// the clone; nothing here falls back to the project checkout or its task queue.
     private func advance(_ checkout: GoalCheckout, brief: String, check: DeliveryCheck,
-                         agent: AgentProfile, project: Project) async throws -> (status: String, summary: String) {
+                         agent: AgentProfile, project: Project, machineID: UUID?) async throws -> (status: String, summary: String) {
         let timeout = project.budgetPolicy.stepTimeoutSeconds
         var feedback = ""
         for attempt in 0..<3 {
             let instructions = brief + (feedback.isEmpty ? "" : "\n\nThe previous attempt was rejected:\n" + feedback)
-            let writer = try await DeliveryAttempt.write(agent: agent, instructions: instructions,
-                in: checkout.clone, timeout: timeout, onProgress: nil)
+            let writer: NativeHarnessResult
+            var expectedTree: String?
+            var writerName = "This Mac"
+            if let machineID {
+                // A retry must apply to the original base, never to a rejected attempt.
+                if attempt > 0 { try await GoalCheckout.git(["reset", "--hard", checkout.base], in: checkout.clone) }
+                (writer, expectedTree, writerName) = try await checkout.remoteWrite(machineID: machineID, database: database,
+                    agent: agent, instructions: instructions, timeout: timeout)
+            } else {
+                writer = try await DeliveryAttempt.write(agentID: agent.id, model: agent.modelOverride,
+                    instructions: instructions, in: checkout.clone, timeout: timeout, onProgress: nil)
+            }
             let commit = try await checkout.commit(message: "Helm goal: " + String(brief.prefix(60)))
+            if let expectedTree, try await GoalCheckout.git(["rev-parse", commit + "^{tree}"], in: checkout.clone) != expectedTree {
+                throw ControlPlaneError.invalidInput("Candidate changed before verification.")
+            }
             let clean = try await checkout.cleanCheckout(commit)
             let outcome = try await DeliveryAttempt.verify(agent: agent, projectID: project.id,
                 instructions: instructions, check: check, writer: writer, in: clean, base: checkout.base,
@@ -309,7 +325,7 @@ extension HelmControlPlane {
                 let name = checkout.branch.replacingOccurrences(of: "refs/heads/", with: "")
                 return ("advanced", """
                     Advanced \(name) · commit \(commit) · base \(checkout.base)
-                    Tested in a clean checkout. Local branch only.
+                    Written on \(writerName). Verified on the hub in a clean checkout. Local branch only.
                     \(String(delta.prefix(500)))
 
                     \(String(evidence.prefix(3000)))

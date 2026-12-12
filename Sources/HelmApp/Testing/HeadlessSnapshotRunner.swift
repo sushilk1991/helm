@@ -191,6 +191,15 @@ public enum HeadlessSnapshotRunner {
                     to: snapshotDirectory.appendingPathComponent("helm_dark_goal_editor\(suffix).png"))
             }
 
+            if let mac = routinesStore.machines.first(where: { $0.supportsGoalPatches }) {
+                let seed = RoutineEditorSeed(title: "Recover dropped telemetry",
+                    prompt: "Fix reconnects and verify delivery.", targetAgentIDs: [agentCoderID], targetMachineID: mac.id,
+                    schedule: .intervalHours(4), mode: .continuous, deliveryCheck: .swift)
+                let editor = RoutineEditorSheet(store: routinesStore, projectID: proj1ID, seed: seed)
+                try renderOffscreenPNG(rootView: editor, size: CGSize(width: 580, height: 660), isDark: true,
+                    to: snapshotDirectory.appendingPathComponent("helm_remote_writer\(suffix).png"))
+            }
+
             let exceptionDrawerStore = try await buildSeededStore(withException: true, reduceMotion: reduceMotion)
             let stallAlert = ExceptionAlert(
                 id: UUID(uuidString: "00000000-0000-0000-0000-000000000502")!,
@@ -786,7 +795,7 @@ public enum HeadlessSnapshotRunner {
             tailscaleIP: "100.64.0.11",
             role: .remote,
             status: .online,
-            capabilities: mbpTelemetry.embedding(into: []),
+            capabilities: mbpTelemetry.embedding(into: ["goal-patch-v1"]),
             harnesses: ["claude", "codex", "pi", "agy"],
             lastSeenAt: fixedEpoch
         )

@@ -153,16 +153,16 @@ struct DeliveryReview: Decodable {
 /// One writer pass and its independent verification. The manual checklist and continuous goals
 /// share these steps; only the checkout they run in differs.
 enum DeliveryAttempt {
-    static func write(agent: AgentProfile, instructions: String, in root: URL, timeout: TimeInterval,
+    static func write(agentID: UUID, model: String?, instructions: String, in root: URL, timeout: TimeInterval,
                       onProgress: (@Sendable () -> Void)?) async throws -> NativeHarnessResult {
         try await verifyCheckout(root)
         try Task.checkCancellation()
         let result = try await NativeHarnessRunner.run(
-            backend: .codexCLI, model: agent.modelOverride, prompt: instructions,
+            backend: .codexCLI, model: model, prompt: instructions,
             systemPrompt: """
             Implement the requested item in this working tree. Preserve existing work. Run relevant tests and report
             exact commands and outcomes, including any failures. Do not delegate, commit, push, publish or deploy.
-            """, workingDirectory: root, resumedSessionID: nil, agentID: agent.id, extraEnv: [:],
+            """, workingDirectory: root, resumedSessionID: nil, agentID: agentID, extraEnv: [:],
             timeoutSeconds: timeout, idleTimeoutSeconds: min(300, timeout), onLiveStep: { _ in onProgress?() })
         try Task.checkCancellation()
         return result
@@ -226,7 +226,7 @@ extension AgentWorkerRunner {
             guard active.count == 1, active.first?.id == task.id else {
                 return .deliveryHold("The checkout is busy. Retry when other work stops.")
             }
-            let result = try await DeliveryAttempt.write(agent: agent, instructions: task.instructions,
+            let result = try await DeliveryAttempt.write(agentID: agent.id, model: agent.modelOverride, instructions: task.instructions,
                 in: root, timeout: timeout, onProgress: onProgress)
             guard try await database.fetchTask(id: task.id)?.status == .running else {
                 return .deliveryHold("The task is no longer active.")

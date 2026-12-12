@@ -361,6 +361,28 @@ struct HubAuthorizationTests {
 
     // MARK: - Dispatch ownership
 
+    @Test("A lost patch claim is reissued with a fresh ID, and only one matching reply can win")
+    func patchRedelivery() async throws {
+        let f = try await makeFixture()
+        let job = DispatchOutboxItem(projectID: f.project.id, agentID: f.agent.id, machineID: f.paired.id,
+                                     action: GoalPatchJob.action, payloadJSON: "{}")
+        try await f.db.enqueueDispatch(job)
+        let first = try #require(try await f.db.claimNextPendingDispatch(machineID: f.paired.id))
+        _ = try await f.db.goalPatchResult(job.id, now: first.updatedAt.addingTimeInterval(61))
+        let second = try #require(try await f.db.claimNextPendingDispatch(machineID: f.paired.id))
+        #expect(first.dispatchID != second.dispatchID && second.attempt == 2)
+        func completion(_ id: UUID, from machine: MachineNode) throws -> HelmHubServer.HTTPRequest {
+            try request("POST", "/api/v1/dispatches/\(id.uuidString)/complete",
+                        token: machine.authToken, json: ["ok": false, "output": "Stopped"])
+        }
+        #expect(await f.server.route(try completion(first.dispatchID, from: f.paired)).statusCode == 409)
+        #expect(await f.server.route(try completion(second.dispatchID, from: f.otherPaired)).statusCode == 403)
+        let final = try completion(second.dispatchID, from: f.paired)
+        #expect(await f.server.route(final).statusCode == 200)
+        #expect(await f.server.route(final).statusCode == 409)
+        #expect(await f.log.calls.isEmpty)
+    }
+
     private func enqueueDispatched(_ f: Fixture, machineID: UUID) async throws -> UUID {
         let item = DispatchOutboxItem(
             projectID: f.project.id,

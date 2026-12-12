@@ -250,9 +250,10 @@ extension HelmControlPlane {
 
     /// Same-software `helmctl` connect command for another Mac with Helm installed.
     public func macCLIConnectCommand(for machine: MachineNode) -> String {
-        let hub = tailscaleHubBaseURL
-        let safeName = machine.name.replacingOccurrences(of: "\"", with: "")
-        return "helmctl node join --hub \(hub) --code \(machine.pairingCode) --name \"\(safeName)\""
+        let hub = HelmArtifact.origin ?? tailscaleHubBaseURL
+        let safeName = machine.name.replacingOccurrences(of: "'", with: "'\\''")
+        let config = HelmArtifact.origin == nil ? "" : " --config \"$HOME/.helm-goal-writer.json\""
+        return "helmctl node join --hub \(hub) --code \(machine.pairingCode) --name '\(safeName)'\(config)"
     }
 
     public func webhookURL(for routine: ProjectRoutine) -> String {

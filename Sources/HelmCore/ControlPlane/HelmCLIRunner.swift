@@ -195,7 +195,7 @@ public enum HelmCLIRunner {
 
     @MainActor
     private static func handleLoop(args: [String], dbPath: String) async throws -> CLIExecutionOutput {
-        guard let sub = args.first else { throw ControlPlaneError.invalidInput("Choose add, list, run, tick, history, pause or resume.") }
+        guard let sub = args.first else { throw ControlPlaneError.invalidInput("Choose add, writers, list, run, tick, history, pause or resume.") }
         let flags = try parseFlags(Array(args.dropFirst()))
         let cp = try HelmControlPlane(databasePath: dbPath)
         func id(_ name: String) throws -> UUID {
@@ -222,6 +222,10 @@ public enum HelmCLIRunner {
             var loop = ProjectRoutine(projectID: try id("project"), title: try requireFlag("title", in: flags),
                 prompt: try requireFlag("goal", in: flags), targetAgentIDs: [try id("agent")], schedule: schedule)
             loop.mode = mode
+            if flags.values["machine"] != nil {
+                guard mode == .continuous else { throw ControlPlaneError.invalidInput("Remote writers require continuous mode.") }
+                loop.targetMachineID = try id("machine")
+            }
             loop.githubRepo = flags.values["github"]
             if flags.booleans.contains("web-search") {
                 guard mode == .monitor else { throw ControlPlaneError.invalidInput("Web search is for monitors only.") }
@@ -235,6 +239,11 @@ public enum HelmCLIRunner {
                 loop.deliveryCheck = suite
             }
             return try output(try await cp.createRoutine(loop))
+        case "writers":
+            try await cp.reloadMachines()
+            return try output(try await cp.database.listMachines().filter(\.supportsGoalPatches).map {
+                ["id": $0.id.uuidString, "name": $0.name, "status": $0.status.rawValue]
+            })
         case "list":
             var loops: [ProjectRoutine] = []
             for project in try await cp.listProjects() {
@@ -819,10 +828,10 @@ public enum HelmCLIRunner {
     private static func usageText() -> String {
         """
         Usage:
-          helmctl loop add --project <uuid> --agent <uuid> --title <str> --goal <str> --mode monitor|improve|continuous [--hours <N>] [--github owner/repo] [--web-search] [--suite swift|python|npm] [--db <path>]
+          helmctl loop add --project <uuid> --agent <uuid> --title <str> --goal <str> --mode monitor|improve|continuous [--hours <N>] [--github owner/repo] [--web-search] [--suite swift|python|npm] [--machine <writer-uuid>] [--db <path>]
           helmctl loop candidate --id <uuid> --commit <full-sha> --out <source.zip>
           helmctl artifact serve | list | show --id <uuid> | publish --file <markdown-or-json> [--id <uuid>] [--monitor <uuid>]
-          helmctl loop list | tick [--monitors-only] | run|pause|resume|history --id <uuid> [--db <path>]
+          helmctl loop writers | list | tick [--monitors-only] | run|pause|resume|history --id <uuid> [--db <path>]
           helmctl project create --name <str> --goal <str> --workspace <dir> [--trust-policy sandboxed|standardWorkspace|trustedFullAccess] [--db <path>]
           helmctl project list [--db <path>]
           helmctl project show --id <uuid> [--db <path>]

@@ -13,14 +13,14 @@ public enum RemoteHubClient {
         URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".helm-runner.json")
     }
 
-    public static func saveConfig(_ config: HelmNodeClient.Config) throws {
-        let temp = clientConfigURL.deletingLastPathComponent().appendingPathComponent(".helm-\(UUID()).tmp")
+    public static func saveConfig(_ config: HelmNodeClient.Config, to destination: URL = clientConfigURL) throws {
+        let temp = destination.deletingLastPathComponent().appendingPathComponent(".helm-\(UUID()).tmp")
         let data = try JSONEncoder().encode(config)
         guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
             throw ControlPlaneError.invalidInput("Could not save this pairing.")
         }
         defer { try? FileManager.default.removeItem(at: temp) }
-        guard rename(temp.path, clientConfigURL.path) == 0 else {
+        guard rename(temp.path, destination.path) == 0 else {
             throw ControlPlaneError.invalidInput("Could not replace the saved pairing.")
         }
     }
@@ -31,13 +31,13 @@ public enum RemoteHubClient {
 
     /// Loads saved Hub connection from `~/.helm-client.json`, or seamlessly imports an existing
     /// `~/.helm-runner.json` pairing so a second Mac syncs on launch with zero re-pairing.
-    public static func loadSavedConfig() -> HelmNodeClient.Config? {
-        if let data = try? Data(contentsOf: clientConfigURL),
+    public static func loadSavedConfig(from file: URL? = nil) -> HelmNodeClient.Config? {
+        if let data = try? Data(contentsOf: file ?? clientConfigURL),
            let cfg = try? JSONDecoder().decode(HelmNodeClient.Config.self, from: data),
            !cfg.hubURL.isEmpty, !cfg.authToken.isEmpty {
             return cfg
         }
-        if let data = try? Data(contentsOf: legacyRunnerConfigURL),
+        if file == nil, let data = try? Data(contentsOf: legacyRunnerConfigURL),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let hub = obj["hub"] as? String,
            let token = obj["auth_token"] as? String,

@@ -74,11 +74,15 @@ public actor HelmHubServer {
     private var listener: NWListener?
     private var artifactLogin: String?
     var pendingAnswers: Set<UUID> = []
+    var answering = false
+    var runReview: (@Sendable (RoutineClaim, HelmArtifact.Message) async throws -> Void)?
 
     // Only the dedicated local reverse proxy may supply the Tailscale identity.
     // The regular hub listener never accepts these headers for authorization.
-    func startArtifactProxy(login: String, port: UInt16) throws {
+    func startArtifactProxy(login: String, port: UInt16,
+                            runReview: @escaping @Sendable (RoutineClaim, HelmArtifact.Message) async throws -> Void) throws {
         guard !isRunning, !login.isEmpty, port > 0 else { throw ControlPlaneError.invalidInput("Invalid artifact listener.") }
+        self.runReview = runReview
         artifactLogin = login
         try startListener(on: port)
     }

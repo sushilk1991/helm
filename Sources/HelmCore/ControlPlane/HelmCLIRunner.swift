@@ -159,7 +159,9 @@ public enum HelmCLIRunner {
             let draft = source.pathExtension.lowercased() == "md"
                 ? HelmArtifact.Draft.markdown(String(decoding: data, as: UTF8.self))
                 : try HelmJSON.makeDecoder().decode(HelmArtifact.Draft.self, from: data)
-            let doc = try await db.publishDocument(draft, id: id ?? UUID())
+            let monitor = flags.values["monitor"].flatMap(UUID.init(uuidString:))
+            guard flags.values["monitor"] == nil || monitor != nil else { throw ControlPlaneError.invalidInput("Invalid monitor ID.") }
+            let doc = try await db.publishDocument(draft, id: id ?? UUID(), monitorID: monitor)
             return try output(["id": doc.id, "version": String(doc.version), "url": (HelmArtifact.origin ?? "") + "/a/" + doc.id])
         case "serve":
             guard let origin = HelmArtifact.origin, let port = UInt16(flags.values["port"] ?? "17428") else {
@@ -174,9 +176,13 @@ public enum HelmCLIRunner {
             }
             let server = cp.hubServer
             await server.setDelegate(cp.makeHubDelegate())
-            try await server.startArtifactProxy(login: login, port: port)
+            try await db.recoverInterruptedRoutines()
+            try await server.startArtifactProxy(login: login, port: port) { [weak cp] claim, note in
+                guard let cp else { throw ControlPlaneError.invalidInput("Hub unavailable.") }
+                _ = try await cp.runClaim(claim, feedback: note)
+            }
             try await Task.sleep(for: .seconds(1))
-            if await server.isRunning { try await server.resumeQuestions() }
+            if await server.isRunning { try await server.resumeDiscussion() }
             while await server.isRunning {
                 try await Task.sleep(for: .seconds(5))
                 withExtendedLifetime(cp) {}
@@ -815,7 +821,7 @@ public enum HelmCLIRunner {
         Usage:
           helmctl loop add --project <uuid> --agent <uuid> --title <str> --goal <str> --mode monitor|improve|continuous [--hours <N>] [--github owner/repo] [--web-search] [--suite swift|python|npm] [--db <path>]
           helmctl loop candidate --id <uuid> --commit <full-sha> --out <source.zip>
-          helmctl artifact serve | list | show --id <uuid> | publish --file <markdown-or-json> [--id <uuid>]
+          helmctl artifact serve | list | show --id <uuid> | publish --file <markdown-or-json> [--id <uuid>] [--monitor <uuid>]
           helmctl loop list | tick [--monitors-only] | run|pause|resume|history --id <uuid> [--db <path>]
           helmctl project create --name <str> --goal <str> --workspace <dir> [--trust-policy sandboxed|standardWorkspace|trustedFullAccess] [--db <path>]
           helmctl project list [--db <path>]

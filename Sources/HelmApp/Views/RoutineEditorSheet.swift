@@ -102,7 +102,8 @@ public struct RoutineEditorSheet: View {
     @State private var title: String = ""
     @State private var prompt: String = ""
     @State private var mode: RoutineMode = .chat
-    @State private var openedAsGoal = false
+    @State private var editBase: ProjectRoutine?
+    private var openedAsGoal: Bool { editBase.map { $0.mode != .chat } ?? false }
     @State private var selectedAgentIDs: Set<UUID> = []
     @State private var codexAgentID: UUID?
     @State private var selectedMachineID: UUID? = nil
@@ -560,7 +561,7 @@ public struct RoutineEditorSheet: View {
         title = source.title
         prompt = source.prompt
         mode = source.mode
-        openedAsGoal = source.mode != .chat && source.existingRoutineID != nil
+        editBase = existing
         selectedAgentIDs = Set(source.targetAgentIDs)
         codexAgentID = source.targetAgentIDs.first
         selectedMachineID = source.targetMachineID
@@ -601,8 +602,10 @@ public struct RoutineEditorSheet: View {
         saveError = nil
         Task {
             do {
-                if let existingID = seed.existingRoutineID,
-                   var existing = (store.routinesByProject[projectID] ?? store.controlPlane.routinesByProject[projectID] ?? []).first(where: { $0.id == existingID }) {
+                if seed.existingRoutineID != nil {
+                    guard var existing = editBase else {
+                        throw ControlPlaneError.invalidInput("This automation is no longer available. Reopen the list.")
+                    }
                     existing.title = trimmedTitle
                     existing.prompt = trimmedPrompt
                     existing.targetAgentIDs = agentIDs

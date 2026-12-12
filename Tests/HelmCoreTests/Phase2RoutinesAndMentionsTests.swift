@@ -267,4 +267,56 @@ struct Phase2RoutinesAndMentionsTests {
         #expect(try await db.document(id)?.messages.map(\.version) == [1])
         #expect(try await db.document(id, version: 1)?.sections.first?.body == "Two checks passed")
     }
+
+    @Test("An old comment can start one monitor review and follows the actual receipt across revisions")
+    func reviewFromFeedback() async throws {
+        let db = try HelmDatabase(path: ":memory:")
+        let project = Project(name: "Review", goal: "Watch", workspaceRoot: FileManager.default.temporaryDirectory)
+        try await db.insertProject(project)
+        var monitor = ProjectRoutine(projectID: project.id, title: "Check", prompt: "Read CI")
+        monitor.mode = .monitor
+        try await db.insertRoutine(monitor)
+        let id = UUID()
+        let draft = HelmArtifact.Draft.markdown("# Overview\n## Status\nReview")
+        _ = try await db.publishDocument(draft, id: id)
+        let note = HelmArtifact.Message(section: "status", kind: "feedback", text: "Continue", version: 1)
+        let saved = try await db.appendMessage(note, to: id)
+        #expect(saved.unanswered.map(\.id) == [note.id])
+        await #expect(throws: ControlPlaneError.self) {
+            try await db.claimArtifactReview(id, version: 1, note: nil, existingID: note.id)
+        }
+        _ = try await db.publishDocument(draft, id: id, monitorID: monitor.id)
+        let (claim, input, pending) = try await db.claimArtifactReview(id, version: 2, note: nil, existingID: note.id)
+        #expect(input.text == "Continue" && pending.messages.last?.runStatus == "running")
+        #expect(pending.unanswered.isEmpty)
+        var run = claim.1
+        run.status = "completed"
+        run.summary = "No workflow runs."
+        try await db.finishRoutine(run, pause: false, preserveDeadline: claim.0.nextRunAt)
+        let reply = try #require(try await db.document(id)?.messages.last)
+        #expect(reply.replyTo == note.id && reply.version == 1 && reply.text == run.summary)
+        await #expect(throws: ControlPlaneError.self) {
+            try await db.claimArtifactReview(id, version: 2, note: nil, existingID: note.id)
+        }
+        #expect(try await db.listRoutineRuns(routineID: monitor.id).count == 1)
+        #expect(try await !db.hasRunningRoutine(projectID: project.id))
+    }
+
+    @MainActor @Test("Saving an old edit cannot restart a paused continuous goal")
+    func staleGoalEdit() async throws {
+        let (cp, project, _, _, _, ws) = try await makeChatFixture()
+        defer { try? FileManager.default.removeItem(at: ws) }
+        let writer = try await cp.addAgent(projectID: project.id, name: "Writer", role: .coder, goal: "Edit", backend: .codexCLI)
+        var goal = ProjectRoutine(projectID: project.id, title: "Fix", prompt: "Fix tests", targetAgentIDs: [writer.id])
+        goal.mode = .continuous
+        goal.deliveryCheck = .swift
+        var stale = try await cp.createRoutine(goal)
+        var paused = stale
+        paused.isEnabled = false
+        try await cp.updateRoutine(paused)
+        stale.title = "Renamed"
+        await #expect(throws: ControlPlaneError.self) { try await cp.updateRoutine(stale) }
+        let saved = try #require(try await cp.database.fetchRoutine(id: goal.id))
+        #expect(!saved.isEnabled && saved.nextRunAt == nil && saved.title == "Fix")
+    }
 }

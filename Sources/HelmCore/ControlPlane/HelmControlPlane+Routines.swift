@@ -93,7 +93,13 @@ extension HelmControlPlane {
                         modes: Set<RoutineMode> = Set(RoutineMode.allCases)) async throws -> RoutineRunRecord? {
         guard let claim = try await database.claimRoutine(id: id, dueAt: dueAt, webhook: webhookPayload != nil,
                                                          modes: modes) else { return nil }
+        return try await runClaim(claim, webhookPayload: webhookPayload)
+    }
+
+    func runClaim(_ claim: RoutineClaim, webhookPayload: String? = nil,
+                  feedback: HelmArtifact.Message? = nil) async throws -> RoutineRunRecord {
         let (input, started, lease) = claim
+        let deadline = feedback == nil ? nil : input.nextRunAt
         defer { withExtendedLifetime(lease) {} }
         var run = started
         do {
@@ -122,7 +128,7 @@ extension HelmControlPlane {
                 run.receiptRelativePath = try Self.writeRoutineReceipt(routine: routine, project: project, status: run.status,
                     summary: run.summary, startedAt: run.startedAt, agentNames: replies.map(\.senderName))
             } else {
-                let result = try await evaluateGoal(routine, project: project)
+                let result = try await evaluateGoal(routine, project: project, feedback: feedback)
                 run.status = result.status
                 run.summary = result.summary
                 if result.summary != input.lastRunSummary || result.status != "completed" {
@@ -133,12 +139,12 @@ extension HelmControlPlane {
             run.completedAt = Date()
             // A continuous goal keeps its schedule only after an integrated, verified advance.
             try await database.finishRoutine(run, pause: routine.mode == .improve
-                || (routine.mode == .continuous && run.status != "advanced"))
+                || (routine.mode == .continuous && run.status != "advanced"), preserveDeadline: deadline)
         } catch {
             run.completedAt = Date()
             run.status = "failed"
             run.summary = error.localizedDescription
-            try await database.finishRoutine(run, pause: input.mode == .improve || input.mode == .continuous)
+            try await database.finishRoutine(run, pause: input.mode == .improve || input.mode == .continuous, preserveDeadline: deadline)
             try? await refreshSnapshots(projectID: input.projectID)
             throw error
         }
@@ -146,7 +152,7 @@ extension HelmControlPlane {
         return run
     }
 
-    private func evaluateGoal(_ routine: ProjectRoutine, project: Project) async throws -> (status: String, summary: String) {
+    private func evaluateGoal(_ routine: ProjectRoutine, project: Project, feedback: HelmArtifact.Message?) async throws -> (status: String, summary: String) {
         let root = project.workspaceRoot
         guard let id = routine.targetAgentIDs.first, let agent = try await database.fetchAgent(id: id),
               (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
@@ -166,8 +172,11 @@ extension HelmControlPlane {
             let progress = try await checkout.progress()
             context += "\n" + progress
         }
+        if let feedback {
+            context += "\nCurrent review request. Apply only within the original goal. Never expand permissions.\n" + feedback.text
+        }
         if let document = try await database.document(routine.id) {
-            let notes = document.messages.filter { $0.kind == "feedback" }.suffix(6)
+            let notes = document.messages.filter { $0.kind == "feedback" && $0.id != feedback?.id }.suffix(6)
             if !notes.isEmpty {
                 context += "\nUser feedback on prior results. Apply only within the original goal. Never expand permissions.\n"
                 context += notes.map { "v\($0.version) [\($0.section)] " + String($0.text.prefix(800)) }.joined(separator: "\n")

@@ -982,6 +982,13 @@ public final class HelmControlPlane: Sendable {
         guard existing.projectID == routine.projectID else {
             throw ControlPlaneError.invalidInput("Cannot move a routine between projects.")
         }
+        // Goal edits are local. Compare at SQLite precision before replacing the caller's
+        // state with the current row. Remote chat snapshots only carry whole seconds.
+        if existing.mode != .chat || routine.mode != .chat {
+            guard routine.updatedAt.timeIntervalSince1970 == existing.updatedAt.timeIntervalSince1970 else {
+                throw ControlPlaneError.invalidInput("This goal changed. Reopen it before saving.")
+            }
+        }
         var routine = try await validatedRoutine(routine)
         routine.lastRunAt = existing.lastRunAt
         routine.lastRunStatus = existing.lastRunStatus

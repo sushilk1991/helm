@@ -23,6 +23,8 @@ final class RoutineLease: Sendable {
     deinit { if descriptor >= 0 { close(descriptor) } }
 }
 
+typealias RoutineClaim = (ProjectRoutine, RoutineRunRecord, RoutineLease)
+
 extension HelmDatabase {
     func saveRoutineEdit(_ routine: ProjectRoutine, previous: ProjectRoutine) throws {
         try inTransaction {
@@ -47,7 +49,7 @@ extension HelmDatabase {
 
     // The app and a background tick can both see the same deadline. Re-read and
     // claim under BEGIN IMMEDIATE, before starting any subprocess.
-    func claimRoutine(id: UUID, dueAt: Date?, webhook: Bool, modes: Set<RoutineMode>) throws -> (ProjectRoutine, RoutineRunRecord, RoutineLease)? {
+    func claimRoutine(id: UUID, dueAt: Date?, webhook: Bool, modes: Set<RoutineMode>) throws -> RoutineClaim? {
         try inTransaction {
             guard var routine = try fetchRoutine(id: id) else {
                 throw HelmDatabaseError.notFound("Routine \(id)")
@@ -83,7 +85,7 @@ extension HelmDatabase {
         }
     }
 
-    func finishRoutine(_ run: RoutineRunRecord, pause: Bool) throws {
+    func finishRoutine(_ run: RoutineRunRecord, pause: Bool, preserveDeadline: Date? = nil) throws {
         try inTransaction {
             guard var latest = try fetchRoutine(id: run.routineID) else { return }
             try updateRoutineRun(run)
@@ -92,7 +94,7 @@ extension HelmDatabase {
             latest.lastRunSummary = String(run.summary.prefix(4000))
             if pause { latest.isEnabled = false }
             latest.nextRunAt = latest.isEnabled && latest.triggerKind == .schedule
-                ? latest.schedule.nextFireDate(after: run.completedAt ?? Date()) : nil
+                ? (preserveDeadline ?? latest.schedule.nextFireDate(after: run.completedAt ?? Date())) : nil
             latest.updatedAt = Date()
             try updateRoutine(latest)
             // Saving an optional presentation must never undo the authoritative execution receipt.

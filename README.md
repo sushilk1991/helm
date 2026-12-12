@@ -45,7 +45,9 @@ Choose **Continuous** in the Mac automation editor, select a schedule and a host
 
 ## Private artifacts
 
-**Review brief** creates a report from a project. Goal reports automatically get a stable link and section discussions. A question asks Codex to answer from the document. Feedback stays on its original revision and the six latest comments inform the next linked run. Standalone documents have no scheduled worker.
+**Review brief** creates a report from a project. Goal reports automatically get a stable link and section discussions. Questions and ordinary feedback get a document-only Codex reply under the original note. The service resumes unanswered notes after a restart. On a goal’s own report the latest six feedback notes also inform its next run.
+
+**Send & run** appears on an enabled Monitor’s report or a brief published with `--monitor <monitor-id>`. It sends the note to that read-only monitor immediately and displays the run status and result in the thread. A previous comment can start one review using **Run read-only review**. The regular deadline stays in place. A busy project refuses a new review and keeps the draft. Reader actions cannot start a writer, resume a paused goal or deploy a change. The timestamp on each note links to its thread.
 
 For a private service, use a new, unused HTTPS port on the hub’s Tailscale Serve configuration. The service expects a trusted local proxy providing the Tailscale user login. It rejects missing or different identities. Tagged clients without a user identity cannot open the reader. Keep the backend on loopback and restrict local access to trusted users.
 
@@ -62,6 +64,8 @@ Publish a Markdown file with a top-level title and second-level section headings
 
 ```sh
 helmctl --db "$DB" artifact publish --file review.md
+# Include --monitor on each revision that should offer a review.
+helmctl --db "$DB" artifact publish --file overview.md --monitor "$MONITOR_ID"
 helmctl --db "$DB" artifact list
 helmctl --db "$DB" artifact show --id "$ID" --version 1
 ```

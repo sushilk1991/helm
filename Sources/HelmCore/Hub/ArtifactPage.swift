@@ -184,7 +184,9 @@ h1.title{margin:0;font:600 34px/1.18 var(--serif);letter-spacing:-.015em;text-wr
 .ver{border:1px solid var(--line2);border-radius:4px;padding:0 4px;font-size:10.5px}
 .saved{display:inline-flex;align-items:center;gap:3px;color:var(--accent-ink)}
 .saved svg{width:12px;height:12px;stroke-width:2}
-.msg-meta time{margin-left:auto;white-space:nowrap}
+.msg-meta time,.note-link{margin-left:auto;white-space:nowrap}
+.note-link{color:inherit;text-decoration:none}
+.note-link:hover{text-decoration:underline}
 .plain{margin:0;font-size:14px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 .answer{margin-top:8px;padding:10px 12px;border-radius:8px;background:var(--accent-soft);border-left:2px solid var(--accent)}
 .answer .md{font-size:14px;line-height:1.6}
@@ -287,7 +289,7 @@ h1.title{margin:0;font:600 34px/1.18 var(--serif);letter-spacing:-.015em;text-wr
   <main id="main" tabindex="-1"></main>
 
   <aside class="thread" id="thread" aria-label="Discussion">
-    <button id="drawer-handle" type="button" aria-expanded="false" aria-controls="thread-list composer">Discussion <span class="count" id="handle-count"></span><span class="wait" id="handle-wait" hidden>Waiting for answer</span><svg viewBox="0 0 16 16"><path d="M4 10l4-4 4 4"/></svg></button>
+    <button id="drawer-handle" type="button" aria-expanded="false" aria-controls="thread-list composer">Discussion <span class="count" id="handle-count"></span><span class="wait" id="handle-wait" hidden>Working…</span><svg viewBox="0 0 16 16"><path d="M4 10l4-4 4 4"/></svg></button>
     <div class="th-head" id="thread-body-head"><h2>Discussion</h2><span class="count" id="thread-count"></span><span id="filter-chip"></span></div>
     <div class="th-list" id="thread-list"></div>
     <form class="composer" id="composer" novalidate>
@@ -301,7 +303,7 @@ h1.title{margin:0;font:600 34px/1.18 var(--serif);letter-spacing:-.015em;text-wr
       <textarea id="c-text" rows="3" maxlength="4000" aria-label="Your note" aria-describedby="c-hint"></textarea>
       <div class="c-foot">
         <p class="hint" id="c-hint"></p>
-        <button class="btn primary" id="c-send" type="submit">Save feedback</button>
+        <button class="btn primary" id="c-send" type="submit">Send feedback</button>
       </div>
       <p class="status" id="c-status" role="status" aria-live="polite"></p>
     </form>
@@ -320,8 +322,8 @@ const narrow = matchMedia('(max-width: 760px)');
 const KINDS = { report: 'Report', patch: 'Patch', brief: 'Brief' };
 const MSG = { feedback: 'Feedback', question: 'Question', answer: 'Answer' };
 const HINT = {
-  feedback: 'Linked goals read feedback on their next run.',
-  question: 'Your question is saved here and the answer appears in this thread. Keep reading while you wait.'
+  feedback: 'Helm replies here using this document. No work starts.',
+  question: 'Helm answers from this document in the thread.'
 };
 const S = { lib: null, art: null, id: null, filter: null, active: null, timer: 0, pollStart: 0, seq: 0, sending: false, sigArticle: '' };
 
@@ -489,9 +491,11 @@ function setKind(k) {
 }
 function syncComposerCopy() {
   const q = currentKind() === 'question';
-  $('c-hint').textContent = HINT[q ? 'question' : 'feedback'];
+  const monitor = !q && S.art && S.art.monitorTitle;
+  $('c-hint').textContent = q ? HINT.question : monitor ? 'Read-only · ' + monitor
+    : S.art?.goalFeedback ? 'Helm replies here. The goal reads feedback on its next run.' : HINT.feedback;
   $('c-text').placeholder = q ? 'Ask about this section…' : 'What should change, or what landed well?';
-  if (!S.sending) $('c-send').textContent = q ? 'Ask' : 'Save feedback';
+  if (!S.sending) $('c-send').textContent = q ? 'Ask' : monitor ? 'Send & run' : 'Send feedback';
 }
 
 /* ---------- library ---------- */
@@ -553,7 +557,7 @@ window.addEventListener('popstate', route);
 async function openArtifact(id) {
   const fresh = !vEq(id, S.id);
   if (fresh) {
-    stopPoll(); S.id = id; S.art = null; S.filter = null; S.active = null; S.sigArticle = ''; S.pollStart = 0;
+    S.follow = null; setDrawer(false); stopPoll(); S.id = id; S.art = null; S.filter = null; S.active = null; S.sigArticle = ''; S.pollStart = 0;
     $('c-section').replaceChildren(); restoreDraft();
     $('app').dataset.view = 'artifact'; renderLib();
     $('main').replaceChildren(el('div', { class: 'read', 'aria-busy': 'true' }, el('div', { class: 'sk', style: 'width:90px' }), el('div', { class: 'sk h' }), el('div', { class: 'sk' }), el('div', { class: 'sk' }), el('div', { class: 'sk', style: 'width:60%' })));
@@ -575,26 +579,33 @@ async function openArtifact(id) {
 function applyArtifact(a, opt) {
   opt = opt || {};
   const prev = S.art; S.art = a;
-  const sig = JSON.stringify([a.title, a.subtitle, a.kind, a.version, a.updated, a.sections]);
+  const sig = JSON.stringify([a.title, a.subtitle, a.kind, a.version, a.updated, a.sections, [...msgCounts(a)]]);
   if (sig !== S.sigArticle) {
     const main = $('main'); const top = main.scrollTop;
     S.sigArticle = sig; renderArticle(a);
     if (!opt.first) main.scrollTop = top;
     if (prev && !vEq(prev.version, a.version)) announce('Artifact updated to version ' + str(a.version));
   }
-  if (opt.first && location.hash) {
+  if (opt.first && location.hash.startsWith('#s-')) {
     let h = location.hash.slice(1); try { h = decodeURIComponent(h); } catch (e) {}
     const n = document.getElementById(h); if (n) { S.active = n.dataset.sec; markActive(); requestAnimationFrame(() => n.scrollIntoView({ block: 'start' })); }
   }
   // Keep the library row current without refetching it.
   if (S.lib) { const row = S.lib.find((x) => vEq(x.id, a.id)); if (row) { row.title = a.title; row.updated = a.updated; row.kind = a.kind; } renderLib(); }
-  syncSections(a);
+  syncSections(a); syncComposerCopy();
   const answeredBefore = prev ? countAnswers(prev) : 0;
   renderThread(a);
-  if (prev && countAnswers(a) > answeredBefore) { announce('New answer received'); toast('New answer'); }
+  if (opt.first && location.hash.startsWith('#note-')) openNote();
+  if (prev && countAnswers(a) > answeredBefore) {
+    announce('New reply in Discussion');
+    if (narrow.matches && !$('thread').classList.contains('open')) toast('New reply in Discussion');
+    if (!pendingCount(a) && $('c-status').classList.contains('ok')) $('c-status').textContent = '';
+    const reply = document.getElementById('note-' + S.follow)?.querySelector('.answer:last-child');
+    if (reply && (!narrow.matches || $('thread').classList.contains('open'))) reply.scrollIntoView({ block: 'start' });
+  }
   schedulePoll();
 }
-const countAnswers = (a) => (a.messages || []).filter((m) => m.kind === 'answer').length;
+const countAnswers = (a) => (a.messages || []).filter((m) => m.kind === 'answer' && m.runStatus !== 'running').length;
 
 function renderArticle(a) {
   document.title = (str(a.title) || 'Artifact') + ' · Helm';
@@ -618,7 +629,7 @@ function renderArticle(a) {
         el('div', { class: 'sec-head' }, el('h2', { id: hid }, str(s.title) || 'Untitled'),
           el('div', { class: 'sec-actions' },
             c ? el('button', { class: 'notes' + (c.waiting ? ' wait' : ''), type: 'button', onclick: () => showGroup(s.id) },
-              c.waiting ? 'Answer pending' : c.n + (c.n === 1 ? ' note' : ' notes')) : null,
+              c.waiting ? 'Working…' : c.n + (c.n === 1 ? ' note' : ' notes')) : null,
             el('button', { class: 'btn ghost', type: 'button', 'aria-label': 'Copy link to ' + (str(s.title) || 'section'), onclick: () => copyText(sectionUrl(s.id), 'Section link copied') }, '#'),
             el('button', { class: 'btn ghost', type: 'button', onclick: () => compose(s.id, 'feedback') }, 'Comment'),
             el('button', { class: 'btn ghost', type: 'button', onclick: () => compose(s.id, 'question') }, 'Ask'))),
@@ -630,7 +641,7 @@ function renderArticle(a) {
 }
 function msgCounts(a) {
   const m = new Map(); const model = threadModel(a);
-  for (const [sec, g] of model) m.set(sec, { n: g.items.reduce((t, it) => t + 1 + it.answers.length, 0), waiting: g.queue.length > 0 });
+  for (const [sec, g] of model) m.set(sec, { n: g.items.length, waiting: g.queue.length > 0 });
   return m;
 }
 const sectionUrl = (sid) => location.origin + '/a/' + encodeURIComponent(S.id) + '#' + encodeURIComponent(anchor(sid));
@@ -645,30 +656,31 @@ function jumpTo(sid) {
 }
 
 /* ---------- thread ---------- */
-// Answers carry no question id, so each answer closes the oldest open question in its section.
+// Both a document reply and a subsequent monitor receipt can belong to one note.
 function threadModel(a) {
-  const msgs = (Array.isArray(a.messages) ? a.messages : []).slice().sort((x, y) => str(x.created).localeCompare(str(y.created)));
-  const groups = new Map();
-  for (const m of msgs) {
+  const groups = new Map(), parents = new Map();
+  for (const m of a.messages || []) {
     const key = str(m.section);
     let g = groups.get(key); if (!g) { g = { items: [], queue: [] }; groups.set(key, g); }
-    if (m.kind === 'answer') {
-      const i = m.replyTo ? g.queue.findIndex(entry => entry.m.id === m.replyTo) : 0;
-      const q = i < 0 ? null : g.queue.splice(i,1)[0];
-      if (q) q.answers.push(m); else g.items.push({m,answers:[]});
+    const parent = parents.get(m.replyTo);
+    if (parent) parent.answers.push(m);
+    else {
+      const item = { m, answers: [] };
+      g.items.push(item); parents.set(m.id, item);
     }
-    else { const it = { m, answers: [] }; g.items.push(it); if (m.kind === 'question') g.queue.push(it); }
   }
+  for (const g of groups.values()) g.queue = g.items.filter(it =>
+    it.m.kind !== 'answer' && (!it.answers.length || it.answers.some(x => x.runStatus === 'running')));
   return groups;
 }
 const pendingCount = (a) => { let n = 0; for (const g of threadModel(a).values()) n += g.queue.length; return n; };
 
 function renderMsg(m, cur, nested) {
   const k = MSG[m.kind] ? m.kind : 'feedback';
-  const meta = el('div', { class: 'msg-meta' }, el('span', { class: 'badge' }, k === 'answer' ? 'Agent answer' : MSG[k]),
+  const meta = el('div', { class: 'msg-meta' }, el('span', { class: 'badge' }, m.runStatus ? 'Review · ' + m.runStatus : k === 'answer' ? 'Helm' : MSG[k]),
     k === 'feedback' ? el('span', { class: 'saved', title: 'Saved with this artifact' }, svg('M3.5 8.5l3 3 6-7'), 'Saved') : null,
     m.version != null && !vEq(m.version, cur) ? el('span', { class: 'ver', title: 'Written on version ' + str(m.version) }, 'v' + str(m.version)) : null,
-    timeEl(m.created));
+    nested ? timeEl(m.created) : el('a', {class:'note-link', href:'#note-' + m.id, title:'Link to this note'}, timeEl(m.created)));
   const body = k === 'answer' ? el('div', { class: 'md' }, md(m.text)) : el('p', { class: 'plain' }, str(m.text));
   return el(nested ? 'div' : 'article', { class: (nested ? 'answer ' : 'msg ') + 'k-' + k, 'aria-label': MSG[k] }, meta, body);
 }
@@ -686,9 +698,11 @@ function renderThread(a) {
     shown += items.length;
     list.append(el('section', { class: 'grp', 'data-sec': key, 'aria-label': titles.get(key) || 'Other notes' },
       el('button', { class: 'grp-h', type: 'button', onclick: () => { if (titles.has(key)) { jumpTo(key); if (narrow.matches) setDrawer(false); } } }, titles.get(key) || (key ? 'Section ' + key : 'Whole artifact')),
-      items.map((it) => el('div', { class: 'item' }, renderMsg(it.m, a.version),
+      items.map((it) => el('div', { class: 'item', id: 'note-' + it.m.id, 'data-note': it.m.id }, renderMsg(it.m, a.version),
         it.answers.map((x) => renderMsg(x, a.version, true)),
-        it.m.kind === 'question' && !it.answers.length ? el('div', { class: 'pending' }, el('span', { class: 'dots', 'aria-hidden': 'true' }, el('i'), el('i'), el('i')), 'Waiting for an answer…') : null))));
+        a.monitorTitle && it.m.kind === 'feedback' && it.answers.length && !it.answers.some(x => x.runID)
+          ? el('button', { type:'button', class:'btn ghost review', title:a.monitorTitle, onclick:e => reviewNote(it.m.id, e.currentTarget) }, 'Run read-only review') : null,
+        it.m.kind !== 'answer' && !it.answers.length ? el('div', { class: 'pending' }, el('span', { class: 'dots', 'aria-hidden': 'true' }, el('i'), el('i'), el('i')), 'Waiting for Helm…') : null))));
   }
   if (!shown) list.append(el('div', { class: 'th-empty' }, S.filter != null
     ? [el('strong', null, 'No notes on version ' + str(S.filter)), 'Notes are tagged with the version they were written on.']
@@ -701,6 +715,14 @@ function renderThread(a) {
   if (S.filter != null) chip.append(el('span', { class: 'chip' }, 'v' + str(S.filter), el('button', { type: 'button', 'aria-label': 'Show all versions', onclick: () => setFilter(null) }, '×')));
   markActive();
 }
+function openNote() {
+  const item = document.getElementById(location.hash.slice(1));
+  if (!item?.classList.contains('item')) return;
+  if (narrow.matches) setDrawer(true);
+  S.follow = item.dataset.note;
+  requestAnimationFrame(() => (item.querySelector('.answer:last-child') || item).scrollIntoView({block:'start'}));
+}
+window.addEventListener('hashchange', openNote);
 function showGroup(sid) {
   S.active = str(sid); markActive();
   if (narrow.matches) setDrawer(true);
@@ -773,6 +795,25 @@ $('c-text').addEventListener('input', writeDraft);
 $('c-section').addEventListener('change', () => { writeDraft(); S.active = $('c-section').value; markActive(); });
 document.querySelectorAll('input[name=kind]').forEach((r) => r.addEventListener('change', () => { syncComposerCopy(); writeDraft(); }));
 $('c-text').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); $('composer').requestSubmit(); } });
+function postNote(id, payload) {
+  ++S.seq; stopPoll();
+  return api(artPath(id), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Helm-Request': '1', Accept: 'application/json' },
+    body: JSON.stringify({ version: S.art.version, ...payload }) });
+}
+async function reviewNote(existingID, button) {
+  const id = S.id;
+  button.disabled = true; button.textContent = 'Starting…';
+  try {
+    const res = await postNote(id, { review: true, existingID });
+    if (!vEq(id, S.id)) return;
+    S.follow = existingID; S.pollStart = Date.now(); applyArtifact(res);
+    announce('Review started');
+  } catch (error) {
+    if (!vEq(id, S.id)) return;
+    button.disabled = false; button.textContent = 'Run read-only review';
+    toast(error.message); schedulePoll();
+  }
+}
 $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (S.sending || !S.art) return;
@@ -781,19 +822,20 @@ $('composer').addEventListener('submit', async (e) => {
   const id = S.id;
   S.sending = true; $('c-send').disabled = true; $('c-send').textContent = 'Saving…'; status.className = 'status'; status.textContent = '';
   try {
-    const res = await api(artPath(id), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Helm-Request': '1', Accept: 'application/json' },
-      body: JSON.stringify({ section, kind, text, version: S.art.version }) });
+    const review = kind === 'feedback' && !!S.art.monitorTitle;
+    const res = await postNote(id, { section, kind, text, review });
     if (!vEq(id, S.id)) return;
-    $('c-text').value = ''; writeDraft();
+    if ($('c-text').value.trim() === text) { $('c-text').value = ''; writeDraft(); }
+    S.follow = res.messages.findLast(m => m.kind !== 'answer')?.id;
+    S.filter = null;
     status.className = 'status ok';
-    status.textContent = kind === 'question' ? '✓ Question saved. The answer will appear in this thread.' : '✓ Feedback saved on version ' + str((res && res.version) || S.art.version) + '. Your note stays with this version.';
+    status.textContent = review ? 'Saved. Running the review…' : 'Saved. Helm is replying…';
     S.pollStart = Date.now();
     if (res && Array.isArray(res.sections)) applyArtifact(res); else await refresh();
-    const g = document.querySelector('.grp[data-sec="' + CSS.escape(section) + '"]');
-    if (g) { const items = g.querySelectorAll('.item'); const last = items[items.length - 1]; if (last) last.scrollIntoView({ block: 'nearest' }); }
+    document.getElementById('note-' + S.follow)?.scrollIntoView({ block: 'nearest' });
   } catch (err) {
     if (!vEq(id, S.id)) return;
-    status.className = 'status err'; status.textContent = 'Not saved: ' + err.message + ' Your draft is kept.';
+    schedulePoll(); status.className = 'status err'; status.textContent = err.message + ' Your draft is kept.';
   } finally {
     S.sending = false; syncComposerCopy(); $('c-send').disabled = !(S.art && (S.art.sections || []).length);
   }
@@ -803,10 +845,9 @@ $('composer').addEventListener('submit', async (e) => {
 function stopPoll() { clearTimeout(S.timer); S.timer = 0; }
 function schedulePoll() {
   stopPoll();
-  if (!S.art || !pendingCount(S.art)) return;
+  if (!S.art || !pendingCount(S.art)) { S.pollStart = 0; return; }
   if (!S.pollStart) S.pollStart = Date.now();
   const age = Date.now() - S.pollStart;
-  if (age > 30 * 60000) return; // give up quietly after 30 min; reopening the page resumes.
   S.timer = setTimeout(refresh, age < 60000 ? 3000 : age < 300000 ? 8000 : 20000);
 }
 async function refresh() {
@@ -816,7 +857,7 @@ async function refresh() {
   try { const a = await api(artPath(id)); if (seq === S.seq && vEq(id, S.id)) applyArtifact(a); }
   catch (e) { if (vEq(id, S.id)) schedulePoll(); }
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S.art && pendingCount(S.art)) refresh(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.art && !S.sending) refresh(); });
 
 /* ---------- chrome wiring ---------- */
 $('copy-btn').addEventListener('click', () => { if (S.id) copyText(location.origin + '/a/' + encodeURIComponent(S.id), 'Link copied'); });

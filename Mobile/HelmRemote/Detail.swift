@@ -64,7 +64,37 @@ struct Detail: View {
                 switch destination {
                 case let .job(project, id):
                     if let job = fleet.jobs(project).first(where: { $0.id == id }) {
-                        ForEach(fleet.decisions(project).filter { $0.taskID == id }) { DecisionLink(decision: $0) }
+                        let jobs = fleet.jobs(project)
+                        let blockers = jobs.filter { job.waitingOn?.contains($0.id) == true && $0.status != "done" }
+                        let decisions = fleet.decisions(project).filter { decision in
+                            decision.taskID == nil || decision.taskID == id || blockers.contains { $0.id == decision.taskID }
+                        }
+                        if !decisions.isEmpty {
+                            Section("Needs your decision") {
+                                ForEach(decisions) { DecisionLink(decision: $0) }
+                            }
+                        }
+                        if let parent = fleet.projects.first(where: { $0.id == project }),
+                           ["blocked", "queued"].contains(job.status) || parent.recovery?.retryIDs.contains(id) == true {
+                            RecoverySection(project: parent, jobs: jobs)
+                        }
+                        let retryIDs = fleet.projects.first { $0.id == project }?.recovery?.retryIDs ?? []
+                        let remaining = blockers.filter { !retryIDs.contains($0.id) }
+                        if job.status == "blocked" && (!remaining.isEmpty || blockers.isEmpty) {
+                            Section("Waiting for") {
+                                ForEach(remaining) { prerequisite in
+                                    NavigationLink(value: Destination.job(project, prerequisite.id)) {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Text(prerequisite.title)
+                                            JobStatus(job: prerequisite)
+                                        }
+                                    }
+                                }
+                                if blockers.isEmpty {
+                                    Text("The Mac will recheck dependencies when the project runs.")
+                                }
+                            }
+                        }
                         jobDetails(job, fleet)
                     } else {
                         ContentUnavailableView("Task unavailable", systemImage: "tray")
@@ -151,6 +181,50 @@ struct Detail: View {
             if !job.artifactPaths.isEmpty {
                 Text(job.artifactPaths.joined(separator: "\n")).font(.footnote.monospaced()).textSelection(.enabled)
             }
+        }
+    }
+}
+
+struct RecoverySection: View {
+    @Environment(RemoteStore.self) private var store
+    @Environment(\.scenePhase) private var phase
+    let project: Fleet.Project
+    let jobs: [Job]
+    @State private var confirmation: Fleet.Project?
+
+    var body: some View {
+        if let plan = project.recovery {
+            let retry = jobs.filter { plan.retryIDs.contains($0.id) }
+            let action = retry.isEmpty ? "Resume project" : "Retry and resume"
+            Section {
+                ForEach(retry) { job in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(job.title).font(.headline)
+                        if let error = job.errorSummary {
+                            Text(error).foregroundStyle(.secondary).font(.subheadline).lineLimit(3)
+                        }
+                    }
+                }
+                Button(action, systemImage: retry.isEmpty ? "play.fill" : "arrow.clockwise") {
+                    confirmation = project
+                }
+                .disabled(store.busy || store.error != nil)
+            } header: {
+                Text(retry.isEmpty ? "Project stopped" : "Blocking this project")
+            } footer: {
+                Text("Ready tasks will run on the Mac. Blocked tasks wait until their prerequisites finish.")
+            }
+            .alert("Resume \(project.name)?", isPresented: Binding(
+                get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
+            ), presenting: confirmation) { selected in
+                Button(action) { Task { await store.recover(selected) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text(retry.isEmpty ? "Continue ready work on \(store.name)." :
+                    "Retry the listed work on \(store.name), then continue the project. This may repeat earlier work.")
+            }
+            .onChange(of: phase) { if phase != .active { confirmation = nil } }
+            .onChange(of: project.recovery) { confirmation = nil }
         }
     }
 }

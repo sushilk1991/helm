@@ -118,12 +118,65 @@ struct GoalStatus: View {
     }
 }
 
+struct Automations: View {
+    let stores: [RemoteStore]
+    let addMac: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(stores.sorted { ($0.goals?.projects.isEmpty == false) && ($1.goals?.projects.isEmpty != false) }) { mac in
+                    if let board = mac.goals, mac.error == nil {
+                        ForEach(board.projects) { group in
+                            Section {
+                                ForEach(group.goals) { goal in
+                                    GoalLink(project: group.id, goal: goal).environment(mac)
+                                }
+                            } header: {
+                                Text("\(group.name) · \(mac.name)")
+                            }
+                        }
+                        if board.projects.isEmpty {
+                            Section(mac.name) {
+                                Label("No automations", systemImage: "clock")
+                                Text("Create one in Automations on this Mac or pair the Mac that runs your schedules.")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    } else if mac.refreshing || mac.fleet == nil && mac.error == nil {
+                        ProgressView("Loading \(mac.name)…")
+                    } else {
+                        Section(mac.name) {
+                            Label(mac.error?.rawValue ?? "Couldn’t load automations.", systemImage: "wifi.exclamationmark")
+                            Button("Try again") { Task { await mac.refresh() } }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Automations")
+            .toolbar {
+                if stores.first?.demo == false {
+                    Button("Pair another Mac", systemImage: "plus", action: addMac)
+                }
+            }
+            .refreshable {
+                await withTaskGroup(of: Void.self) { group in
+                    for store in stores { group.addTask { await store.refresh() } }
+                }
+            }
+        }
+    }
+}
+
 struct GoalLink: View {
+    @Environment(RemoteStore.self) private var store
     let project: UUID
     let goal: Goal
 
     var body: some View {
-        NavigationLink(value: Destination.goal(project, goal.id)) {
+        NavigationLink {
+            Detail(destination: .goal(project, goal.id)).environment(store)
+        } label: {
             VStack(alignment: .leading, spacing: 6) {
                 Text(goal.title).font(.body.weight(.medium)).lineLimit(2)
                 GoalStatus(goal: goal)
@@ -147,6 +200,18 @@ struct GoalDetail: View {
                 LabeledContent("Next check") { Text(next, format: .dateTime.weekday().hour().minute()) }
             }
         }
+        Section {
+            ForEach(goal.controls, id: \.self) { action in
+                Button(action.title, systemImage: action.icon) { Task { await store.control(goal, action) } }
+            }
+        } footer: {
+            if goal.controls.isEmpty {
+                Text("Change this goal in Helm on your Mac.")
+            } else {
+                Text("Checks run on your Mac with the goal’s saved settings.")
+            }
+        }
+        .disabled(store.busy || store.error != nil)
         if let summary = goal.lastRunSummary {
             Section {
                 Text(summary).textSelection(.enabled)
@@ -179,18 +244,6 @@ struct GoalDetail: View {
                 }
             }
         }
-        Section {
-            ForEach(goal.controls, id: \.self) { action in
-                Button(action.title, systemImage: action.icon) { Task { await store.control(goal, action) } }
-            }
-        } footer: {
-            if goal.controls.isEmpty {
-                Text("Change this goal in Helm on your Mac.")
-            } else {
-                Text("Checks run on your Mac with the goal’s saved settings.")
-            }
-        }
-        .disabled(store.busy || store.error != nil)
     }
 }
 

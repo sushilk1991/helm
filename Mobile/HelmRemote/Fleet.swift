@@ -13,6 +13,12 @@ struct Fleet: Decodable, Sendable {
     struct Project: Decodable, Identifiable, Sendable {
         let id: UUID
         let name: String
+        var recovery: Recovery? = nil
+    }
+
+    struct Recovery: Decodable, Equatable, Sendable {
+        let retryIDs: [UUID]
+        let revision: String
     }
 
     struct Activity: Decodable, Sendable {
@@ -48,6 +54,7 @@ struct Fleet: Decodable, Sendable {
 
 struct Job: Decodable, Identifiable, Equatable, Sendable {
     let id: UUID
+    var waitingOn: [UUID]? = nil
     var taskKind: String? = nil
     var parentTaskID: UUID? = nil
     let title, instructions, status: String
@@ -84,6 +91,20 @@ enum Resolution: String, CaseIterable, Sendable {
 
 #if DEBUG
 extension Fleet {
+    static var blockedSample: Fleet {
+        let first = Job(id: UUID(), taskKind: "goal", title: "Audit the existing release workflow",
+                        instructions: "", status: "cancelled", updatedAt: .now, attemptCount: 1,
+                        maxAttempts: 3, hasExternalSideEffect: false, resultSummary: nil,
+                        errorSummary: "The browser timed out.", artifactPaths: [])
+        let next = Job(id: UUID(), waitingOn: [first.id], taskKind: "goal", title: "Prepare the launch checklist",
+                       instructions: "", status: "blocked", updatedAt: .now, attemptCount: 0,
+                       maxAttempts: 3, hasExternalSideEffect: false, resultSummary: nil,
+                       errorSummary: nil, artifactPaths: [])
+        let project = Project(id: UUID(), name: "Atlas for iOS", recovery: .init(retryIDs: [first.id], revision: "demo"))
+        return Fleet(hubName: "Studio", generatedAt: .now, projects: [project],
+                     tasksByProject: [project.id.uuidString: [next, first]], openExceptionsByProject: [:], liveActivities: [])
+    }
+
     static var sample: Fleet {
         let project = Project(id: UUID(), name: "Atlas for iOS")
         let key = project.id.uuidString

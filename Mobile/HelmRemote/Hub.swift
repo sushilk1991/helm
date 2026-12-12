@@ -10,7 +10,7 @@ enum HubError: String, Error {
     case response = "Unexpected response. Check that Tailscale Serve points to your Helm hub."
     case changed = "The decision or its tasks changed. Review the latest details before continuing."
     case uncertain = "Couldn’t confirm the result. Refresh and check the decision before trying again."
-    case refused = "Helm on your Mac didn’t accept that. Refresh to see the goal’s latest state."
+    case refused = "Helm on your Mac didn’t accept that. Refresh to see the latest state."
 }
 
 private final class NoRedirects: NSObject, URLSessionTaskDelegate {
@@ -37,10 +37,30 @@ actor Hub {
         return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
+    private let account: String
+    init(account: String) { self.account = account }
+
+    // The first installation used "hub". Keep that item in place when adding other Macs.
+    static func accounts() async throws -> [String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.helm.remote",
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let rows = result as? [[String: Any]] else { throw HubError.keychain }
+        return rows.compactMap { $0[kSecAttrAccount as String] as? String }.sorted {
+            ($0 == "hub" && $1 != "hub") || ($1 != "hub" && $0 < $1)
+        }
+    }
+
     private var item: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "com.helm.remote",
-         kSecAttrAccount as String: "hub"]
+         kSecAttrAccount as String: account]
     }
 
     private func origin(_ input: String) throws -> String {
@@ -97,6 +117,14 @@ actor Hub {
         guard let pairing else { throw HubError.unauthorized }
         let body = try JSONEncoder().encode(["action": action.rawValue])
         let receipt: Receipt = try await request(pairing.origin, "client/exceptions/\(decision.id.uuidString)/resolve",
+                                                 token: pairing.token, body: body)
+        guard receipt.ok else { throw HubError.uncertain }
+    }
+
+    func recover(project: UUID, revision: String) async throws {
+        guard let pairing else { throw HubError.unauthorized }
+        let body = try JSONEncoder().encode(["revision": revision])
+        let receipt: Receipt = try await request(pairing.origin, "client/projects/\(project)/recover",
                                                  token: pairing.token, body: body)
         guard receipt.ok else { throw HubError.uncertain }
     }

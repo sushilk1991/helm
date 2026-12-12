@@ -2,39 +2,99 @@ import SwiftUI
 
 @main
 struct HelmRemoteApp: App {
-    @State private var store = RemoteStore()
+    @State private var stores: [RemoteStore] = []
+    @State private var selected: String?
+    @State private var pairing: RemoteStore?
+    @State private var locked = false
     @State private var attempt = 0
     @Environment(\.scenePhase) private var phase
+
+    private var current: RemoteStore? { stores.first { $0.id == selected } ?? stores.first }
 
     var body: some Scene {
         WindowGroup {
             Group {
-                if store.demo || store.origin != nil {
-                    Dashboard()
-                } else if store.ready {
-                    PairView()
-                } else if let error = store.error {
-                    ContentUnavailableView {
-                        Label("Pairing unavailable", systemImage: "lock")
-                    } description: {
-                        Text(error.rawValue)
-                    } actions: {
-                        Button("Try again") { attempt += 1 }
-                        Button("Forget pairing", role: .destructive) { Task { await store.disconnect() } }
+                if let store = current {
+                    if store.demo || store.origin != nil {
+                        TabView {
+                            Tab("Tasks", systemImage: "checklist") {
+                                Dashboard(stores: stores, selectedMac: $selected)
+                                    .environment(store).id(store.id)
+                            }
+                            Tab("Automations", systemImage: "clock.arrow.2.circlepath") {
+                                Automations(stores: stores) {
+                                    pairing = RemoteStore(id: UUID().uuidString, new: true)
+                                }
+                            }
+                        }
+                    } else if store.ready {
+                        PairView().environment(store)
+                    } else if store.error != nil {
+                        retry
+                    } else { ProgressView("Connecting…") }
+                } else if locked {
+                    retry
+                } else { ProgressView("Opening Helm…") }
+            }
+            .task(id: phase == .active ? attempt : nil) {
+                guard phase == .active, stores.isEmpty else { return }
+                do {
+                    #if DEBUG
+                    if ProcessInfo.processInfo.arguments.contains("--demo") {
+                        stores = [RemoteStore()]
+                        return
                     }
-                } else {
-                    ProgressView("Opening Helm…")
+                    #endif
+                    let accounts = try await Hub.accounts()
+                    stores = (accounts.isEmpty ? ["hub"] : accounts).map { RemoteStore(id: $0) }
+                    locked = false
+                } catch { locked = true }
+            }
+            .background {
+                ForEach(stores) { store in
+                    Color.clear.task(id: phase == .active ? attempt : nil) {
+                        if phase == .active { await store.monitor() }
+                    }
+                    .onChange(of: store.origin) { old, new in
+                        if old != nil && new == nil && stores.count > 1 {
+                            stores.removeAll { $0.id == store.id }
+                            selected = nil
+                        }
+                    }
                 }
             }
-            .environment(store)
-            .task(id: phase == .active ? attempt : nil) {
-                if phase == .active { await store.monitor() }
+            .sheet(item: $pairing) { mac in
+                PairView(known: stores.compactMap(\.origin)).environment(mac)
+                    .interactiveDismissDisabled(mac.busy)
+                    .onChange(of: mac.origin) {
+                        if mac.origin != nil {
+                            stores.append(mac)
+                            pairing = nil
+                        }
+                    }
+            }
+        }
+    }
+
+    private var retry: some View {
+        ContentUnavailableView {
+            Label("Pairing unavailable", systemImage: "lock")
+        } description: {
+            Text(HubError.keychain.rawValue)
+        } actions: {
+            Button("Try again") { attempt += 1 }
+            if let store = current {
+                Button("Forget pairing", role: .destructive) { Task { await store.disconnect() } }
             }
         }
     }
 }
 
 private struct PairView: View {
+    var known: [String] = []
+    private var duplicate: Bool {
+        known.contains(address.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "/"))).lowercased())
+    }
     @Environment(RemoteStore.self) private var store
     @State private var address = ""
     @State private var code = ""
@@ -59,6 +119,7 @@ private struct PairView: View {
                 } header: { Text("Pairing code") } footer: {
                     Text("In Helm on your Mac, open Machines and add a device. Enter its code here.")
                 }
+                if duplicate { Text("This Mac is already paired.") }
                 if let error = store.error { Text(error.rawValue).foregroundStyle(.red) }
                 Button {
                     let input = code
@@ -70,7 +131,7 @@ private struct PairView: View {
                         Text(store.busy ? "Pairing…" : "Pair with Mac").bold()
                     }.frame(maxWidth: .infinity)
                 }
-                .disabled(address.isEmpty || code.isEmpty)
+                .disabled(address.isEmpty || code.isEmpty || duplicate)
             }
             .disabled(store.busy)
             .autocorrectionDisabled()
@@ -81,6 +142,8 @@ private struct PairView: View {
 
 private struct Dashboard: View {
     @Environment(RemoteStore.self) private var store
+    let stores: [RemoteStore]
+    @Binding var selectedMac: String?
     @State private var selected: UUID?
     @State private var disconnecting = false
 
@@ -118,12 +181,7 @@ private struct Dashboard: View {
                             }
                         }
                     }
-                    let goals = store.goals?.goals(project.id) ?? []
-                    if !goals.isEmpty {
-                        Section("Goals") {
-                            ForEach(goals) { GoalLink(project: project.id, goal: $0) }
-                        }
-                    }
+                    RecoverySection(project: project, jobs: jobs)
                     Section("Tasks") {
                         if jobs.isEmpty { Text("No tasks yet").foregroundStyle(.secondary) }
                         ForEach(jobs) { job in
@@ -162,6 +220,15 @@ private struct Dashboard: View {
                         Text("Offline demo").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                     } else {
                         Menu("Hub", systemImage: "ellipsis.circle") {
+                            if stores.count > 1 {
+                                Section("Switch Mac") {
+                                    ForEach(stores) { mac in
+                                        Button(mac.name, systemImage: mac.id == store.id ? "checkmark" : "desktopcomputer") {
+                                            selectedMac = mac.id
+                                        }
+                                    }
+                                }
+                            }
                             Text(store.origin ?? "")
                             Button("Refresh", systemImage: "arrow.clockwise") { Task { await store.refresh() } }
                             Button("Disconnect", systemImage: "link.badge.minus", role: .destructive) {
@@ -171,7 +238,7 @@ private struct Dashboard: View {
                     }
                 }
             }
-            .confirmationDialog("Remove the pairing from this device?", isPresented: $disconnecting,
+            .confirmationDialog("Disconnect from \(store.name)?", isPresented: $disconnecting,
                                 titleVisibility: .visible) {
                 Button("Disconnect", role: .destructive) { Task { await store.disconnect() } }
             }
@@ -190,12 +257,13 @@ struct SyncStatus: View {
             }
         } else if let fleet = store.fleet {
             HStack {
-                Label(fleet.hubName, systemImage: "desktopcomputer")
+                Label(fleet.hubName, systemImage: "desktopcomputer").lineLimit(2)
                 Spacer()
                 if store.busy || store.refreshing { ProgressView().controlSize(.small) }
-                Text("Updated \(fleet.generatedAt, style: .time)")
+                Text(fleet.generatedAt, style: .time).accessibilityLabel("Updated \(fleet.generatedAt, style: .time)")
             }
             .font(.subheadline).foregroundStyle(.secondary)
+            .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets())
         }

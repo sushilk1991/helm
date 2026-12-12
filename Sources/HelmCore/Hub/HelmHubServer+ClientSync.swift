@@ -38,9 +38,28 @@ extension HelmHubServer {
             return await handleClientGoalsRoute(req, path: path)
         }
 
+        if req.method == "POST", path.hasPrefix("/api/v1/client/projects/"), path.hasSuffix("/recover") {
+            let parts = path.split(separator: "/")
+            guard parts.count == 6, let id = UUID(uuidString: String(parts[4])),
+                  let revision = req.jsonObject?["revision"] as? String else {
+                return .json(400, ["error": "Missing project or recovery revision."])
+            }
+            guard let recover = delegate?.onClientRecover else {
+                return .json(503, ["error": "Recovery unavailable."])
+            }
+            do {
+                guard try await recover(id, revision) else {
+                    return .json(409, ["error": "The project changed. Refresh before resuming."])
+                }
+                return .json(200, ["ok": true])
+            } catch {
+                return .json(500, ["error": "Could not resume the project."])
+            }
+        }
+
         let isDecision = req.method == "POST" && path.hasPrefix("/api/v1/client/exceptions/") && path.hasSuffix("/resolve")
         if client.osName == "iOS", path != "/api/v1/client/snapshot", !isDecision {
-            return .json(403, ["error": "Phone access is limited to monitoring and decisions."])
+            return .json(403, ["error": "This action is unavailable on a phone."])
         }
 
         if req.method == "GET", path == "/api/v1/client/snapshot" {
@@ -234,7 +253,11 @@ extension HelmHubServer {
         }
         if phoneOnly {
             struct Monitoring: Encodable {
-                struct ProjectSummary: Encodable { let id: UUID; let name: String }
+                struct ProjectSummary: Encodable {
+                    let id: UUID
+                    let name: String
+                    let recovery: ProjectRecovery?
+                }
                 let hubName: String
                 let generatedAt: Date
                 let projects: [ProjectSummary]
@@ -244,7 +267,12 @@ extension HelmHubServer {
             }
             return try? HelmJSON.makeEncoder().encode(Monitoring(
                 hubName: snap.hubName, generatedAt: snap.generatedAt,
-                projects: snap.projects.map { .init(id: $0.id, name: $0.name) },
+                projects: snap.projects.map { project in
+                    let key = project.id.uuidString
+                    let plan = ProjectRecovery(project, tasks: snap.tasksByProject[key] ?? [],
+                                               holds: snap.openExceptionsByProject[key] ?? [])
+                    return .init(id: project.id, name: project.name, recovery: plan)
+                },
                 tasksByProject: snap.tasksByProject, openExceptionsByProject: snap.openExceptionsByProject,
                 liveActivities: snap.liveActivities))
         }

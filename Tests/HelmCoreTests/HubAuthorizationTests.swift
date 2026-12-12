@@ -172,6 +172,69 @@ struct HubAuthorizationTests {
         #expect(try await f.db.fetchProject(id: f.project.id)?.status == .paused)
     }
 
+    @MainActor @Test func phoneCanRetryCancelledPrerequisiteOnce() async throws {
+        let f = try await makeFixture()
+        let plane = HelmControlPlane(database: f.db)
+        await f.server.setDelegate(plane.makeHubDelegate())
+        var phone = f.paired
+        phone.osName = "iOS"
+        try await f.db.upsertMachine(phone)
+        try await f.db.updateProjectStatus(id: f.project.id, status: .paused)
+        var first = DelegatedTask(projectID: f.project.id, assignedAgentID: f.agent.id,
+                                  title: "Audit", instructions: "Inspect", status: .cancelled)
+        let second = DelegatedTask(projectID: f.project.id, assignedAgentID: f.agent.id,
+                                   title: "Plan", instructions: "Plan", status: .blocked, waitingOn: [first.id])
+        try await f.db.insertTask(first)
+        try await f.db.insertTask(second)
+        func recovery() async throws -> [String: Any]? {
+            let snap = await f.server.route(try request("GET", "/api/v1/client/snapshot", token: phone.authToken))
+            let data = try #require(JSONSerialization.jsonObject(with: snap.body) as? [String: Any])
+            let projects = try #require(data["projects"] as? [[String: Any]])
+            return projects.first?["recovery"] as? [String: Any]
+        }
+        let plan = try #require(try await recovery())
+        #expect(plan["retryIDs"] as? [String] == [first.id.uuidString])
+        let path = "/api/v1/client/projects/\(f.project.id)/recover"
+        let post = try request("POST", path, token: phone.authToken, json: plan)
+        first.hasExternalSideEffect = true
+        try await f.db.updateTask(first)
+        #expect(try await recovery() == nil)
+        #expect(await f.server.route(post).statusCode == 409)
+        first.hasExternalSideEffect = false
+        try await f.db.updateTask(first)
+        #expect(await f.server.route(post).statusCode == 200)
+        #expect(await f.server.route(post).statusCode == 409)
+        await plane.activeRunTasks[f.project.id]?.value
+        #expect(try await f.db.listTasks(projectID: f.project.id).allSatisfy { $0.status == .done })
+    }
+
+    @Test func phoneControlsOnlyScheduledMonitorOnItsHub() async throws {
+        let f = try await makeFixture()
+        var phone = f.paired
+        phone.osName = "iOS"
+        try await f.db.upsertMachine(phone)
+        var monitor = ProjectRoutine(projectID: f.project.id, title: "Review", prompt: "private monitor instructions")
+        monitor.mode = .monitor
+        try await f.db.insertRoutine(monitor)
+        var writer = ProjectRoutine(projectID: f.project.id, title: "Build", prompt: "private writer instructions")
+        writer.mode = .continuous
+        try await f.db.insertRoutine(writer)
+        let path = "/api/v1/client/goals"
+        let board = await f.server.route(try request("GET", path, token: phone.authToken))
+        let payload = String(decoding: board.body, as: UTF8.self)
+        #expect(payload.contains(monitor.id.uuidString) && payload.contains(writer.id.uuidString))
+        #expect(!payload.contains(monitor.prompt) && !payload.contains(writer.prompt))
+        let forbidden = try request("POST", "\(path)/\(writer.id)/run", token: phone.authToken)
+        #expect(await f.server.route(forbidden).statusCode == 409)
+        for action in ["pause", "resume", "run"] {
+            let req = try request("POST", "\(path)/\(monitor.id)/\(action)", token: phone.authToken)
+            #expect(await f.server.route(req).statusCode == 200)
+            let saved = try #require(try await f.db.fetchRoutine(id: monitor.id))
+            #expect(saved.isEnabled == (action != "pause"))
+            if action == "run" { #expect((saved.nextRunAt ?? .distantFuture) <= Date()) }
+        }
+    }
+
     @Test func phoneReceivesOnlyMonitoringDataAndCanResolveDecisions() async throws {
         let f = try await makeFixture()
         var phone = f.paired

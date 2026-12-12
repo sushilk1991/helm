@@ -10,8 +10,12 @@ struct Review: Identifiable {
 }
 
 @MainActor @Observable
-final class RemoteStore {
-    private let hub = Hub()
+final class RemoteStore: Identifiable {
+    let id: String
+    private let hub: Hub
+    var name: String {
+        fleet?.hubName ?? origin.flatMap { URL(string: $0)?.host?.split(separator: ".").first.map(String.init) } ?? "Mac"
+    }
     private var revision = 0
     private(set) var demo = false
     private(set) var ready = false
@@ -23,12 +27,15 @@ final class RemoteStore {
     private(set) var error: HubError?
     private(set) var notice: String?
 
-    init() {
+    init(id: String = "hub", new: Bool = false) {
+        self.id = id
+        hub = Hub(account: id)
+        ready = new
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--demo") {
             demo = true
             ready = true
-            let sample = Fleet.sample
+            let sample = ProcessInfo.processInfo.arguments.contains("--blocked") ? Fleet.blockedSample : Fleet.sample
             fleet = sample
             goals = sample.projects.first.map(GoalBoard.sample)
         }
@@ -91,12 +98,31 @@ final class RemoteStore {
             let board = try? await hub.goals()
             guard current == revision, !Task.isCancelled else { return }
             fleet = snapshot
-            goals = board ?? goals
+            goals = board
             error = nil
         } catch {
             guard current == revision, !Task.isCancelled else { return }
             self.error = error as? HubError ?? .unavailable
         }
+    }
+
+    func recover(_ project: Fleet.Project) async {
+        guard let plan = project.recovery, !busy, error == nil else { return }
+        guard !demo else { notice = "Demo only. Nothing was sent."; return }
+        busy = true
+        revision += 1
+        refreshing = false
+        notice = nil
+        do {
+            try await hub.recover(project: project.id, revision: plan.revision)
+            notice = "The Mac accepted the request to resume this project."
+        } catch HubError.refused {
+            notice = "The project changed. Review the updated tasks."
+        } catch {
+            notice = "Couldn’t confirm the restart. Check the project before retrying."
+        }
+        busy = false
+        await refresh()
     }
 
     func control(_ goal: Goal, _ action: GoalAction) async {

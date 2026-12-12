@@ -93,6 +93,10 @@ extension HelmControlPlane {
                 guard let self else { return }
                 try await self.cancelOrDismissTask(taskID: taskID)
             },
+            onClientRecover: { [weak self] projectID, revision in
+                guard let self else { return false }
+                return try await self.recoverProject(projectID, revision: revision)
+            },
             onClientAddMemoryNote: { [weak self] projectID, title, content, isRule in
                 guard let self else { return }
                 try await self.addHumanMemoryNote(projectID: projectID, title: title, content: content, isRule: isRule)

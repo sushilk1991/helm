@@ -18,6 +18,7 @@ public struct HelmHubDelegate: Sendable {
     public let onClientResolveException: (@Sendable (UUID, String, String?) async throws -> Void)?
     public let onClientSetAgentMachine: (@Sendable (UUID, UUID?) async throws -> Void)?
     public let onClientCancelTask: (@Sendable (UUID) async throws -> Void)?
+    public let onClientRecover: (@Sendable (UUID, String) async throws -> Bool)?
     public let onClientAddMemoryNote: (@Sendable (UUID, String, String, Bool) async throws -> Void)?
     public let onClientSaveRoutine: (@Sendable (Data) async throws -> Data)?
     public let onClientDeleteRoutine: (@Sendable (UUID) async throws -> Void)?
@@ -37,6 +38,7 @@ public struct HelmHubDelegate: Sendable {
         onClientResolveException: (@Sendable (UUID, String, String?) async throws -> Void)? = nil,
         onClientSetAgentMachine: (@Sendable (UUID, UUID?) async throws -> Void)? = nil,
         onClientCancelTask: (@Sendable (UUID) async throws -> Void)? = nil,
+        onClientRecover: (@Sendable (UUID, String) async throws -> Bool)? = nil,
         onClientAddMemoryNote: (@Sendable (UUID, String, String, Bool) async throws -> Void)? = nil,
         onClientSaveRoutine: (@Sendable (Data) async throws -> Data)? = nil,
         onClientDeleteRoutine: (@Sendable (UUID) async throws -> Void)? = nil,
@@ -55,6 +57,7 @@ public struct HelmHubDelegate: Sendable {
         self.onClientResolveException = onClientResolveException
         self.onClientSetAgentMachine = onClientSetAgentMachine
         self.onClientCancelTask = onClientCancelTask
+        self.onClientRecover = onClientRecover
         self.onClientAddMemoryNote = onClientAddMemoryNote
         self.onClientSaveRoutine = onClientSaveRoutine
         self.onClientDeleteRoutine = onClientDeleteRoutine

@@ -265,6 +265,14 @@ public final class HelmControlPlane: Sendable {
         return agent
     }
 
+    func recoverProject(_ id: UUID, revision: String) async throws -> Bool {
+        guard activeRunTasks[id] == nil else { return false }
+        try await reconcileBootIfNeeded()
+        guard try await database.claimRecovery(id, revision: revision) else { return false }
+        try await startProject(projectID: id)
+        return true
+    }
+
     public func startProject(projectID: UUID) async throws {
         guard try await database.fetchProject(id: projectID) != nil else {
             throw ControlPlaneError.projectNotFound(projectID)

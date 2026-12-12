@@ -200,7 +200,8 @@ public actor HelmHubServer {
 
     // MARK: - Routing
 
-    private func route(_ req: HTTPRequest) async -> HTTPResponse {
+    /// Internal (not private) so authorization rules can be regression-tested without sockets.
+    internal func route(_ req: HTTPRequest) async -> HTTPResponse {
         let pathOnly = req.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? req.path
 
         if req.method == "GET", pathOnly == "/api/v1/health" {
@@ -236,7 +237,7 @@ public actor HelmHubServer {
             )
         }
 
-        // 0. Synced Multi-Client Control Plane & 1-Click Tailnet Join
+        // 0. Synced Multi-Client Control Plane (paired-device bearer required) + retired quick join
         if pathOnly.hasPrefix("/api/v1/client/") || pathOnly == "/api/v1/machines/join-tailnet" {
             return await handleClientSyncRoute(req, path: pathOnly)
         }
@@ -291,8 +292,12 @@ public actor HelmHubServer {
             return .json(400, ["error": "Missing pairing 'code'."])
         }
         do {
-            guard var machine = try await database.fetchMachineByPairingCode(code) else {
+            guard var machine = try await database.fetchMachineByPairingCode(code), machine.role == .remote, machine.status == .pairing else {
                 return .json(401, ["error": "Invalid pairing code."])
+            }
+            // The hub assigns phone privileges when issuing the code, before any request arrives.
+            guard (machine.osName == "iOS") == ((body["os"] as? String) == "iOS") else {
+                return .json(401, ["error": "Use a pairing code for this device type."])
             }
             if let name = body["name"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 machine.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -317,7 +322,9 @@ public actor HelmHubServer {
             }
             machine.status = .online
             machine.lastSeenAt = Date()
-            try await database.upsertMachine(machine)
+            guard try await database.consumePairingCode(machine) else {
+                return .json(401, ["error": "Pairing code already used."])
+            }
             await delegate?.onMachineStateChanged()
             return .json(200, [
                 "machine_id": machine.id.uuidString,
@@ -331,8 +338,8 @@ public actor HelmHubServer {
     }
 
     private func authenticateMachine(_ req: HTTPRequest) async -> MachineNode? {
-        guard let token = req.bearerToken else { return nil }
-        return try? await database.fetchMachineByToken(token)
+        guard let machine = await authenticatePairedClient(req), machine.osName != "iOS" else { return nil }
+        return machine
     }
 
     private func handleMachineHeartbeat(_ req: HTTPRequest) async -> HTTPResponse {
@@ -393,6 +400,16 @@ public actor HelmHubServer {
         guard let machine = await authenticateMachine(req) else {
             return .json(401, ["error": "Invalid machine token."])
         }
+        guard let existing = try? await database.fetchDispatch(dispatchID: dispatchID) else {
+            return .json(404, ["error": "Unknown dispatch_id."])
+        }
+        // Any paired machine holds a valid token; only the machine the dispatch was claimed for may report on it.
+        guard existing.machineID == machine.id else {
+            return .json(403, ["error": "Dispatch is not assigned to this machine."])
+        }
+        guard existing.status == .pending || existing.status == .dispatched else {
+            return .json(409, ["ok": false, "fenced": true, "error": "Stale dispatch_id rejected."])
+        }
         let step = (req.jsonObject?["step"] as? String) ?? "Working…"
         try? await database.touchDispatchActivity(dispatchID: dispatchID)
         await delegate?.onLiveDispatchEvent(dispatchID, machine.name, step)
@@ -400,17 +417,26 @@ public actor HelmHubServer {
     }
 
     private func handleDispatchComplete(_ req: HTTPRequest, dispatchID: UUID) async -> HTTPResponse {
-        guard await authenticateMachine(req) != nil else {
+        guard let machine = await authenticateMachine(req) else {
             return .json(401, ["error": "Invalid machine token."])
         }
         let body = req.jsonObject ?? [:]
-        let ok = (body["ok"] as? Bool) ?? true
+        guard let ok = body["ok"] as? Bool else {
+            return .json(400, ["error": "Missing completion status."])
+        }
         let output = (body["output"] as? String) ?? ""
         let files = (body["touched_files"] as? [String]) ?? []
         // Verify dispatch is still active before recording output, then atomically mark completed
         // AFTER onDispatchCompleted writes the Work Ledger entry so callers never race an empty read.
-        guard let existing = try? await database.fetchDispatch(dispatchID: dispatchID),
-              existing.status == .pending || existing.status == .dispatched else {
+        guard let existing = try? await database.fetchDispatch(dispatchID: dispatchID) else {
+            return .json(409, ["ok": false, "fenced": true, "error": "Stale dispatch_id rejected."])
+        }
+        // Ownership before anything else: a different paired machine must not be able to
+        // write another machine's results into the Work Ledger or fence its dispatch.
+        guard existing.machineID == machine.id else {
+            return .json(403, ["error": "Dispatch is not assigned to this machine."])
+        }
+        guard existing.status == .pending || existing.status == .dispatched else {
             return .json(409, ["ok": false, "fenced": true, "error": "Stale dispatch_id rejected."])
         }
         await delegate?.onDispatchCompleted(dispatchID, ok, output, files)
@@ -625,8 +651,10 @@ public actor HelmHubServer {
             case 200: reason = "OK"
             case 400: reason = "Bad Request"
             case 401: reason = "Unauthorized"
+            case 403: reason = "Forbidden"
             case 404: reason = "Not Found"
             case 409: reason = "Conflict"
+            case 410: reason = "Gone"
             case 503: reason = "Service Unavailable"
             default: reason = "Internal Server Error"
             }
@@ -703,7 +731,7 @@ def detect_harnesses():
             found.append(name)
     return found
 
-def detect_capabilities(active_dispatches=0):
+def detect_capabilities(workspace, active_dispatches=0):
     path = augmented_env()["PATH"]
     caps = ["native"]
     if shutil.which("docker", path=path):
@@ -742,17 +770,11 @@ def detect_capabilities(active_dispatches=0):
             free_gb = round(mi.get("MemAvailable", mi.get("MemFree", 0)) / 1048576.0, 1)
     except Exception:
         pass
-    repos = set()
-    home = os.path.expanduser("~")
-    for sub in ("Code", "Projects", "Developer", "Repos", "src"):
-        d = os.path.join(home, sub)
-        if os.path.isdir(d):
-            try:
-                for entry in os.listdir(d):
-                    if not entry.startswith(".") and os.path.isdir(os.path.join(d, entry)):
-                        repos.add(entry)
-            except Exception:
-                pass
+    try:
+        repos = [name for name in os.listdir(workspace) if not name.startswith(".")
+                 and os.path.isdir(os.path.join(workspace, name))]
+    except OSError:
+        repos = []
     telem = {
         "cpuLoadPercent": cpu_pct,
         "freeMemoryGB": free_gb,
@@ -767,27 +789,23 @@ def detect_capabilities(active_dispatches=0):
 def resolve_workdir(default_workspace, payload):
     folder_name = payload.get("project_folder_name") or ""
     req_dir = payload.get("working_directory") or ""
-    candidates = []
-    if req_dir and os.path.isdir(req_dir):
-        candidates.append(req_dir)
-    if default_workspace and folder_name:
-        joined = os.path.join(default_workspace, folder_name)
-        if os.path.isdir(joined):
-            candidates.insert(0, joined)
-    if folder_name:
-        code_joined = os.path.join(os.path.expanduser("~"), "Code", folder_name)
-        if os.path.isdir(code_joined):
-            candidates.append(code_joined)
-    if default_workspace and os.path.isdir(default_workspace):
-        candidates.append(default_workspace)
-    candidates.append(os.getcwd())
-    return candidates[0]
+    root = os.path.realpath(default_workspace)
+    if not folder_name or os.path.basename(folder_name) != folder_name or folder_name in (".", ".."):
+        return None
+    if not req_dir or os.path.realpath(req_dir) != root or os.path.dirname(root) == root:
+        return None
+    path = os.path.realpath(os.path.join(root, folder_name))
+    if os.path.dirname(path) != root or path == os.path.realpath(os.path.expanduser("~")):
+        return None
+    return path if os.path.isdir(path) else None
 
 def run_native_session(hub, token, dispatch_id, session_token, payload, default_workspace):
-    backend = payload.get("backend", "claude")
+    backend = payload.get("backend", "")
     prompt = payload.get("prompt", "")
     system_prompt = payload.get("system_prompt", "")
     workdir = resolve_workdir(default_workspace, payload)
+    if not workdir:
+        return False, "The requested checkout is unavailable under the paired workspace."
     model = payload.get("model")
 
     env = augmented_env({
@@ -935,6 +953,7 @@ def main():
     p.add_argument("--name", default=socket.gethostname(), help="Friendly machine name")
     p.add_argument("--workspace", default=os.getcwd(), help="Default workspace folder on this machine")
     args = p.parse_args()
+    args.workspace = os.path.realpath(args.workspace)
 
     state_path = os.path.expanduser("~/.helm-runner.json")
     token = None
@@ -947,7 +966,7 @@ def main():
             pass
 
     harnesses = detect_harnesses()
-    caps = detect_capabilities()
+    caps = detect_capabilities(args.workspace)
     os_name = {"Darwin": "macOS", "Linux": "Linux", "Windows": "Windows"}.get(platform.system(), platform.system())
 
     if not token:
@@ -964,7 +983,9 @@ def main():
             "workspace_root": args.workspace,
         })
         token = res["auth_token"]
-        with open(state_path, "w") as f:
+        with open(state_path, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+            if os.name == "posix":
+                os.fchmod(f.fileno(), 0o600)
             json.dump({"hub": args.hub.rstrip("/"), "auth_token": token, "machine_id": res["machine_id"]}, f)
         print(f"Paired '{res['name']}' ({os_name}) -> {args.hub} | harnesses: {', '.join(harnesses) or 'none'}")
 
@@ -975,7 +996,7 @@ def main():
             now = time.time()
             if now - last_hb >= 15:
                 api_request(args.hub, "/api/v1/machines/heartbeat", "POST", token, {
-                    "os": os_name, "harnesses": detect_harnesses(), "capabilities": detect_capabilities(), "active_task": ""
+                    "os": os_name, "harnesses": detect_harnesses(), "capabilities": detect_capabilities(args.workspace), "active_task": ""
                 })
                 last_hb = now
             poll = api_request(args.hub, "/api/v1/machines/poll", "GET", token)

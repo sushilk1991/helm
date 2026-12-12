@@ -84,6 +84,10 @@ public struct AgentWorkerRunner: Sendable {
             return lowDiskOutcome
         }
 
+        if task.taskKind == .delivery {
+            return await deliver(project: project, agent: agent, task: task, onProgress: onProgress)
+        }
+
         // 2. Transition agent state -> thinking
         try? await database.updateAgentState(id: agent.id, state: .thinking)
 

@@ -452,6 +452,18 @@ extension HelmDatabase {
 
     // MARK: - Machines Registry (Tailscale Fleet)
 
+    // Recheck inside the write transaction. Two clients may have read the same pending row.
+    func consumePairingCode(_ machine: MachineNode) throws -> Bool {
+        try inTransaction {
+            guard let pending = try fetchMachine(id: machine.id), pending.role == .remote,
+                  pending.status == .pairing, pending.pairingCode == machine.pairingCode else { return false }
+            var paired = machine
+            paired.pairingCode = MachineNode.generatePairingCode()
+            try upsertMachine(paired)
+            return true
+        }
+    }
+
     public func upsertMachine(_ machine: MachineNode) throws {
         let sql = """
         INSERT INTO machines (

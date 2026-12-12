@@ -935,12 +935,8 @@ public final class HelmWorkspaceStore {
 
     public func connectThisMacToHub(hubURL: String, pairingCode: String) async throws {
         let trimmedCode = pairingCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cfg: HelmNodeClient.Config
-        if trimmedCode.isEmpty {
-            cfg = try await RemoteHubClient.quickJoinTailnet(hubURL: hubURL)
-        } else {
-            cfg = try await controlPlane.nodeClient.pair(hubURL: hubURL, pairingCode: trimmedCode)
-        }
+        guard !trimmedCode.isEmpty else { throw ControlPlaneError.invalidInput("Enter the pairing code from Machines.") }
+        let cfg = try await controlPlane.nodeClient.pair(hubURL: hubURL, pairingCode: trimmedCode)
         await activateRemoteHubSession(config: cfg)
     }
 

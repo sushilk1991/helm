@@ -36,6 +36,29 @@ extension AgentWorkerRunner {
             activeDispatchCountByMachine: activeCounts,
             existingThread: existingThread
         )
+        // Fail closed on any blocked placement: an explicit override or pin
+        // that is unknown/offline, lacks the requested provider, or lacks
+        // this repo must not execute locally or on another remote machine.
+        if let failure = decision.failure {
+            try? await database.insertAgentWorkEntry(AgentWorkEntry(
+                projectID: project.id,
+                agentID: agent.id,
+                agentName: agent.name,
+                taskID: task.id,
+                taskTitle: task.title,
+                stepNumber: 1,
+                phase: .failed,
+                summary: "Fleet placement blocked: \(failure.message)",
+                toolName: "FleetScheduler · \(decision.backend.rawValue)"
+            ))
+            return .hold(
+                kind: .providerFailure,
+                severity: .critical,
+                title: "Fleet Placement Blocked",
+                summary: failure.message,
+                options: ["retry", "redirect", "abort"]
+            )
+        }
         let effectiveBackend = decision.backend
         let chosenMachineName = decision.displayMachineName
         let chosenMachineID = decision.machine?.id
@@ -61,9 +84,6 @@ extension AgentWorkerRunner {
             projectID: project.id,
             toAgentID: agent.id
         )) ?? []
-        if !unreadMail.isEmpty {
-            try? await database.markMailDelivered(ids: unreadMail.map(\.id))
-        }
 
         // 3. Build compact, high-signal prompt (delta only when resuming native session)
         var sections: [String] = []
@@ -108,7 +128,7 @@ extension AgentWorkerRunner {
 
         // Remote execution when FleetScheduler selects an online remote Tailscale machine
         if decision.isRemote, let remoteMachine = decision.machine {
-            return await executeOnRemoteMachine(
+            let outcome = await executeOnRemoteMachine(
                 machine: remoteMachine,
                 backend: effectiveBackend,
                 placementReason: decision.reason,
@@ -121,6 +141,10 @@ extension AgentWorkerRunner {
                 systemPrompt: orchestratorSkill,
                 resumedSessionID: resumedSessionID
             )
+            if case .completed = outcome, !unreadMail.isEmpty {
+                try? await database.markMailDelivered(ids: unreadMail.map(\.id))
+            }
+            return outcome
         }
 
         // Local execution on This Mac
@@ -228,9 +252,13 @@ extension AgentWorkerRunner {
             )
 
             // Fenced completion check
-            let accepted = (try? await database.completeDispatchFenced(dispatchID: dispatchID, status: .completed)) ?? true
+            let accepted = (try? await database.completeDispatchFenced(dispatchID: dispatchID, status: .completed)) ?? false
             if !accepted {
                 return .retryableError(toolName: "fenced", argumentsJSON: "{}", message: "Dispatch superseded by newer attempt.")
+            }
+
+            if !unreadMail.isEmpty {
+                try? await database.markMailDelivered(ids: unreadMail.map(\.id))
             }
 
             // Record into shared Work Ledger so teammates immediately know what this agent did
@@ -336,13 +364,27 @@ extension AgentWorkerRunner {
         systemPrompt: String,
         resumedSessionID: String?
     ) async -> WorkerOutcome {
+        // Never substitute this Mac's project path for a remote workspace
+        // root the machine has not advertised: that path is meaningless (or
+        // coincidentally wrong) on the remote. Fail before enqueueing.
+        let remoteWorkspaceRoot = machine.defaultWorkspaceRoot?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard FleetScheduler.isValidRemoteWorkspaceRoot(remoteWorkspaceRoot) else {
+            return .hold(
+                kind: .providerFailure,
+                severity: .critical,
+                title: "Remote Workspace Missing (\(machine.name))",
+                summary: "Machine '\(machine.name)' has no valid advertised workspace root, so repo '\(project.workspaceRoot.lastPathComponent)' cannot be resolved exactly there.",
+                options: ["retry", "redirect", "abort"]
+            )
+        }
         let payloadDict: [String: Any] = [
             "agent_name": agent.name,
             "backend": backend.rawValue,
             "model": agent.modelOverride ?? "",
             "prompt": prompt,
             "system_prompt": systemPrompt,
-            "working_directory": machine.defaultWorkspaceRoot ?? project.workspaceRoot.path,
+            "working_directory": remoteWorkspaceRoot,
             "project_folder_name": project.workspaceRoot.lastPathComponent,
             "resumed_session_id": resumedSessionID ?? "",
             "task_title": task.title,
@@ -393,7 +435,7 @@ extension AgentWorkerRunner {
                 switch current.status {
                 case .completed:
                     let ledger = (try? await database.listWorkLedger(projectID: project.id, afterSeq: 0, limit: 10)) ?? []
-                    let latest = ledger.last(where: { $0.taskID == task.id || $0.agentID == agent.id })
+                    let latest = ledger.last(where: { $0.taskID == task.id })
                     return .completed(
                         summary: latest?.summary ?? "Completed on \(machine.name).",
                         sharedWrites: [],
@@ -401,7 +443,7 @@ extension AgentWorkerRunner {
                     )
                 case .failed:
                     let ledger = (try? await database.listWorkLedger(projectID: project.id, afterSeq: 0, limit: 10)) ?? []
-                    let errDetail = ledger.last(where: { $0.taskID == task.id || $0.agentID == agent.id })?.summary
+                    let errDetail = ledger.last(where: { $0.taskID == task.id })?.summary
                         ?? "Remote dispatch on '\(machine.name)' reported failure."
                     return .hold(
                         kind: .providerFailure,

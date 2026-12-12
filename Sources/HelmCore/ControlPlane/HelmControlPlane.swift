@@ -667,6 +667,7 @@ public final class HelmControlPlane: Sendable {
         guard let project = try await database.fetchProject(id: projectID) else {
             throw ControlPlaneError.projectNotFound(projectID)
         }
+        if senderKind == .user { try await database.requireNoPendingDelivery(projectID: projectID) }
         let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
         let agents = try await database.listAgents(projectID: projectID)
         try await validateChatMessageFields(

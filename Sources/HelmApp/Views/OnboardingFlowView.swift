@@ -26,7 +26,7 @@ public struct OnboardingFlowView: View {
     @State private var showCustomizeOptions: Bool = false
 
     @State private var discoveredRepos: [URL] = []
-    @State private var joiningHubURL: String?
+    @State private var joiningHub: DiscoveredHelmHub?
     @State private var errorMessage: String?
     @State private var isCreating: Bool = false
 
@@ -93,6 +93,15 @@ public struct OnboardingFlowView: View {
             Task {
                 await store.scanTailscaleHubs()
             }
+        }
+        .sheet(item: $joiningHub) { hub in
+            JoinHubSheet(store: store, initialURL: hub.hubURL)
+                .onChange(of: store.isConnectedAsRemoteNode) { _, connected in
+                    if connected {
+                        joiningHub = nil
+                        store.completeOnboarding()
+                    }
+                }
         }
         .sheet(isPresented: Binding(
             get: { store.cliAuthManager.showSignInSheet },
@@ -188,7 +197,7 @@ public struct OnboardingFlowView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 4)
 
-            // Instant 1-Click Join when an existing Helm Hub is detected on Tailscale
+            // Explicit pairing when an existing Helm Hub is detected on Tailscale
             if !store.discoveredTailscaleHubs.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
@@ -220,17 +229,8 @@ public struct OnboardingFlowView: View {
 
                             Spacer(minLength: 8)
 
-                            Button {
-                                joinHub(hub)
-                            } label: {
-                                if joiningHubURL == hub.hubURL {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Text("Join & Sync")
-                                }
-                            }
-                            .buttonStyle(HelmPrimaryButtonStyle())
-                            .disabled(joiningHubURL != nil)
+                            Button("Pair…") { joiningHub = hub }
+                                .buttonStyle(HelmPrimaryButtonStyle())
                         }
                         .padding(12)
                         .helmCard(cornerRadius: HelmRadius.panel, accentBorder: HelmAccent.primary.opacity(0.38))
@@ -829,20 +829,6 @@ public struct OnboardingFlowView: View {
             projectName = url.lastPathComponent
             didManuallyEditName = false
             errorMessage = nil
-        }
-    }
-
-    private func joinHub(_ hub: DiscoveredHelmHub) {
-        joiningHubURL = hub.hubURL
-        errorMessage = nil
-        Task {
-            do {
-                try await store.quickConnectToDiscoveredHub(hub)
-                store.completeOnboarding()
-            } catch {
-                errorMessage = error.localizedDescription
-                joiningHubURL = nil
-            }
         }
     }
 

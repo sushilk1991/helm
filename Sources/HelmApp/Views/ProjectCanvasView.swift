@@ -20,6 +20,7 @@ public struct ProjectCanvasView: View {
         case needsAttention = "Needs Attention"
         case active = "Active"
         case completed = "Completed"
+        case cancelled = "Cancelled"
         var id: String { rawValue }
     }
 
@@ -29,6 +30,8 @@ public struct ProjectCanvasView: View {
     @State private var isLiveWorkExpanded: Bool = false
     @State private var dismissedExceptionIDs: Set<UUID> = []
     @State private var saveAsRoutineSeed: RoutineEditorSeed?
+    @State private var showPairing = false
+    @State private var showChecklist = false
     @State private var taskFilter: TaskFilter = .all
     @State private var showTaskDetailDrawer: Bool = false
     @State private var showAddMemoryComposer: Bool = false
@@ -69,6 +72,14 @@ public struct ProjectCanvasView: View {
 
                     switch store.canvasMode {
                     case .chat:
+                        ConversationChecklist(
+                            tasks: ConversationChecklist.items(store.selectedProjectTasks, channel: store.selectedChatChannel),
+                            agents: store.selectedProjectAgents
+                        ) { id in
+                            store.selectTask(id)
+                            showTaskDetailDrawer = true
+                        }
+                        .id(Conversation(projectID: project.id, channel: store.selectedChatChannel))
                         chatFeedArea(project: project)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -246,6 +257,12 @@ public struct ProjectCanvasView: View {
                 }
                 .buttonStyle(HelmSecondaryButtonStyle())
                 .help("Pause active autonomous work (⌘.)")
+            } else if !store.isConnectedAsRemoteNode,
+                      store.selectedProjectTasks.contains(where: { $0.taskKind == .delivery && $0.status == .queued }) {
+                Button("Resume checklist") {
+                    Task { await store.startSelectedProject() }
+                }
+                .buttonStyle(HelmPrimaryButtonStyle())
             }
 
             if let configureAgent = directAgent {
@@ -784,7 +801,9 @@ public struct ProjectCanvasView: View {
                     Label("Copy reply", systemImage: "doc.on.doc")
                 }
 
-                if online.count > 1 {
+                if online.count > 1, !store.selectedProjectTasks.contains(where: {
+                    $0.id == message.relatedTaskID && $0.taskKind == .delivery
+                }) {
                     Menu {
                         Button {
                             let msgs = store.selectedChatMessages
@@ -1079,7 +1098,9 @@ public struct ProjectCanvasView: View {
 
                     Spacer(minLength: 0)
 
-                    if online.count > 1 {
+                    if online.count > 1, !store.selectedProjectTasks.contains(where: {
+                        $0.id == (liveDispatch?.taskID ?? latest?.taskID) && $0.taskKind == .delivery
+                    }) {
                         Menu {
                             ForEach(online.filter { $0.id != liveDispatch?.machineID }) { target in
                                 Button {
@@ -1332,6 +1353,20 @@ public struct ProjectCanvasView: View {
 
                 // Integrated bottom control bar inside the composer card
                 HStack(spacing: 8) {
+                    if channel == .crew && !store.isConnectedAsRemoteNode {
+                        Button { showChecklist = true } label: {
+                            Label("Build & review", systemImage: "checklist")
+                                .font(HelmType.meta(textScale, weight: .semibold))
+                                .foregroundStyle(HelmAccent.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Turn this draft into a local checklist with independent review")
+                        .sheet(isPresented: $showChecklist) {
+                            BuildChecklistSheet(store: store, project: project, draft: composerText) {
+                                composerDrafts[conversation] = nil
+                            }
+                        }
+                    }
                     if !online.isEmpty {
                         Menu {
                             if online.count > 1 {
@@ -1554,15 +1589,16 @@ public struct ProjectCanvasView: View {
 
     private func tasksCanvasView(project: Project) -> some View {
         let allTasks = store.selectedProjectTasks.sorted { $0.updatedAt > $1.updatedAt }
-        let attentionCount = allTasks.filter { $0.status == .needsHuman || $0.status == .failed || $0.status == .blocked }.count
+        let attentionCount = allTasks.filter { $0.status == .needsHuman || $0.status == .failed || $0.status == .outcomeUnknown || $0.status == .blocked }.count
         let activeCount = allTasks.filter { $0.status == .running || $0.status == .queued }.count
-        let completedCount = allTasks.filter { $0.status == .done || $0.status == .cancelled }.count
+        let completedCount = allTasks.filter { $0.status == .done }.count
         let filteredTasks: [DelegatedTask] = allTasks.filter { task in
             switch taskFilter {
             case .all: return true
-            case .needsAttention: return task.status == .needsHuman || task.status == .failed || task.status == .blocked
+            case .needsAttention: return task.status == .needsHuman || task.status == .failed || task.status == .outcomeUnknown || task.status == .blocked
             case .active: return task.status == .running || task.status == .queued
-            case .completed: return task.status == .done || task.status == .cancelled
+            case .completed: return task.status == .done
+            case .cancelled: return task.status == .cancelled
             }
         }
         let tasksByID = Dictionary(uniqueKeysWithValues: allTasks.map { ($0.id, $0) })
@@ -1586,6 +1622,8 @@ public struct ProjectCanvasView: View {
                         taskFilterPill(.needsAttention, count: attentionCount, tint: attentionCount > 0 ? HelmSemantic.attention : nil)
                         taskFilterPill(.active, count: activeCount, tint: activeCount > 0 ? HelmSemantic.steady : nil)
                         taskFilterPill(.completed, count: completedCount)
+                        let cancelled = allTasks.filter { $0.status == .cancelled }.count
+                        if cancelled > 0 || taskFilter == .cancelled { taskFilterPill(.cancelled, count: cancelled) }
                         Spacer(minLength: 0)
                     }
 
@@ -1605,7 +1643,7 @@ public struct ProjectCanvasView: View {
                             let agent = agentsByID[task.assignedAgentID]
                             let ledger = store.ledgerEntry(forTaskID: task.id)
                             let unblocks = allTasks.filter { $0.waitingOn.contains(task.id) }
-                            let needsAction = task.status == .needsHuman || task.status == .failed || task.status == .blocked
+                            let needsAction = task.status == .needsHuman || task.status == .failed || task.status == .outcomeUnknown || task.status == .blocked
 
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(alignment: .top, spacing: 10) {
@@ -1667,29 +1705,31 @@ public struct ProjectCanvasView: View {
                                         }
                                         .buttonStyle(HelmSecondaryButtonStyle())
 
-                                        Button {
-                                            Task {
-                                                await store.rerouteTaskToMachine(
-                                                    projectID: project.id,
-                                                    taskID: task.id,
-                                                    targetMachineID: nil,
-                                                    channel: task.conversationChannel,
-                                                    agentID: task.assignedAgentID
-                                                )
+                                        if task.taskKind != .delivery {
+                                            Button {
+                                                Task {
+                                                    await store.rerouteTaskToMachine(
+                                                        projectID: project.id,
+                                                        taskID: task.id,
+                                                        targetMachineID: nil,
+                                                        channel: task.conversationChannel,
+                                                        agentID: task.assignedAgentID
+                                                    )
+                                                }
+                                            } label: {
+                                                Label("Retry", systemImage: "arrow.clockwise")
                                             }
-                                        } label: {
-                                            Label("Retry", systemImage: "arrow.clockwise")
-                                        }
-                                        .buttonStyle(HelmTintedButtonStyle())
+                                            .buttonStyle(HelmTintedButtonStyle())
 
-                                        Button {
-                                            Task { await store.cancelOrDismissTask(taskID: task.id) }
-                                        } label: {
-                                            Text("Dismiss")
-                                                .font(HelmType.meta(textScale, weight: .medium))
-                                                .foregroundStyle(HelmInk.secondary)
+                                            Button {
+                                                Task { await store.cancelOrDismissTask(taskID: task.id) }
+                                            } label: {
+                                                Text("Dismiss")
+                                                    .font(HelmType.meta(textScale, weight: .medium))
+                                                    .foregroundStyle(HelmInk.secondary)
+                                            }
+                                            .buttonStyle(.plain)
                                         }
-                                        .buttonStyle(.plain)
                                     }
                                     .padding(.top, 2)
                                 }
@@ -1759,7 +1799,7 @@ public struct ProjectCanvasView: View {
         let steps = store.workEntries(forTaskID: task.id)
         let linkedAlert = store.selectedProjectOpenExceptions.first(where: { $0.taskID == task.id })
         let online = store.onlineMachines
-        let needsAction = task.status == .needsHuman || task.status == .failed || task.status == .blocked
+        let needsAction = task.status == .needsHuman || task.status == .failed || task.status == .outcomeUnknown || task.status == .blocked
 
         return GeometryReader { geo in
             let panelWidth = min(560, max(400, geo.size.width * 0.54))
@@ -1837,48 +1877,50 @@ public struct ProjectCanvasView: View {
                         }
                         .buttonStyle(HelmSecondaryButtonStyle())
 
-                        Menu {
-                            Button {
-                                showTaskDetailDrawer = false
-                                Task {
-                                    await store.rerouteTaskToMachine(
-                                        projectID: project.id,
-                                        taskID: task.id,
-                                        targetMachineID: nil,
-                                        channel: task.conversationChannel,
-                                        agentID: task.assignedAgentID
-                                    )
-                                }
-                            } label: {
-                                Label("Auto (Smart Compute)", systemImage: "sparkles")
-                            }
-                            Divider()
-                            ForEach(online) { machine in
+                        if task.taskKind != .delivery {
+                            Menu {
                                 Button {
                                     showTaskDetailDrawer = false
                                     Task {
                                         await store.rerouteTaskToMachine(
                                             projectID: project.id,
                                             taskID: task.id,
-                                            targetMachineID: machine.id,
+                                            targetMachineID: nil,
                                             channel: task.conversationChannel,
                                             agentID: task.assignedAgentID
                                         )
                                     }
                                 } label: {
-                                    Text("\(machine.name) · \(machine.compactLoadSummary)")
+                                    Label("Auto (Smart Compute)", systemImage: "sparkles")
                                 }
+                                Divider()
+                                ForEach(online) { machine in
+                                    Button {
+                                        showTaskDetailDrawer = false
+                                        Task {
+                                            await store.rerouteTaskToMachine(
+                                                projectID: project.id,
+                                                taskID: task.id,
+                                                targetMachineID: machine.id,
+                                                channel: task.conversationChannel,
+                                                agentID: task.assignedAgentID
+                                            )
+                                        }
+                                    } label: {
+                                        Text("\(machine.name) · \(machine.compactLoadSummary)")
+                                    }
+                                }
+                            } label: {
+                                Label(needsAction ? "Retry on…" : "Re-run on…", systemImage: "arrow.clockwise")
+                                    .font(HelmType.label(textScale, weight: .medium))
                             }
-                        } label: {
-                            Label(needsAction ? "Retry on…" : "Re-run on…", systemImage: "arrow.clockwise")
-                                .font(HelmType.label(textScale, weight: .medium))
+                            .menuStyle(.borderlessButton)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+                            .fixedSize()
                         }
-                        .menuStyle(.borderlessButton)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
-                        .fixedSize()
 
                         Spacer(minLength: 4)
 
@@ -1887,7 +1929,7 @@ public struct ProjectCanvasView: View {
                                 showTaskDetailDrawer = false
                                 Task { await store.cancelOrDismissTask(taskID: task.id) }
                             } label: {
-                                Text("Dismiss")
+                                Text(task.taskKind == .delivery ? "Cancel checklist" : "Dismiss")
                                     .font(HelmType.meta(textScale, weight: .semibold))
                                     .foregroundStyle(HelmSemantic.critical)
                             }
@@ -2240,13 +2282,12 @@ public struct ProjectCanvasView: View {
                     .frame(maxWidth: 420)
                 HStack(spacing: 10) {
                     Button {
-                        Task {
-                            try? await store.quickConnectToDiscoveredHub(hub)
-                        }
+                        showPairing = true
                     } label: {
                         Label("Sync with \(hub.hubName)", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .buttonStyle(HelmPrimaryButtonStyle())
+                    .sheet(isPresented: $showPairing) { JoinHubSheet(store: store, initialURL: hub.hubURL) }
 
                     Button {
                         store.showNewProjectSheet = true

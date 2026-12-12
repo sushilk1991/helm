@@ -214,7 +214,7 @@ public struct RoutinesCanvasView: View {
                                 .foregroundStyle(HelmInk.secondary)
                         }
                     }
-                    if routine.triggerKind == .webhook {
+                    if routine.triggerKind == .webhook && !store.isConnectedAsRemoteNode {
                         let hookURL = "\(store.activeHubDisplayURL)/api/v1/hooks/\(routine.id.uuidString)"
                         let curlCmd = "curl -X POST \(hookURL) -H \"Authorization: Bearer \(routine.webhookToken ?? "<token>")\" -H \"Content-Type: application/json\" -d '{\"message\":\"Run check\"}'"
                         HStack(spacing: 8) {

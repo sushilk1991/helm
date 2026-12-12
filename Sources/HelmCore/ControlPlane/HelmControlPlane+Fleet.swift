@@ -4,8 +4,8 @@ extension HelmControlPlane {
 
     // MARK: - Hub Lifecycle & Tailscale Fleet
 
-    public func startHub(port: UInt16 = HelmHubServer.defaultPort) async {
-        let delegate = HelmHubDelegate(
+    func makeHubDelegate() -> HelmHubDelegate {
+        HelmHubDelegate(
             onDelegateTask: { [weak self] projectID, targetAgentID, targetMachineID, prompt, fromAgentName in
                 guard let self else { return "Hub unavailable." }
                 return try await self.executeDelegatedSubtask(
@@ -74,9 +74,16 @@ extension HelmControlPlane {
                 case "approve": res = .approve
                 case "retry": res = .retry
                 case "redirect": res = .redirect(note: note ?? "Continue with updated guidance.")
-                default: res = .abort
+                case "abort": res = .abort
+                default: throw ControlPlaneError.invalidInput("Unknown resolution.")
                 }
-                _ = try await self.resolveException(exceptionID: exceptionID, resolution: res)
+                let resolved = try await self.resolveException(exceptionID: exceptionID, resolution: res)
+                if res != .abort, let taskID = resolved.taskID,
+                   let task = try await self.database.fetchTask(id: taskID),
+                   task.status == .queued, task.taskKind == .delivery,
+                   try await self.database.listExceptions(projectID: resolved.projectID, openOnly: true).isEmpty {
+                    try await self.startProject(projectID: resolved.projectID)
+                }
             },
             onClientSetAgentMachine: { [weak self] agentID, machineID in
                 guard let self else { return }
@@ -111,7 +118,10 @@ extension HelmControlPlane {
                 return try HelmJSON.makeEncoder().encode(run)
             }
         )
-        await hubServer.setDelegate(delegate)
+    }
+
+    public func startHub(port: UInt16 = HelmHubServer.defaultPort) async {
+        await hubServer.setDelegate(makeHubDelegate())
         do {
             try await hubServer.start(preferredPort: port)
             self.hubRunning = await hubServer.isRunning
@@ -345,6 +355,9 @@ extension HelmControlPlane {
         var resolvedAgentID = agentID
 
         if let taskID {
+            guard try await database.fetchTask(id: taskID)?.taskKind != .delivery else {
+                throw ControlPlaneError.invalidInput("Resume the checklist to preserve its verification steps.")
+            }
             try? await database.fenceActiveDispatches(taskID: taskID)
             for idx in liveActivities.indices where liveActivities[idx].taskID == taskID && liveActivities[idx].isRunning {
                 liveActivities[idx].isRunning = false
@@ -377,6 +390,13 @@ extension HelmControlPlane {
     }
 
     public func cancelOrDismissTask(taskID: UUID) async throws {
+        if let task = try await database.fetchTask(id: taskID), task.taskKind == .delivery {
+            guard ![.done, .cancelled, .failed].contains(task.status) else { return }
+            try await pauseProject(projectID: task.projectID)
+            try await database.abortDelivery(containing: task)
+            try await refreshProjectFleetState(projectID: task.projectID)
+            return
+        }
         try? await database.fenceActiveDispatches(taskID: taskID)
         for idx in liveActivities.indices where liveActivities[idx].taskID == taskID && liveActivities[idx].isRunning {
             liveActivities[idx].isRunning = false

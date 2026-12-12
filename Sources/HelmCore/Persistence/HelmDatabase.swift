@@ -110,6 +110,9 @@ public actor HelmDatabase {
                     if lockedVersion < 6 {
                         try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV6SQL)
                     }
+                    if lockedVersion < 7 {
+                        try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV7SQL)
+                    }
                     try Self.execRaw(on: opened, sql: "PRAGMA user_version = \(HelmDatabaseSchema.currentVersion);")
                 }
                 try Self.execRaw(on: opened, sql: "COMMIT;")
@@ -343,7 +346,20 @@ public actor HelmDatabase {
 
     // MARK: - Tasks
 
+    func requireNoPendingDelivery(projectID: UUID) throws {
+        let stmt = try prepare("""
+        SELECT 1 FROM tasks WHERE project_id = ? AND task_kind = 'delivery'
+          AND status NOT IN ('done','failed','cancelled') LIMIT 1;
+        """)
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: projectID.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw ControlPlaneError.invalidInput("Finish or cancel the active checklist before sending more work.")
+        }
+    }
+
     public func insertTask(_ task: DelegatedTask) throws {
+        if task.taskKind != .delivery { try requireNoPendingDelivery(projectID: task.projectID) }
         let waitingJSON = try encodeJSONString(task.waitingOn)
         let artifactsJSON = try encodeJSONString(task.artifactPaths)
         let sql = """
@@ -351,8 +367,8 @@ public actor HelmDatabase {
             id, project_id, parent_task_id, assigned_agent_id, created_by_agent_id,
             title, instructions, status, waiting_on_json, attempt_count, max_attempts,
             has_external_side_effect, result_summary, error_summary, artifact_paths_json,
-            created_at, updated_at, started_at, completed_at, task_kind
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            created_at, updated_at, started_at, completed_at, task_kind, delivery_check
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -376,6 +392,7 @@ public actor HelmDatabase {
         try bindOptionalDouble(stmt, index: 18, value: task.startedAt?.timeIntervalSince1970)
         try bindOptionalDouble(stmt, index: 19, value: task.completedAt?.timeIntervalSince1970)
         try bindText(stmt, index: 20, value: task.taskKind.rawValue)
+        try bindOptionalText(stmt, index: 21, value: task.deliveryCheck?.rawValue)
         try stepDone(stmt)
     }
 
@@ -384,7 +401,7 @@ public actor HelmDatabase {
         SELECT id, project_id, parent_task_id, assigned_agent_id, created_by_agent_id,
                title, instructions, status, waiting_on_json, attempt_count, max_attempts,
                has_external_side_effect, result_summary, error_summary, artifact_paths_json,
-               created_at, updated_at, started_at, completed_at, task_kind
+               created_at, updated_at, started_at, completed_at, task_kind, delivery_check
         FROM tasks WHERE id = ?;
         """
         let stmt = try prepare(sql)
@@ -405,7 +422,7 @@ public actor HelmDatabase {
             SELECT id, project_id, parent_task_id, assigned_agent_id, created_by_agent_id,
                    title, instructions, status, waiting_on_json, attempt_count, max_attempts,
                    has_external_side_effect, result_summary, error_summary, artifact_paths_json,
-                   created_at, updated_at, started_at, completed_at, task_kind
+                   created_at, updated_at, started_at, completed_at, task_kind, delivery_check
             FROM tasks WHERE project_id = ? AND status = ? ORDER BY created_at ASC;
             """
         } else {
@@ -413,7 +430,7 @@ public actor HelmDatabase {
             SELECT id, project_id, parent_task_id, assigned_agent_id, created_by_agent_id,
                    title, instructions, status, waiting_on_json, attempt_count, max_attempts,
                    has_external_side_effect, result_summary, error_summary, artifact_paths_json,
-                   created_at, updated_at, started_at, completed_at, task_kind
+                   created_at, updated_at, started_at, completed_at, task_kind, delivery_check
             FROM tasks WHERE project_id = ? ORDER BY created_at ASC;
             """
         }
@@ -1166,6 +1183,9 @@ public actor HelmDatabase {
             if let taskID = alert.taskID, var task = try fetchTask(id: taskID) {
                 applyResolution(resolution, to: &task, includeBlockedAndFailed: true, resolvedAt: resolvedAt)
                 try updateTask(task)
+                if resolution == .abort, task.taskKind == .delivery {
+                    try cancelDeliveryBatch(containing: task, at: resolvedAt)
+                }
             }
 
             let remainingOpen = try listExceptions(projectID: alert.projectID, openOnly: true)
@@ -1743,6 +1763,11 @@ public actor HelmDatabase {
         let startedAt = columnOptionalDouble(stmt, index: 17).map(Date.init(timeIntervalSince1970:))
         let completedAt = columnOptionalDouble(stmt, index: 18).map(Date.init(timeIntervalSince1970:))
         let taskKind = columnText(stmt, index: 19).flatMap(DelegatedTaskKind.init(rawValue:)) ?? .goal
+        let check = columnText(stmt, index: 20)
+        let deliveryCheck = check.flatMap(DeliveryCheck.init(rawValue:))
+        guard check == nil || deliveryCheck != nil else {
+            throw HelmDatabaseError.invalidData("Unknown delivery check")
+        }
         return DelegatedTask(
             id: id,
             projectID: projectID,
@@ -1763,7 +1788,7 @@ public actor HelmDatabase {
             updatedAt: updatedAt,
             startedAt: startedAt,
             completedAt: completedAt,
-            taskKind: taskKind
+            taskKind: taskKind, deliveryCheck: deliveryCheck
         )
     }
 

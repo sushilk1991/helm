@@ -4,10 +4,38 @@ extension HelmHubServer {
 
     // MARK: - Multi-Client Synced Control Plane Routes
 
+    /// Placeholder substituted for every credential in client-facing payloads. Clients that echo it
+    /// back (e.g. re-saving a webhook routine) get the stored secret preserved server-side.
+    public static let redactedSecretPlaceholder = "[redacted]"
+
+    /// A client is authorized only when its bearer matches a remote machine that completed explicit
+    /// code pairing. Machines still in `.pairing` hold an issued-but-undelivered token, and the local
+    /// Hub row's token is never handed out, so neither may drive the client API.
+    internal func authenticatePairedClient(_ req: HTTPRequest) async -> MachineNode? {
+        guard let token = req.bearerToken, !token.isEmpty,
+              let machine = try? await database.fetchMachineByToken(token),
+              machine.role == .remote,
+              machine.status != .pairing else {
+            return nil
+        }
+        return machine
+    }
+
     internal func handleClientSyncRoute(_ req: HTTPRequest, path: String) async -> HTTPResponse {
-        // 1-click same-Tailnet join for Helm.app on another Mac the user owns (reuses existing node by hostname/IP or creates one)
-        if req.method == "POST", path == "/api/v1/machines/join-tailnet" {
-            return await handleTailnetQuickJoin(req)
+        // Retired: it minted a machine + bearer for any unauthenticated caller that could reach the port.
+        if path == "/api/v1/machines/join-tailnet" {
+            return .json(410, [
+                "error": "Quick join was retired. Pair this device with a pairing code from the Hub's Machines view.",
+            ])
+        }
+
+        guard let client = await authenticatePairedClient(req) else {
+            return .json(401, ["error": "Paired device token required. Pair this device with a pairing code first."])
+        }
+
+        let isDecision = req.method == "POST" && path.hasPrefix("/api/v1/client/exceptions/") && path.hasSuffix("/resolve")
+        if client.osName == "iOS", path != "/api/v1/client/snapshot", !isDecision {
+            return .json(403, ["error": "Phone access is limited to monitoring and decisions."])
         }
 
         if req.method == "GET", path == "/api/v1/client/snapshot" {
@@ -15,7 +43,11 @@ extension HelmHubServer {
                   let data = await provider() else {
                 return .json(503, ["error": "Client snapshot unavailable."])
             }
-            return .jsonData(200, data)
+            // Fail closed: if the snapshot cannot be decoded for redaction, send nothing.
+            guard let redacted = Self.redactedClientSnapshot(data, phoneOnly: client.osName == "iOS") else {
+                return .json(503, ["error": "Client snapshot unavailable."])
+            }
+            return .jsonData(200, redacted)
         }
 
         if req.method == "POST", path == "/api/v1/client/chat/send" {
@@ -61,13 +93,16 @@ extension HelmHubServer {
             }
         }
 
-        if req.method == "POST", path.hasPrefix("/api/v1/client/exceptions/"), path.hasSuffix("/resolve") {
+        if isDecision {
             let parts = path.split(separator: "/").map(String.init)
             guard parts.count == 6, let exID = UUID(uuidString: parts[4]) else {
                 return .json(400, ["error": "Invalid exception ID."])
             }
             let body = req.jsonObject ?? [:]
-            let action = (body["action"] as? String) ?? "approve"
+            guard let action = body["action"] as? String,
+                  ["approve", "redirect", "retry", "abort"].contains(action) else {
+                return .json(400, ["error": "Explicit resolution required."])
+            }
             let note = body["note"] as? String
             guard let delegate, let handler = delegate.onClientResolveException else {
                 return .json(503, ["error": "Exception resolution unavailable."])
@@ -140,7 +175,8 @@ extension HelmHubServer {
                 return .json(503, ["error": "Routine save unavailable."])
             }
             do {
-                let data = try await handler(req.body)
+                let body = await restoringRedactedRoutineSecrets(req.body)
+                let data = try await handler(body)
                 return .jsonData(200, data)
             } catch {
                 return .json(500, ["error": error.localizedDescription])
@@ -182,57 +218,76 @@ extension HelmHubServer {
         return .json(404, ["error": "Not found: \(path)"])
     }
 
-    private func handleTailnetQuickJoin(_ req: HTTPRequest) async -> HTTPResponse {
-        let body = req.jsonObject ?? [:]
-        let name = ((body["name"] as? String) ?? "Remote Mac").trimmingCharacters(in: .whitespacesAndNewlines)
-        let hostname = ((body["hostname"] as? String) ?? name).trimmingCharacters(in: .whitespacesAndNewlines)
-        let tailscaleIP = (body["tailscale_ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let osName = (body["os"] as? String) ?? "macOS"
-        let harnesses = (body["harnesses"] as? [String]) ?? []
-        let caps = (body["capabilities"] as? [String]) ?? []
-        let root = body["workspace_root"] as? String
+    // MARK: - Credential Redaction
 
-        do {
-            let existing = try await database.listMachines()
-            var target: MachineNode
-            if let matched = existing.first(where: { m in
-                m.role == .remote && (
-                    (tailscaleIP?.isEmpty == false && m.tailscaleIP == tailscaleIP)
-                        || m.hostname.lowercased() == hostname.lowercased()
-                        || m.name.lowercased() == name.lowercased()
-                )
-            }) {
-                target = matched
-            } else {
-                target = MachineNode(
-                    name: name.isEmpty ? "Remote Mac" : name,
-                    hostname: hostname.isEmpty ? name : hostname,
-                    tailscaleIP: (tailscaleIP?.isEmpty == false) ? tailscaleIP : nil,
-                    osName: osName,
-                    role: .remote,
-                    status: .online
-                )
-            }
-            if !name.isEmpty { target.name = name }
-            if !hostname.isEmpty { target.hostname = hostname }
-            if let ip = tailscaleIP, !ip.isEmpty { target.tailscaleIP = ip }
-            target.osName = osName
-            target.harnesses = harnesses
-            target.capabilities = caps
-            if let root, !root.isEmpty { target.defaultWorkspaceRoot = root }
-            target.status = .online
-            target.lastSeenAt = Date()
-            try await database.upsertMachine(target)
-            await delegate?.onMachineStateChanged()
-            return .json(200, [
-                "machine_id": target.id.uuidString,
-                "name": target.name,
-                "auth_token": target.authToken,
-                "status": "online",
-            ])
-        } catch {
-            return .json(500, ["error": error.localizedDescription])
+    /// Re-encodes a client snapshot with machine bearer tokens, pairing codes and routine webhook
+    /// tokens replaced by `redactedSecretPlaceholder`. Returns nil when the payload is not a
+    /// decodable `RemoteFleetSnapshot`, so callers never fall back to the unredacted bytes.
+    internal static func redactedClientSnapshot(_ data: Data, phoneOnly: Bool = false) -> Data? {
+        guard let snap = try? HelmJSON.makeDecoder().decode(RemoteFleetSnapshot.self, from: data) else {
+            return nil
         }
+        if phoneOnly {
+            struct Monitoring: Encodable {
+                struct ProjectSummary: Encodable { let id: UUID; let name: String }
+                let hubName: String
+                let generatedAt: Date
+                let projects: [ProjectSummary]
+                let tasksByProject: [String: [DelegatedTask]]
+                let openExceptionsByProject: [String: [ExceptionAlert]]
+                let liveActivities: [LiveDispatchActivity]
+            }
+            return try? HelmJSON.makeEncoder().encode(Monitoring(
+                hubName: snap.hubName, generatedAt: snap.generatedAt,
+                projects: snap.projects.map { .init(id: $0.id, name: $0.name) },
+                tasksByProject: snap.tasksByProject, openExceptionsByProject: snap.openExceptionsByProject,
+                liveActivities: snap.liveActivities))
+        }
+        let placeholder = redactedSecretPlaceholder
+        let machines = snap.machines.map { machine -> MachineNode in
+            var m = machine
+            m.authToken = placeholder
+            m.pairingCode = placeholder
+            return m
+        }
+        let routines = snap.routinesByProject.mapValues { list in
+            list.map { routine -> ProjectRoutine in
+                var r = routine
+                if let token = r.webhookToken, !token.isEmpty { r.webhookToken = placeholder }
+                return r
+            }
+        }
+        let redacted = RemoteFleetSnapshot(
+            hubName: snap.hubName,
+            hubURL: snap.hubURL,
+            version: snap.version,
+            generatedAt: snap.generatedAt,
+            machines: machines,
+            projects: snap.projects,
+            agentsByProject: snap.agentsByProject,
+            tasksByProject: snap.tasksByProject,
+            chatMessagesByProject: snap.chatMessagesByProject,
+            workFeedByProject: snap.workFeedByProject,
+            workLedgerByProject: snap.workLedgerByProject,
+            mailByProject: snap.mailByProject,
+            openExceptionsByProject: snap.openExceptionsByProject,
+            routinesByProject: routines,
+            sharedStateByProject: snap.sharedStateByProject,
+            liveActivities: snap.liveActivities
+        )
+        return try? HelmJSON.makeEncoder().encode(redacted)
+    }
+
+    /// A client that edits a routine it received from a redacted snapshot echoes the placeholder
+    /// back; swap in the stored token so saving never rotates or stores the literal placeholder.
+    private func restoringRedactedRoutineSecrets(_ body: Data) async -> Data {
+        guard var routine = try? HelmJSON.makeDecoder().decode(ProjectRoutine.self, from: body),
+              routine.webhookToken == Self.redactedSecretPlaceholder else {
+            return body
+        }
+        let stored = try? await database.fetchRoutine(id: routine.id)
+        routine.webhookToken = stored?.webhookToken
+        return (try? HelmJSON.makeEncoder().encode(routine)) ?? body
     }
 
     // MARK: - Embedded Single-View Web Console (Accessible From Any Machine/Browser on Tailscale)
@@ -258,6 +313,7 @@ extension HelmHubServer {
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; background: var(--bg); color: var(--ink); display: flex; height: 100vh; overflow: hidden; }
   aside { width: 255px; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 14px; gap: 14px; overflow-y: auto; }
   main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
@@ -313,6 +369,13 @@ extension HelmHubServer {
       <span style="flex:1"></span>
       <span id="syncStatus" style="font-size:11px;color:var(--muted)">Live sync</span>
     </header>
+    <form id="lockBar" class="alert-bar" hidden>
+      <label for="pairCode">This browser isn't paired. Create a machine in the Hub's Machines view and enter its pairing code.</label>
+      <div style="display:flex;gap:6px">
+        <input id="pairCode" autocomplete="one-time-code" placeholder="ABCD-EFGH" style="border-radius:8px;border:1px solid var(--line);background:var(--well);color:var(--ink);padding:8px 10px;font:inherit;font-size:12px" />
+        <button class="primary" type="submit">Pair</button>
+      </div>
+    </form>
     <div id="alertsHost"></div>
     <div class="feed" id="chatFeed"></div>
     <div class="composer">
@@ -327,6 +390,43 @@ extension HelmHubServer {
 let snap = null;
 let selectedProjectID = null;
 let selectedChannel = "crew";
+const TOKEN_KEY = "helm.hub.deviceToken";
+
+// Every /api/v1/client call needs a paired-device bearer. The token lives in this origin's
+// localStorage only; a 401 clears it and shows the pairing form.
+function deviceToken() { return localStorage.getItem(TOKEN_KEY) || ""; }
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ "Authorization": "Bearer " + deviceToken() }, opts.headers || {});
+  const r = await fetch(path, Object.assign({}, opts, { headers }));
+  if (r.status === 401) { localStorage.removeItem(TOKEN_KEY); showLock(true); }
+  return r;
+}
+
+function showLock(locked) {
+  document.getElementById("lockBar").hidden = !locked;
+  if (locked) document.getElementById("syncStatus").textContent = "Not paired";
+}
+
+async function pairBrowser(e) {
+  e.preventDefault();
+  const code = document.getElementById("pairCode").value.trim();
+  if (!code) return;
+  const r = await fetch("/api/v1/machines/pair", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ code, name: "Web console", os: "Web", harnesses: [], capabilities: [] })
+  });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok || !res.auth_token) {
+    document.getElementById("syncStatus").textContent = res.error || "Pairing failed";
+    return;
+  }
+  localStorage.setItem(TOKEN_KEY, res.auth_token);
+  document.getElementById("pairCode").value = "";
+  showLock(false);
+  fetchSnap();
+}
 
 function esc(s) {
   return String(s || "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -344,8 +444,10 @@ function machineLoad(m) {
 
 async function fetchSnap() {
   try {
-    const r = await fetch("/api/v1/client/snapshot");
+    if (!deviceToken()) { showLock(true); return; }
+    const r = await api("/api/v1/client/snapshot");
     if (!r.ok) return;
+    showLock(false);
     snap = await r.json();
     if (!selectedProjectID && snap.projects.length) selectedProjectID = snap.projects[0].id;
     render();
@@ -456,7 +558,7 @@ async function sendPrompt() {
   if (!content || !selectedProjectID) return;
   const machineID = document.getElementById("machineSelect").value || null;
   inp.value = "";
-  await fetch("/api/v1/client/chat/send", {
+  await api("/api/v1/client/chat/send", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({ project_id: selectedProjectID, channel: selectedChannel, content, machine_id: machineID })
@@ -466,7 +568,7 @@ async function sendPrompt() {
 
 async function rerouteTask(taskID, machineID) {
   if (!selectedProjectID || !machineID) return;
-  await fetch("/api/v1/client/tasks/reroute", {
+  await api("/api/v1/client/tasks/reroute", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({ project_id: selectedProjectID, task_id: taskID || null, machine_id: machineID, channel: selectedChannel })
@@ -475,7 +577,7 @@ async function rerouteTask(taskID, machineID) {
 }
 
 async function resolveAlert(id, action) {
-  await fetch(`/api/v1/client/exceptions/${id}/resolve`, {
+  await api(`/api/v1/client/exceptions/${id}/resolve`, {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({ action })
@@ -484,6 +586,7 @@ async function resolveAlert(id, action) {
 }
 
 document.getElementById("sendBtn").onclick = sendPrompt;
+document.getElementById("lockBar").addEventListener("submit", pairBrowser);
 document.getElementById("promptInput").addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
 });

@@ -11,6 +11,7 @@ public struct MachinesCanvasView: View {
 
     @State private var showAddMachineSheet = false
     @State private var showJoinHubSheet = false
+    @State private var discoveredURL = ""
     @State private var isRefreshingTailscale = false
     @State private var copiedMachineID: UUID?
     @State private var copiedKind: String = ""
@@ -84,7 +85,7 @@ public struct MachinesCanvasView: View {
                 .environment(\.helmTextScale, textScale)
         }
         .sheet(isPresented: $showJoinHubSheet) {
-            JoinHubSheet(store: store)
+            JoinHubSheet(store: store, initialURL: discoveredURL)
                 .environment(\.helmTextScale, textScale)
         }
     }
@@ -230,14 +231,8 @@ public struct MachinesCanvasView: View {
                     }
                     Spacer()
                     Button {
-                        Task {
-                            do {
-                                try await store.quickConnectToDiscoveredHub(hub)
-                                store.showProjectCanvas(.chat)
-                            } catch {
-                                actionError = error.localizedDescription
-                            }
-                        }
+                        discoveredURL = hub.hubURL
+                        showJoinHubSheet = true
                     } label: {
                         Label("Sync & Join", systemImage: "arrow.triangle.2.circlepath")
                     }
@@ -314,9 +309,11 @@ public struct MachinesCanvasView: View {
                             .foregroundStyle(HelmInk.primary)
                         Text("·")
                             .foregroundStyle(HelmInk.muted)
-                        Text("Pair Code: \(machine.pairingCode)")
+                        if !store.isConnectedAsRemoteNode && machine.status == .pairing {
+                            Text("Pair Code: \(machine.pairingCode)")
                             .font(HelmType.code(textScale))
                             .foregroundStyle(HelmAccent.primary)
+                        }
                     }
                 }
 
@@ -351,35 +348,38 @@ public struct MachinesCanvasView: View {
                 }
             }
 
-            // 1-click connect commands
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Run on \(machine.name) to connect:")
-                    .font(HelmType.meta(textScale, weight: .medium))
-                    .foregroundStyle(HelmInk.muted)
-                Text(runnerCmd)
-                    .font(HelmType.code(textScale))
-                    .foregroundStyle(HelmInk.primary)
-                    .textSelection(.enabled)
-                    .lineLimit(2)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                HStack(spacing: 8) {
-                    Button {
-                        copyToPasteboard(runnerCmd, machineID: machine.id, kind: "runner")
-                    } label: {
-                        Label(isCopiedRunner ? "Copied!" : "Copy Connect Command", systemImage: isCopiedRunner ? "checkmark" : "doc.on.doc")
-                    }
-                    .buttonStyle(HelmSecondaryButtonStyle())
-
-                    if machine.osName.lowercased().contains("mac") {
+            if !store.isConnectedAsRemoteNode && machine.status == .pairing && machine.osName == "iOS" {
+                Text("Open Helm Remote on your iPhone. Enter the HTTPS address from Tailscale Serve and the pairing code above.")
+                    .font(HelmType.meta(textScale)).foregroundStyle(HelmInk.secondary)
+            } else if !store.isConnectedAsRemoteNode && machine.status == .pairing {
+                // 1-click connect commands
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Run on \(machine.name) to connect:")
+                        .font(HelmType.meta(textScale, weight: .medium))
+                        .foregroundStyle(HelmInk.muted)
+                    Text(runnerCmd)
+                        .font(HelmType.code(textScale))
+                        .foregroundStyle(HelmInk.primary)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    HStack(spacing: 8) {
                         Button {
-                            copyToPasteboard(macCmd, machineID: machine.id, kind: "mac")
+                            copyToPasteboard(runnerCmd, machineID: machine.id, kind: "runner")
                         } label: {
-                            Label(isCopiedMac ? "Copied!" : "Copy helmctl Command", systemImage: isCopiedMac ? "checkmark" : "terminal")
+                            Label(isCopiedRunner ? "Copied!" : "Copy Connect Command", systemImage: isCopiedRunner ? "checkmark" : "doc.on.doc")
                         }
                         .buttonStyle(HelmSecondaryButtonStyle())
+                        if machine.osName.lowercased().contains("mac") {
+                            Button {
+                                copyToPasteboard(macCmd, machineID: machine.id, kind: "mac")
+                            } label: {
+                                Label(isCopiedMac ? "Copied!" : "Copy helmctl Command", systemImage: isCopiedMac ? "checkmark" : "terminal")
+                            }
+                            .buttonStyle(HelmSecondaryButtonStyle())
+                        }
                     }
                 }
             }
@@ -484,6 +484,7 @@ public struct MachinesCanvasView: View {
 
     private func osIcon(_ os: String) -> String {
         let lower = os.lowercased()
+        if lower == "ios" { return "iphone" }
         if lower.contains("mac") { return "laptopcomputer" }
         if lower.contains("win") { return "pc" }
         if lower.contains("linux") { return "server.rack" }
@@ -521,7 +522,7 @@ private struct AddMachineSheet: View {
             Text("Add Machine")
                 .font(HelmType.display(textScale))
                 .foregroundStyle(HelmInk.primary)
-            Text("Add any Mac, Linux box, or Windows PC on your Tailscale network. Helm will generate a pairing code and 1-line connect command.")
+            Text("Generate a one-time code for a computer or an iPhone on your tailnet. Phones can monitor projects and respond to decisions.")
                 .font(HelmType.meta(textScale))
                 .foregroundStyle(HelmInk.secondary)
 
@@ -543,6 +544,7 @@ private struct AddMachineSheet: View {
                     Text("macOS").tag("macOS")
                     Text("Linux").tag("Linux")
                     Text("Windows").tag("Windows")
+                    Text("iPhone").tag("iOS")
                 }
                 .pickerStyle(.segmented)
             }
@@ -585,12 +587,17 @@ private struct AddMachineSheet: View {
 
 // MARK: - Same-Software "Connect This Mac to Another Hub" Sheet
 
-private struct JoinHubSheet: View {
+struct JoinHubSheet: View {
     @Bindable var store: HelmWorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.helmTextScale) private var textScale
 
-    @State private var hubURL = ""
+    @State private var hubURL: String
+    init(store: HelmWorkspaceStore, initialURL: String = "") {
+        self.store = store
+        _hubURL = State(initialValue: initialURL)
+    }
+
     @State private var pairingCode = ""
     @State private var isConnecting = false
     @State private var statusMsg: String?
@@ -611,8 +618,8 @@ private struct JoinHubSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Pairing Code (Optional on Tailscale)").font(HelmType.label(textScale, weight: .semibold))
-                TextField("Leave blank for 1-click Tailnet sync", text: $pairingCode)
+                Text("Pairing code").font(HelmType.label(textScale, weight: .semibold))
+                SecureField("Code from the hub’s Machines view", text: $pairingCode)
                     .textFieldStyle(.roundedBorder)
             }
 
@@ -648,7 +655,7 @@ private struct JoinHubSheet: View {
                     }
                 }
                 .buttonStyle(HelmPrimaryButtonStyle())
-                .disabled(isConnecting || hubURL.isEmpty)
+                .disabled(isConnecting || hubURL.isEmpty || pairingCode.isEmpty)
             }
         }
         .padding(24)

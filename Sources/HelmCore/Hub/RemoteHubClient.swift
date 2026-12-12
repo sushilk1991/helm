@@ -13,9 +13,15 @@ public enum RemoteHubClient {
         URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".helm-runner.json")
     }
 
-    public static func saveConfig(_ config: HelmNodeClient.Config) {
-        if let data = try? JSONEncoder().encode(config) {
-            try? data.write(to: clientConfigURL, options: .atomic)
+    public static func saveConfig(_ config: HelmNodeClient.Config) throws {
+        let temp = clientConfigURL.deletingLastPathComponent().appendingPathComponent(".helm-\(UUID()).tmp")
+        let data = try JSONEncoder().encode(config)
+        guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw ControlPlaneError.invalidInput("Could not save this pairing.")
+        }
+        defer { try? FileManager.default.removeItem(at: temp) }
+        guard rename(temp.path, clientConfigURL.path) == 0 else {
+            throw ControlPlaneError.invalidInput("Could not replace the saved pairing.")
         }
     }
 
@@ -39,7 +45,7 @@ public enum RemoteHubClient {
            !hub.isEmpty, !token.isEmpty {
             let name = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
             let migrated = HelmNodeClient.Config(hubURL: hub, machineID: mid, authToken: token, machineName: name)
-            saveConfig(migrated)
+            try? saveConfig(migrated)
             return migrated
         }
         return nil
@@ -60,44 +66,16 @@ public enum RemoteHubClient {
         return true
     }
 
-    /// 1-click Tailscale same-tailnet join (no pairing code required between Macs on your Tailscale network).
+    /// Retired. The Hub's `/api/v1/machines/join-tailnet` endpoint handed a bearer token to any
+    /// unauthenticated caller, so it now answers 410. This throws without touching the network;
+    /// pair with a code via `HelmNodeClient.pair(hubURL:pairingCode:machineName:)` instead.
     public static func quickJoinTailnet(
         hubURL: String,
         machineName: String = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
     ) async throws -> HelmNodeClient.Config {
-        let cleanHub = hubURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(cleanHub)/api/v1/machines/join-tailnet") else {
-            throw ControlPlaneError.invalidInput("Invalid Hub URL '\(hubURL)'.")
-        }
-        let ts = await TailscaleDiscovery.discover()
-        let harnesses = HelmNodeClient.detectLocalHarnesses()
-        let telemetry = FleetScheduler.captureLocalTelemetry(activeDispatches: 0)
-        let caps = telemetry.embedding(into: ["native", "macos", "git"])
-        let body: [String: Any] = [
-            "name": machineName,
-            "hostname": ts.selfDNSName ?? ProcessInfo.processInfo.hostName,
-            "tailscale_ip": ts.selfIP ?? "",
-            "os": "macOS",
-            "harnesses": harnesses,
-            "capabilities": caps,
-            "workspace_root": NSHomeDirectory(),
-        ]
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200,
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let machineID = obj["machine_id"] as? String,
-              let token = obj["auth_token"] as? String else {
-            let err = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
-            throw ControlPlaneError.invalidInput("Could not join Hub: \(err)")
-        }
-        let cfg = HelmNodeClient.Config(hubURL: cleanHub, machineID: machineID, authToken: token, machineName: machineName)
-        saveConfig(cfg)
-        return cfg
+        throw ControlPlaneError.invalidInput(
+            "Quick join was retired for security. Enter the pairing code shown in the Hub's Machines view."
+        )
     }
 
     public static func fetchSnapshot(hubURL: String, authToken: String?) async throws -> RemoteFleetSnapshot {
@@ -105,13 +83,17 @@ public enum RemoteHubClient {
         guard let url = URL(string: "\(clean)/api/v1/client/snapshot") else {
             throw ControlPlaneError.invalidInput("Invalid Hub URL.")
         }
+        guard let authToken, !authToken.isEmpty else {
+            throw ControlPlaneError.invalidInput("This Mac is not paired with the Hub. Pair with a pairing code first.")
+        }
         var req = URLRequest(url: url)
         req.timeoutInterval = 5.0
-        if let authToken, !authToken.isEmpty {
-            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
-        }
+        req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await URLSession.shared.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 {
+            throw ControlPlaneError.invalidInput("The Hub rejected this Mac's pairing. Re-pair with a new pairing code.")
+        }
         guard status == 200 else {
             throw ControlPlaneError.invalidInput("Snapshot failed (HTTP \(status)).")
         }

@@ -1,10 +1,27 @@
 # Helm
 
-Helm 0.6.3 is a local-first macOS multi-agent orchestrator with a unified single view across all the machines you own over Tailscale. Helm's compute-aware **FleetScheduler** automatically places native AI agent sessions (Claude Code, Codex, Pi) on the best idle machine based on CPU, RAM, active tasks, repo readiness, and warm session cache — while showing inline where every task is running with 1-click machine switching and a built-in live Web Console (`:7420`).
+Helm coordinates coding agents from a Mac. Team Chat keeps work visible as a checklist. The hub can dispatch ordinary native sessions to paired computers on your tailnet, and Helm Remote lets you monitor work and resolve holds from an iPhone.
 
 - **Projects** start with Compass, the coordinating agent. Add specialists from the sidebar or enter a project goal to run work in the background. Holds appear in chat for review.
 - **Settings** has three tabs for CLI accounts, execution safety, and updates. The sidebar also checks for GitHub releases.
 - **Engines** include local CLI providers (Claude, Codex, Agy, and Pi), direct HTTP, Apple Foundation Models, and a deterministic Mock provider for offline testing.
+
+## Build & review · development build
+
+1. Open a dedicated Git checkout with an initial commit. Add an unpinned Codex CLI agent and use a project with workspace write access.
+2. In Team Chat choose **Build & review**. Enter one feature or fix per line, up to 20. **Apply a skill** adds editable guidance for a regression, feature or simplification. Ordinary chat stays separate.
+3. Select the test suite for a trusted project. Helm can run `swift test`, `npm test` or `python3 -B -m unittest discover` on the host after each item. These execute repository code with your account’s permissions. The default runs a Git whitespace check and a read-only model review without a host suite.
+4. Open the progress strip to see all items. Select one for the result, tests and files. **Stop** pauses work and **Resume checklist** restarts the unfinished item. **Cancel checklist** or **Abort** cancels the remaining items. Already written files stay on disk.
+
+Each item uses a fresh local Codex writer and a separate read-only Codex session. A failing suite or rejected review sends feedback to the writer for up to three attempts before a hold. Malformed evidence or a provider error pauses work for inspection. A passing review is a model judgment. The selected host suite must also exit successfully. Review the final Git diff and untracked files yourself before merging. Helm never automatically merges checklist work. Keep other writers out of this checkout, including projects pointed at the same folder.
+
+## Machines and Helm Remote · development build
+
+- **Pair each client.** Open **Machines → Add Machine** on the hub. New connections require a one-time code, including the web console. Use **iPhone** for phone codes. Remove any old devices you no longer trust. Existing pairings remain valid until removed. Update both ends together and back up the database before opening this build. It migrates to schema 7.
+- **Run remote sessions.** Mac nodes expect `~/Code/<project-folder>`. Re-pair older nodes that advertised a different root. For Python runners pass the parent of your project folders via `--workspace`. A requested machine must offer the chosen CLI and folder. Helm does not copy files, synchronize Git revisions or merge work between machines. Use the same branch and revision before handing off.
+- **Reconnect.** After first pairing, `helmctl node join --hub <same-url>` reuses the local credential. The Mac app and CLI share `~/.helm-client.json`. Run one runner per pairing. Keep the hub private and restrict network access to trusted devices.
+- **Use an iPhone.** Generate the Xcode project and run the HelmRemote scheme on iOS 18 or later. A device build requires signing. Connect both devices to the same tailnet. Direct a private Tailscale Serve HTTPS origin to the running hub, normally port 7420. Enter the origin such as `https://mac.tailnet.ts.net` and the iPhone pairing code. The app stores its credential in Keychain. For a disconnected preview, use the Debug launch argument `--demo`.
+- **Resolve a hold.** The phone shows project names, task details, evidence, active work and decisions across the hub. Confirm approval, retry or abort after inspecting the impact. A decision can restart held checklist work. Disconnect forgets the local token. Remove the device in Machines to revoke access on the hub. Phone clients cannot launch arbitrary jobs or act as compute nodes.
 
 ## Install
 

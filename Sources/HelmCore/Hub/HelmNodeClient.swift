@@ -35,7 +35,7 @@ public actor HelmNodeClient {
         }
         let ts = await TailscaleDiscovery.discover()
         let harnesses = Self.detectLocalHarnesses()
-        let telemetry = FleetScheduler.captureLocalTelemetry(activeDispatches: 0)
+        let telemetry = Self.runnerTelemetry(activeDispatches: 0)
         let caps = telemetry.embedding(into: ["native", "macos", "git"])
         let body: [String: Any] = [
             "code": pairingCode.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -45,7 +45,10 @@ public actor HelmNodeClient {
             "os": "macOS",
             "harnesses": harnesses,
             "capabilities": caps,
-            "workspace_root": NSHomeDirectory(),
+            // Advertise the parent that actually holds project repos, so the
+            // hub can send working_directory + folder name and this node can
+            // resolve exactly one folder (never the home directory itself).
+            "workspace_root": (NSHomeDirectory() as NSString).appendingPathComponent("Code"),
         ]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -96,24 +99,36 @@ public actor HelmNodeClient {
                let dispatchID = poll["dispatch_id"] as? String,
                let sessionToken = poll["session_token"] as? String,
                let payload = poll["payload"] as? [String: Any] {
-                let backendRaw = (payload["backend"] as? String) ?? "claude"
-                let backend = LLMBackendKind.parse(backendRaw) ?? .claudeCLI
+                let backendRaw = (payload["backend"] as? String) ?? ""
+                // Fail closed on an unparseable or not-installed provider:
+                // never default to claude or substitute another harness.
+                guard let backend = LLMBackendKind.parse(backendRaw),
+                      FleetScheduler.isAdvertisedBackend(backend, in: Self.detectLocalHarnesses()) else {
+                    await sendComplete(
+                        config: config, dispatchID: dispatchID, ok: false,
+                        output: "Requested harness '\(backendRaw)' is not available on this Mac; refusing to substitute another provider.",
+                        files: [], sessionID: nil
+                    )
+                    continue
+                }
                 let prompt = (payload["prompt"] as? String) ?? ""
                 let systemPrompt = (payload["system_prompt"] as? String) ?? ""
                 let model = payload["model"] as? String
                 let folderName = (payload["project_folder_name"] as? String) ?? ""
                 let workPath = (payload["working_directory"] as? String) ?? ""
-                let codeCandidate = folderName.isEmpty ? "" : "\(NSHomeDirectory())/Code/\(folderName)"
-                let joinedWork = (!workPath.isEmpty && !folderName.isEmpty) ? (workPath as NSString).appendingPathComponent(folderName) : ""
-                let workURL: URL
-                if !joinedWork.isEmpty, FileManager.default.fileExists(atPath: joinedWork) {
-                    workURL = URL(fileURLWithPath: joinedWork)
-                } else if !workPath.isEmpty, FileManager.default.fileExists(atPath: workPath) {
-                    workURL = URL(fileURLWithPath: workPath)
-                } else if !codeCandidate.isEmpty, FileManager.default.fileExists(atPath: codeCandidate) {
-                    workURL = URL(fileURLWithPath: codeCandidate)
-                } else {
-                    workURL = URL(fileURLWithPath: NSHomeDirectory())
+                // Resolve exactly <working_directory>/<folder>; there is no
+                // parent-folder, ~/Code, or home-directory fallback.
+                guard workPath == (NSHomeDirectory() as NSString).appendingPathComponent("Code"),
+                      let workURL = Self.resolveRemoteWorkspace(
+                    workingDirectory: workPath,
+                    projectFolderName: folderName
+                ) else {
+                    await sendComplete(
+                        config: config, dispatchID: dispatchID, ok: false,
+                        output: "Workspace folder '\(folderName)' was not found under the advertised workspace root on this Mac; refusing to run in a fallback folder.",
+                        files: [], sessionID: nil
+                    )
+                    continue
                 }
 
                 await sendHeartbeat(config: config, activeTask: String(prompt.prefix(60)))
@@ -160,7 +175,7 @@ public actor HelmNodeClient {
         req.httpMethod = "POST"
         req.setValue("Bearer \(config.authToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let telemetry = FleetScheduler.captureLocalTelemetry(activeDispatches: activeTask.isEmpty ? 0 : 1)
+        let telemetry = Self.runnerTelemetry(activeDispatches: activeTask.isEmpty ? 0 : 1)
         let caps = telemetry.embedding(into: ["native", "macos", "git"])
         let body: [String: Any] = [
             "os": "macOS",
@@ -209,6 +224,47 @@ public actor HelmNodeClient {
         }
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         _ = try? await URLSession.shared.data(for: req)
+    }
+
+    /// Resolve exactly `<workingDirectory>/<projectFolderName>` on this Mac.
+    /// Returns nil — the caller must refuse to run — when the root is implicit
+    /// (empty, relative, "~", "/"), the folder name is not a single path
+    /// component, the candidate is the home directory itself, or the exact
+    /// folder does not exist as a directory. There is deliberately no
+    /// fallback to the parent root, `~/Code`, or the home directory.
+    public static func resolveRemoteWorkspace(
+        workingDirectory: String,
+        projectFolderName: String,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> URL? {
+        let root = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = projectFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !root.isEmpty, root.hasPrefix("/"), root != "/",
+              !folder.isEmpty, folder != ".", folder != "..",
+              !folder.contains("/"), !folder.contains("\\") else { return nil }
+        let candidate = (root as NSString).appendingPathComponent(folder)
+        let standardizedCandidate = (candidate as NSString).standardizingPath
+        let standardizedHome = (homeDirectory as NSString).standardizingPath
+        guard standardizedCandidate != standardizedHome,
+              (candidate as NSString).lastPathComponent == folder else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidate, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        let parent = URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath()
+        let resolved = URL(fileURLWithPath: candidate, isDirectory: true).resolvingSymlinksInPath()
+        guard resolved.deletingLastPathComponent().path == parent.path,
+              resolved.lastPathComponent == folder,
+              resolved.path != URL(fileURLWithPath: homeDirectory).resolvingSymlinksInPath().path else { return nil }
+        return resolved
+    }
+
+    private static func runnerTelemetry(activeDispatches: Int) -> MachineTelemetry {
+        var telemetry = FleetScheduler.captureLocalTelemetry(activeDispatches: activeDispatches)
+        let root = (NSHomeDirectory() as NSString).appendingPathComponent("Code")
+        telemetry.workspaceRepos = telemetry.workspaceRepos.filter {
+            resolveRemoteWorkspace(workingDirectory: root, projectFolderName: $0) != nil
+        }
+        return telemetry
     }
 
     public static func detectLocalHarnesses() -> [String] {

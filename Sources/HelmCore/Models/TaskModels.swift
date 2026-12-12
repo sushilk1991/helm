@@ -14,6 +14,7 @@ public enum TaskStatus: String, Codable, Sendable, CaseIterable {
 public enum DelegatedTaskKind: String, Codable, Sendable, CaseIterable {
     case goal
     case chat
+    case delivery
 }
 
 public struct DelegatedTask: Codable, Sendable, Identifiable, Equatable, Hashable {
@@ -37,6 +38,7 @@ public struct DelegatedTask: Codable, Sendable, Identifiable, Equatable, Hashabl
     public var startedAt: Date?
     public var completedAt: Date?
     public var taskKind: DelegatedTaskKind
+    public let deliveryCheck: DeliveryCheck?
 
     public var conversationChannel: ChatChannelKind {
         guard taskKind == .chat else { return .crew }
@@ -71,7 +73,8 @@ public struct DelegatedTask: Codable, Sendable, Identifiable, Equatable, Hashabl
         updatedAt: Date = Date(),
         startedAt: Date? = nil,
         completedAt: Date? = nil,
-        taskKind: DelegatedTaskKind = .goal
+        taskKind: DelegatedTaskKind = .goal,
+        deliveryCheck: DeliveryCheck? = nil
     ) {
         self.id = id
         self.projectID = projectID
@@ -93,13 +96,14 @@ public struct DelegatedTask: Codable, Sendable, Identifiable, Equatable, Hashabl
         self.startedAt = startedAt
         self.completedAt = completedAt
         self.taskKind = taskKind
+        self.deliveryCheck = deliveryCheck
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, projectID, parentTaskID, assignedAgentID, createdByAgentID
         case title, instructions, status, waitingOn, attemptCount, maxAttempts
         case hasExternalSideEffect, resultSummary, errorSummary, artifactPaths
-        case createdAt, updatedAt, startedAt, completedAt, taskKind
+        case createdAt, updatedAt, startedAt, completedAt, taskKind, deliveryCheck
     }
 
     public init(from decoder: Decoder) throws {
@@ -123,6 +127,7 @@ public struct DelegatedTask: Codable, Sendable, Identifiable, Equatable, Hashabl
         self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
         self.startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt)
         self.completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
+        self.deliveryCheck = try c.decodeIfPresent(DeliveryCheck.self, forKey: .deliveryCheck)
         self.taskKind = try c.decodeIfPresent(DelegatedTaskKind.self, forKey: .taskKind) ?? .goal
     }
 }

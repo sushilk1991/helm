@@ -259,13 +259,15 @@ public actor OrchestratorActor {
 
         // Phase 1: Goal Decomposition (if no goal tasks exist; ignore prior chat turns)
         var tasks = try await database.listTasks(projectID: projectID)
+        let pending = tasks.first { $0.taskKind == .delivery && ![.done, .failed, .cancelled].contains($0.status) }
+        let deliveryID = pending.map { $0.parentTaskID ?? $0.id }
         let goalTasks = tasks.filter { $0.taskKind == .goal }
         let isChatOnlyRun = goalTasks.isEmpty && project.goal.isEmpty && effectiveSimulatedCondition == nil
         if effectiveSimulatedCondition == .cycle && !goalTasks.isEmpty {
             try await triggerSimulatedCycleHold(project: project, agentID: agents.first?.id)
             return try await buildReport(projectID: projectID, status: .held, stepsExecuted: 1)
         }
-        if goalTasks.isEmpty && !isChatOnlyRun {
+        if deliveryID == nil && goalTasks.isEmpty && !isChatOnlyRun {
             let decomposedTasks = try await decomposeGoal(project: project, agents: agents, registry: effectiveRegistry)
             tasks.append(contentsOf: decomposedTasks)
             if decomposedTasks.isEmpty {
@@ -330,7 +332,7 @@ public actor OrchestratorActor {
             do {
                 try await withThrowingTaskGroup(of: (UUID, WorkerOutcome).self) { group in
                     let initialBatch = try await prepareReadyBatch(
-                        agentsByID: agentsByID,
+                        agentsByID: agentsByID, deliveryID: deliveryID,
                         inFlightIDs: inFlightIDs,
                         heldAgentIDs: heldAgentIDs,
                         stepsExecuted: stepsExecuted,
@@ -372,6 +374,10 @@ public actor OrchestratorActor {
 
                             guard var task = try await database.fetchTask(id: completedTaskID) else { continue }
 
+                            if task.status == .cancelled {
+                                _ = try await promoteReadyBlockedTasks(database.listTasks(projectID: projectID))
+                                continue
+                            }
                             switch outcome {
                             case .completed(let summary, let sharedWrites, let artifactPaths):
                                 // Sync worker shared-state writes strictly under worker provenance BEFORE marking task done
@@ -452,7 +458,7 @@ public actor OrchestratorActor {
                                 if !existingChannelMessages.contains(where: { $0.relatedTaskID == task.id && $0.senderKind != .user }) {
                                     let assignedAgent = agentsByID[task.assignedAgentID]
                                     let replySenderKind: ChatSenderKind = (assignedAgent?.role == .orchestrator) ? .orchestrator : .agent
-                                    let chatBody = (task.taskKind == .goal)
+                                    let chatBody = (task.taskKind != .chat)
                                         ? "\(task.title)\n\(effectiveSummary)"
                                         : effectiveSummary
                                     let replyMessage = ChatMessage(
@@ -560,7 +566,7 @@ public actor OrchestratorActor {
                             if stepsExecuted >= stepLimit {
                                 let remaining = try await database.listTasks(projectID: projectID)
                                 if remaining.contains(where: {
-                                    $0.taskKind == .goal && ($0.status == .queued || $0.status == .blocked || $0.status == .running)
+                                    ($0.taskKind == .goal || $0.taskKind == .delivery) && ($0.status == .queued || $0.status == .blocked || $0.status == .running)
                                 }) {
                                     hitMaxSteps = true
                                 }
@@ -571,7 +577,7 @@ public actor OrchestratorActor {
                             }
 
                             let nextBatch = try await prepareReadyBatch(
-                                agentsByID: agentsByID,
+                                agentsByID: agentsByID, deliveryID: deliveryID,
                                 inFlightIDs: inFlightIDs,
                                 heldAgentIDs: heldAgentIDs,
                                 stepsExecuted: stepsExecuted,
@@ -610,7 +616,8 @@ public actor OrchestratorActor {
 
         let finalTasks = try await database.listTasks(projectID: projectID)
         let settledTasks = finalTasks.filter {
-            isChatOnlyRun ? chatTasksToSettle.contains($0.id) : $0.taskKind == .goal
+            if let deliveryID { return $0.taskKind == .delivery && ($0.parentTaskID ?? $0.id) == deliveryID }
+            return isChatOnlyRun ? chatTasksToSettle.contains($0.id) : $0.taskKind == .goal
         }
         let openExceptions = try await database.listExceptions(projectID: projectID, openOnly: true)
 
@@ -618,7 +625,7 @@ public actor OrchestratorActor {
         if !openExceptions.isEmpty || anyHoldTriggered {
             try await database.updateProjectStatus(id: projectID, status: .held)
             finalOutcome = .held
-        } else if (isChatOnlyRun || !settledTasks.isEmpty) && settledTasks.allSatisfy({ $0.status == .done }) {
+        } else if ((deliveryID == nil && isChatOnlyRun) || !settledTasks.isEmpty) && settledTasks.allSatisfy({ $0.status == .done }) {
             try await database.updateProjectStatus(id: projectID, status: .completed)
             try await database.appendEvent(RunEvent(
                 projectID: projectID,
@@ -652,14 +659,18 @@ public actor OrchestratorActor {
     }
 
     private func prepareReadyBatch(
-        agentsByID: [UUID: AgentProfile],
+        agentsByID: [UUID: AgentProfile], deliveryID: UUID?,
         inFlightIDs: Set<UUID>,
         heldAgentIDs: Set<UUID>,
         stepsExecuted: Int,
         stepLimit: Int
     ) async throws -> ReadyBatch {
         let currentTasks = try await database.listTasks(projectID: projectID)
-        let ready = currentTasks.filter { $0.status == .queued && !inFlightIDs.contains($0.id) }
+        let ready = currentTasks.filter { task in
+            guard task.status == .queued, !inFlightIDs.contains(task.id) else { return false }
+            if let deliveryID { return task.taskKind == .delivery && (task.parentTaskID ?? task.id) == deliveryID }
+            return task.taskKind != .delivery
+        }
         var items: [(task: DelegatedTask, agent: AgentProfile, stepIndex: Int)] = []
         var localInFlight = inFlightIDs.count
         var hitMax = false
@@ -905,9 +916,15 @@ public actor OrchestratorActor {
             throw DriftViolation.schemaDrift(detail: "Decomposition output did not contain valid tasks array")
         }
 
+        guard !rawTasks.isEmpty else {
+            throw DriftViolation.schemaDrift(detail: "A goal requires at least one task")
+        }
         var idMap: [String: UUID] = [:]
         for (idx, item) in rawTasks.enumerated() {
             let tempID = (item["temp_id"] as? String) ?? "t\(idx + 1)"
+            guard !tempID.isEmpty, idMap[tempID] == nil else {
+                throw DriftViolation.schemaDrift(detail: "Duplicate or empty task ID")
+            }
             idMap[tempID] = UUID()
         }
 
@@ -930,9 +947,10 @@ public actor OrchestratorActor {
             let rawDeps = (item["waiting_on_temp_ids"] as? [String]) ?? []
             var waitingOn: [UUID] = []
             for depTemp in rawDeps {
-                if let resolved = idMap[depTemp] {
-                    waitingOn.append(resolved)
+                guard let resolved = idMap[depTemp] else {
+                    throw DriftViolation.schemaDrift(detail: "Unknown dependency " + depTemp)
                 }
+                waitingOn.append(resolved)
             }
 
             result.append(DelegatedTask(

@@ -57,16 +57,12 @@ extension HelmWorkspaceStore {
         self.discoveredTailscaleHubs = hubs
     }
 
-    public func quickConnectToDiscoveredHub(_ hub: DiscoveredHelmHub) async throws {
-        let cfg = try await RemoteHubClient.quickJoinTailnet(hubURL: hub.hubURL)
-        await activateRemoteHubSession(config: cfg)
-    }
-
     public func activateRemoteHubSession(config: HelmNodeClient.Config) async {
         // Stop local hub so this Mac acts cleanly as a synced client + native runner for the primary Hub
         await controlPlane.stopHub()
         await controlPlane.nodeClient.startLoop(with: config)
-        RemoteHubClient.saveConfig(config)
+        do { try RemoteHubClient.saveConfig(config) }
+        catch { bannerErrorMessage = "Connected for this session only. " + error.localizedDescription }
         self.isConnectedAsRemoteNode = true
         self.connectedRemoteHubURL = config.hubURL
         self.connectedRemoteAuthToken = config.authToken

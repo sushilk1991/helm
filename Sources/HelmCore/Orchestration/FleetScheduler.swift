@@ -3,26 +3,66 @@ import Darwin
 #endif
 import Foundation
 
+/// Why a fleet placement was refused. A non-nil failure on
+/// `FleetPlacementDecision` means "do not execute anywhere" — explicit and
+/// pinned requests fail closed instead of quietly landing on another machine,
+/// with another provider, or in another folder.
+public enum FleetEligibilityFailure: Equatable, Sendable {
+    case machineNotFound(UUID)
+    case machineOffline(id: UUID, name: String)
+    case providerUnavailable(machineID: UUID, machineName: String, requested: LLMBackendKind, advertised: [String])
+    case missingWorkspaceRoot(machineID: UUID, machineName: String)
+    case missingRemoteWorkspace(machineID: UUID, machineName: String, repoName: String)
+    case missingLocalWorkspace(path: String)
+    case noEligibleMachine(reason: String)
+
+    public var message: String {
+        switch self {
+        case .machineNotFound(let id):
+            return "Requested machine \(id.uuidString) is not in the fleet inventory."
+        case .machineOffline(_, let name):
+            return "Requested machine '\(name)' is offline."
+        case .providerUnavailable(_, let name, let requested, let advertised):
+            let offered = advertised.isEmpty ? "none advertised" : advertised.sorted().joined(separator: ", ")
+            return "Machine '\(name)' does not offer the requested provider '\(requested.rawValue)' (advertised: \(offered))."
+        case .missingWorkspaceRoot(_, let name):
+            return "Machine '\(name)' has no valid workspace root advertised, so the project folder cannot be resolved there."
+        case .missingRemoteWorkspace(_, let name, let repoName):
+            return "Machine '\(name)' does not have repo '\(repoName)' in its advertised workspace repos."
+        case .missingLocalWorkspace(let path):
+            return "Local workspace '\(path)' does not exist."
+        case .noEligibleMachine(let reason):
+            return reason
+        }
+    }
+}
+
 public struct FleetPlacementDecision: Sendable, Equatable {
     public let machine: MachineNode?
     public let backend: LLMBackendKind
     public let reason: String
     public let isAuto: Bool
     public let isRemote: Bool
+    /// Non-nil when placement is blocked; the caller must not execute locally or remotely.
+    public let failure: FleetEligibilityFailure?
 
     public init(
         machine: MachineNode?,
         backend: LLMBackendKind,
         reason: String,
         isAuto: Bool,
-        isRemote: Bool
+        isRemote: Bool,
+        failure: FleetEligibilityFailure? = nil
     ) {
         self.machine = machine
         self.backend = backend
         self.reason = reason
         self.isAuto = isAuto
         self.isRemote = isRemote
+        self.failure = failure
     }
+
+    public var isEligible: Bool { failure == nil }
 
     public var displayMachineName: String {
         machine?.name ?? "This Mac"
@@ -129,18 +169,80 @@ public enum FleetScheduler {
         }
     }
 
-    public static func bestBackend(preferred: LLMBackendKind, on machine: MachineNode) -> LLMBackendKind {
-        let advertised = Set(machine.harnesses.map { $0.lowercased() })
-        guard !advertised.isEmpty else { return preferred }
-        if let wanted = harnessName(for: preferred), advertised.contains(wanted) {
-            return preferred
+    /// Strict advertised-harness check used for remote eligibility: the exact
+    /// CLI harness must be advertised. Non-CLI backends have no native harness
+    /// and can never run on a remote node, so they never match here.
+    public static func isAdvertisedBackend(_ backend: LLMBackendKind, in advertisedHarnesses: [String]) -> Bool {
+        guard let wanted = harnessName(for: backend) else { return false }
+        return advertisedHarnesses.contains { harnessNameLower($0) == wanted }
+    }
+
+    private static func harnessNameLower(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Whether `machine` can run `backend` without silently substituting a
+    /// different provider. A local machine with no harnesses advertised yet is
+    /// assumed capable (this Mac runs the requested CLI directly, preserving
+    /// local-only behaviour); a remote machine must advertise the exact harness.
+    public static func supportsBackend(_ backend: LLMBackendKind, on machine: MachineNode) -> Bool {
+        if machine.role == .local && harnessName(for: backend) == nil { return true }
+        if machine.harnesses.isEmpty { return machine.role == .local }
+        return isAdvertisedBackend(backend, in: machine.harnesses)
+    }
+
+    /// A remote workspace root advertised by a node must be a concrete absolute
+    /// directory path, never empty, relative, "~", or the filesystem root.
+    public static func isValidRemoteWorkspaceRoot(_ root: String?) -> Bool {
+        guard let root = root?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !root.isEmpty, root.hasPrefix("/"), root != "/" else { return false }
+        return true
+    }
+
+    private static func eligibilityFailure(
+        for machine: MachineNode,
+        project: Project,
+        backend: LLMBackendKind
+    ) -> FleetEligibilityFailure? {
+        guard supportsBackend(backend, on: machine) else {
+            return .providerUnavailable(
+                machineID: machine.id,
+                machineName: machine.name,
+                requested: backend,
+                advertised: machine.harnesses.map { harnessNameLower($0) }
+            )
         }
-        for candidate in ["claude", "codex", "pi", "agy"] {
-            if advertised.contains(candidate), let kind = LLMBackendKind.parse(candidate) {
-                return kind
+        if machine.role == .remote {
+            guard isValidRemoteWorkspaceRoot(machine.defaultWorkspaceRoot) else {
+                return .missingWorkspaceRoot(machineID: machine.id, machineName: machine.name)
+            }
+            let repoName = project.workspaceRoot.lastPathComponent
+            let hasRepo = !repoName.isEmpty
+                && (machine.telemetry?.workspaceRepos.contains { harnessNameLower($0) == repoName.lowercased() } ?? false)
+            guard hasRepo else {
+                return .missingRemoteWorkspace(machineID: machine.id, machineName: machine.name, repoName: repoName)
+            }
+        } else {
+            guard FileManager.default.fileExists(atPath: project.workspaceRoot.path) else {
+                return .missingLocalWorkspace(path: project.workspaceRoot.path)
             }
         }
-        return preferred
+        return nil
+    }
+
+    private static func blockedDecision(
+        failure: FleetEligibilityFailure,
+        backend: LLMBackendKind,
+        isAuto: Bool = false
+    ) -> FleetPlacementDecision {
+        FleetPlacementDecision(
+            machine: nil,
+            backend: backend,
+            reason: "Blocked · \(failure.message)",
+            isAuto: isAuto,
+            isRemote: false,
+            failure: failure
+        )
     }
 
     public static func chooseTarget(
@@ -154,34 +256,62 @@ public enum FleetScheduler {
         let online = machines.filter { $0.status == .online }
         let localMachine = online.first(where: { $0.role == .local }) ?? machines.first(where: { $0.role == .local })
 
-        // 1. Explicit per-message or reroute user choice always wins
-        if let overrideID = explicitMachineOverrideID,
-           let chosen = online.first(where: { $0.id == overrideID }) {
-            let resolvedBackend = bestBackend(preferred: agent.backend, on: chosen)
-            let suffix = resolvedBackend == agent.backend ? "" : " (\(resolvedBackend.rawValue))"
+        // 1. Explicit per-message or reroute user choice always wins — and
+        // fails closed. An unknown/offline override, a provider the chosen
+        // machine does not offer, or a repo it does not have must never
+        // quietly fall through to the pin, Auto, or this Mac.
+        if let overrideID = explicitMachineOverrideID {
+            guard let chosen = machines.first(where: { $0.id == overrideID }) else {
+                return blockedDecision(failure: .machineNotFound(overrideID), backend: agent.backend)
+            }
+            guard chosen.status == .online else {
+                return blockedDecision(
+                    failure: .machineOffline(id: chosen.id, name: chosen.name),
+                    backend: agent.backend
+                )
+            }
+            if let failure = eligibilityFailure(for: chosen, project: project, backend: agent.backend) {
+                return blockedDecision(failure: failure, backend: agent.backend)
+            }
             return FleetPlacementDecision(
                 machine: chosen,
-                backend: resolvedBackend,
-                reason: "Selected by you\(suffix)",
+                backend: agent.backend,
+                reason: "Selected by you",
                 isAuto: false,
                 isRemote: chosen.role == .remote
             )
         }
 
-        // 2. Agent-level machine pin (if explicitly set in Agent settings and online)
-        if let pinnedID = agent.preferredMachineID,
-           let pinned = online.first(where: { $0.id == pinnedID }) {
-            let resolvedBackend = bestBackend(preferred: agent.backend, on: pinned)
+        // 2. Agent-level machine pin likewise fails closed when the pinned
+        // machine is missing, offline, lacks the requested provider, or does
+        // not have this repo — never silently re-homed to another machine.
+        if let pinnedID = agent.preferredMachineID {
+            guard let pinned = machines.first(where: { $0.id == pinnedID }) else {
+                return blockedDecision(failure: .machineNotFound(pinnedID), backend: agent.backend)
+            }
+            guard pinned.status == .online else {
+                return blockedDecision(
+                    failure: .machineOffline(id: pinned.id, name: pinned.name),
+                    backend: agent.backend
+                )
+            }
+            if let failure = eligibilityFailure(for: pinned, project: project, backend: agent.backend) {
+                return blockedDecision(failure: failure, backend: agent.backend)
+            }
             return FleetPlacementDecision(
                 machine: pinned,
-                backend: resolvedBackend,
+                backend: agent.backend,
                 reason: "Pinned to \(pinned.name)",
                 isAuto: false,
                 isRemote: pinned.role == .remote
             )
         }
 
-        guard !online.isEmpty else {
+        if machines.isEmpty {
+            guard FileManager.default.fileExists(atPath: project.workspaceRoot.path) else {
+                return blockedDecision(failure: .missingLocalWorkspace(path: project.workspaceRoot.path),
+                    backend: agent.backend, isAuto: true)
+            }
             return FleetPlacementDecision(
                 machine: localMachine,
                 backend: agent.backend,
@@ -191,17 +321,21 @@ public enum FleetScheduler {
             )
         }
 
-        // 3. Smart Auto Compute-Aware Placement across all online machines
-        let repoName = project.workspaceRoot.lastPathComponent.lowercased()
-        let wantedHarness = harnessName(for: agent.backend)
-
-        // Prefer machines that have the desired harness installed
-        let harnessMatched: [MachineNode]
-        if let wantedHarness {
-            let matching = online.filter { $0.harnesses.contains { $0.lowercased() == wantedHarness } }
-            harnessMatched = matching.isEmpty ? online : matching
-        } else {
-            harnessMatched = online
+        // 3. Smart Auto Compute-Aware Placement across eligible online machines.
+        // Auto may only score machines that offer the exact requested provider
+        // and actually have this repo; if none qualifies it fails closed
+        // instead of substituting a provider or guessing a folder.
+        let eligible = online.filter {
+            eligibilityFailure(for: $0, project: project, backend: agent.backend) == nil
+        }
+        guard !eligible.isEmpty else {
+            return blockedDecision(
+                failure: .noEligibleMachine(
+                    reason: "No online machine offers the requested provider '\(agent.backend.rawValue)' with repo '\(project.workspaceRoot.lastPathComponent)' ready."
+                ),
+                backend: agent.backend,
+                isAuto: true
+            )
         }
 
         struct ScoredCandidate {
@@ -210,22 +344,10 @@ public enum FleetScheduler {
             let reasons: [String]
         }
 
-        let scored: [ScoredCandidate] = harnessMatched.map { m in
+        let scored: [ScoredCandidate] = eligible.map { m in
             var score = 0
             var reasons: [String] = []
             let telemetry = m.telemetry
-
-            // Repo readiness affinity (+40)
-            let hasLocalRepo: Bool
-            if m.role == .local {
-                hasLocalRepo = FileManager.default.fileExists(atPath: project.workspaceRoot.path)
-            } else {
-                hasLocalRepo = telemetry?.workspaceRepos.contains(where: { $0.lowercased() == repoName }) ?? false
-            }
-            if hasLocalRepo {
-                score += 40
-                reasons.append("repo ready")
-            }
 
             // Active dispatch saturation (-35 per active task) — distributes parallel work across fleet
             let activeCount = max(activeDispatchCountByMachine[m.id] ?? 0, telemetry?.activeDispatchCount ?? 0)
@@ -277,12 +399,11 @@ public enum FleetScheduler {
             )
         }
 
-        let resolvedBackend = bestBackend(preferred: agent.backend, on: winner.machine)
         let reasonDetails = winner.reasons.prefix(3).joined(separator: ", ")
         let reasonText = reasonDetails.isEmpty ? "Auto" : "Auto · \(reasonDetails)"
         return FleetPlacementDecision(
             machine: winner.machine,
-            backend: resolvedBackend,
+            backend: agent.backend,
             reason: reasonText,
             isAuto: true,
             isRemote: winner.machine.role == .remote

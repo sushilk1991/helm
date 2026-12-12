@@ -47,18 +47,26 @@ enum AgentAndNodeCLICommand {
             return CLIExecutionOutput(exitCode: 2, stdout: "", stderr: "Unknown node subcommand '\(sub)'. Expected 'join'.")
         }
         let flags = parseFlags(Array(args.dropFirst()))
-        guard let hub = flags["hub"], !hub.isEmpty,
-              let code = flags["code"], !code.isEmpty else {
+        guard let hub = flags["hub"], !hub.isEmpty else {
             return CLIExecutionOutput(
                 exitCode: 2,
                 stdout: "",
-                stderr: "Missing --hub or --code. Usage: helmctl node join --hub <url> --code <PAIR-CODE>"
+                stderr: "Missing --hub. Usage: helmctl node join --hub <url> --code <PAIR-CODE>"
             )
         }
         let name = flags["name"] ?? Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let client = HelmNodeClient()
         do {
-            let cfg = try await client.pair(hubURL: hub, pairingCode: code, machineName: name)
+            let cfg: HelmNodeClient.Config
+            if let code = flags["code"], !code.isEmpty {
+                cfg = try await client.pair(hubURL: hub, pairingCode: code, machineName: name)
+                try RemoteHubClient.saveConfig(cfg)
+            } else if let saved = RemoteHubClient.loadSavedConfig(),
+                      saved.hubURL == hub.trimmingCharacters(in: CharacterSet(charactersIn: "/")) {
+                cfg = saved
+            } else {
+                return CLIExecutionOutput(exitCode: 2, stdout: "", stderr: "Pass --code to pair with this hub first.")
+            }
             print("Paired '\(cfg.machineName)' with \(cfg.hubURL). Listening for dispatches (Ctrl+C to stop)…")
             await client.startLoop(with: cfg)
             while true {

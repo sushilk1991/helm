@@ -1,0 +1,126 @@
+import Foundation
+import Observation
+
+struct Review: Identifiable {
+    let id = UUID()
+    let project: Fleet.Project
+    let decision: Decision
+    let jobs: [Job]
+    let action: Resolution
+}
+
+@MainActor @Observable
+final class RemoteStore {
+    private let hub = Hub()
+    private var revision = 0
+    private(set) var demo = false
+    private(set) var ready = false
+    private(set) var busy = false
+    private(set) var refreshing = false
+    private(set) var origin: String?
+    private(set) var fleet: Fleet?
+    private(set) var error: HubError?
+    private(set) var notice: String?
+
+    init() {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--demo") {
+            demo = true
+            ready = true
+            fleet = .sample
+        }
+        #endif
+    }
+
+    func monitor() async {
+        guard !demo else { return }
+        if !ready {
+            error = nil
+            do {
+                origin = try await hub.restore()
+                ready = true
+            } catch {
+                self.error = .keychain
+                return
+            }
+        }
+        while !Task.isCancelled {
+            await refresh()
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+        }
+    }
+
+    func pair(_ address: String, code: String) async {
+        guard ready, !demo, !busy, origin == nil else { return }
+        busy = true
+        error = nil
+        do { origin = try await hub.pair(address: address, code: code) }
+        catch { self.error = error as? HubError ?? .unavailable }
+        busy = false
+        await refresh()
+    }
+
+    func disconnect() async {
+        guard !busy, !demo else { return }
+        busy = true
+        revision += 1
+        refreshing = false
+        defer { busy = false }
+        do {
+            try await hub.disconnect()
+            origin = nil
+            fleet = nil
+            notice = nil
+            error = nil
+            ready = true
+        } catch { self.error = .keychain }
+    }
+
+    func refresh() async {
+        guard origin != nil, !refreshing, !busy else { return }
+        refreshing = true
+        let current = revision
+        defer { if current == revision { refreshing = false } }
+        do {
+            let snapshot = try await hub.snapshot()
+            guard current == revision, !Task.isCancelled else { return }
+            fleet = snapshot
+            error = nil
+        } catch {
+            guard current == revision, !Task.isCancelled else { return }
+            self.error = error as? HubError ?? .unavailable
+        }
+    }
+
+    func confirm(_ review: Review) async {
+        guard !demo else {
+            notice = "Demo only. Nothing was sent."
+            return
+        }
+        guard origin != nil, !busy, error == nil else { return }
+        busy = true
+        revision += 1  // Ignore an older background refresh, even if it finishes after the POST.
+        refreshing = false
+        notice = nil
+        defer { busy = false }
+        let decision = review.decision
+        do {
+            let fresh = try await hub.snapshot()
+            fleet = fresh
+            guard fresh.projects.contains(where: { $0.id == review.project.id && $0.name == review.project.name }),
+                  fresh.decisions(review.project.id).contains(decision),
+                  decision.actions.contains(review.action),
+                  fresh.affected(by: decision) == review.jobs else {
+                notice = HubError.changed.rawValue
+                return
+            }
+            do {
+                try await hub.resolve(decision, action: review.action)
+                notice = "Hub confirmed “\(review.action.rawValue.capitalized)” for \(decision.title)"
+            } catch {
+                notice = HubError.uncertain.rawValue
+            }
+            fleet = try await hub.snapshot()
+        } catch { self.error = error as? HubError ?? .unavailable }
+    }
+}

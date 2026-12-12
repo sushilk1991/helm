@@ -92,6 +92,25 @@ public enum HeadlessSnapshotRunner {
             )
         }
 
+        if ProcessInfo.processInfo.environment["HELM_SNAPSHOT_EXTRA"] == "1", let project = steadyStore.selectedProject {
+            let draft = "Reproduce the dropped telemetry and add a regression test.\nFix the retry logic and verify offline recovery.\nDocument the new behavior and remaining risks."
+            let sheet = BuildChecklistSheet(store: steadyStore, project: project, draft: .constant(draft), started: {})
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(HelmSurface.canvas)
+                .preferredColorScheme(.dark)
+            let strip = ConversationChecklist(
+                tasks: ConversationChecklist.items(steadyStore.selectedProjectTasks, channel: .crew),
+                agents: steadyStore.selectedProjectAgents, inspect: { _ in }, expanded: true
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(HelmSurface.canvas)
+            .preferredColorScheme(.dark)
+            try renderOffscreenPNG(rootView: strip, size: CGSize(width: 930, height: 185), isDark: true,
+                to: snapshotDirectory.appendingPathComponent("helm_dark_progress\(suffix).png"))
+            try renderOffscreenPNG(rootView: sheet, size: CGSize(width: 510, height: 545), isDark: true,
+                to: snapshotDirectory.appendingPathComponent("helm_dark_checklist\(suffix).png"))
+        }
+
         // Optional Settings (Accounts & CLIs) snapshots for visual QA (opt-in so standard E2E width checks stay >= 900)
         if ProcessInfo.processInfo.environment["HELM_SNAPSHOT_SETTINGS"] == "1" {
             for isDark in [true, false] {
@@ -124,12 +143,12 @@ public enum HeadlessSnapshotRunner {
                 )
             ]
             let sampleRepos = [
-                URL(fileURLWithPath: "/Users/demo/Code/Helm", isDirectory: true),
-                URL(fileURLWithPath: "/Users/demo/Code/yoyo", isDirectory: true),
-                URL(fileURLWithPath: "/Users/demo/Code/harbor-telemetry", isDirectory: true),
-                URL(fileURLWithPath: "/Users/demo/Code/api-contract-verifier", isDirectory: true),
-                URL(fileURLWithPath: "/Users/demo/Code/mobile-app", isDirectory: true),
-                URL(fileURLWithPath: "/Users/demo/Code/docs-site", isDirectory: true),
+                URL(fileURLWithPath: "/tmp/demo/Code/Helm", isDirectory: true),
+                URL(fileURLWithPath: "/tmp/demo/Code/yoyo", isDirectory: true),
+                URL(fileURLWithPath: "/tmp/demo/Code/harbor-telemetry", isDirectory: true),
+                URL(fileURLWithPath: "/tmp/demo/Code/api-contract-verifier", isDirectory: true),
+                URL(fileURLWithPath: "/tmp/demo/Code/mobile-app", isDirectory: true),
+                URL(fileURLWithPath: "/tmp/demo/Code/docs-site", isDirectory: true),
             ]
             for stepIdx in [0, 1] {
                 for isDark in [true, false] {

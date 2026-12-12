@@ -154,13 +154,13 @@ struct M1CorePersistenceTests {
         )
         #expect(verifier.systemPrompt == expectedVerifierPrompt)
 
-        // Verify schema user_version == 4 and ALTER TABLE columns have explicit SQL DEFAULTs (T5-ADV-04)
+        // Verify schema user_version is current and ALTER TABLE columns have explicit SQL DEFAULTs (T5-ADV-04)
         var verifyDB: OpaquePointer?
         sqlite3_open_v2(dbPath, &verifyDB, SQLITE_OPEN_READONLY, nil)
         defer { if let verifyDB { sqlite3_close_v2(verifyDB) } }
         let rawVerify = try #require(verifyDB)
         #expect(try queryInt32(rawVerify, sql: "PRAGMA user_version;") == HelmDatabaseSchema.currentVersion)
-        #expect(HelmDatabaseSchema.currentVersion == 6)
+        #expect(HelmDatabaseSchema.currentVersion == 7)
 
         let projectDefaults = try tableDefaultValues(rawVerify, table: "projects")
         let trustDefault = try #require(projectDefaults["sandbox_trust_policy"] ?? nil)

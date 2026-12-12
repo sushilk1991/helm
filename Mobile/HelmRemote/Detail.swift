@@ -8,6 +8,8 @@ enum Destination: Hashable {
 
 struct JobStatus: View {
     let job: Job
+    var showAction = false
+    @Environment(\.dynamicTypeSize) private var textSize
 
     private var style: (String, String, Color) {
         switch job.status {
@@ -16,31 +18,39 @@ struct JobStatus: View {
         case "blocked": ("Blocked", "pause.circle.fill", .orange)
         case "failed": ("Failed", "xmark.circle.fill", .red)
         case "outcomeUnknown": ("Outcome unknown", "questionmark.circle.fill", .orange)
-        case "done": ("Complete", "checkmark.circle.fill", .teal)
+        case "done": (showAction ? "View result" : "Complete", "checkmark.circle.fill", .teal)
         case "cancelled": ("Cancelled", "minus.circle", .secondary)
         default: (job.status.capitalized, "clock", .secondary)
         }
     }
 
     var body: some View {
-        HStack {
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout())
+        layout {
             Label { Text(style.0) } icon: { Image(systemName: style.1).foregroundStyle(style.2) }
-            Spacer()
-            Text(job.updatedAt, style: .relative)
+                .layoutPriority(1)
+            if !textSize.isAccessibilitySize { Spacer() }
+            Text(job.updatedAt, format: .relative(presentation: .named, unitsStyle: .abbreviated))
         }.font(.subheadline).foregroundStyle(.secondary)
     }
 }
 
 struct DecisionLink: View {
+    @Environment(RemoteStore.self) private var store
     let decision: Decision
 
     var body: some View {
+        let task = store.fleet?.jobs(decision.projectID).first { $0.id == decision.taskID }
         NavigationLink(value: Destination.decision(decision.projectID, decision.id)) {
             Label {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(decision.title).font(.headline)
-                    if decision.summary != decision.title {
-                        Text(decision.summary).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    RemoteMarkdown.inline(task?.title ?? decision.title, links: false).font(.headline)
+                    if let task, task.title != decision.title {
+                        RemoteMarkdown.inline(decision.title, links: false).font(.subheadline).foregroundStyle(.secondary)
+                    } else if decision.summary != decision.title {
+                        RemoteMarkdown.inline(decision.summary, links: false).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
                     }
                 }
             } icon: {
@@ -63,7 +73,11 @@ struct Detail: View {
             if let fleet = store.fleet {
                 switch destination {
                 case let .job(project, id):
-                    if let job = fleet.jobs(project).first(where: { $0.id == id }) {
+                    let current = fleet.jobs(project).first { $0.id == id }
+                    if let job = current, job.status == "done",
+                       let parent = fleet.projects.first(where: { $0.id == project }) {
+                        TaskResult(job: job, project: parent, fleet: fleet)
+                    } else if let job = current {
                         let jobs = fleet.jobs(project)
                         let blockers = jobs.filter { job.waitingOn?.contains($0.id) == true && $0.status != "done" }
                         let decisions = fleet.decisions(project).filter { decision in
@@ -85,7 +99,7 @@ struct Detail: View {
                                 ForEach(remaining) { prerequisite in
                                     NavigationLink(value: Destination.job(project, prerequisite.id)) {
                                         VStack(alignment: .leading, spacing: 6) {
-                                            Text(prerequisite.title)
+                                            RemoteMarkdown.inline(prerequisite.title, links: false)
                                             JobStatus(job: prerequisite)
                                         }
                                     }
@@ -104,7 +118,16 @@ struct Detail: View {
                        let parent = fleet.projects.first(where: { $0.id == project }) {
                         decisionDetails(decision, parent, fleet)
                     } else {
-                        ContentUnavailableView("No longer pending", systemImage: "checkmark.circle")
+                        Label("No longer pending", systemImage: "checkmark.circle")
+                        if let parent = fleet.projects.first(where: { $0.id == project }) {
+                            if !fleet.decisions(project).isEmpty {
+                                Section("Remaining decisions") {
+                                    ForEach(fleet.decisions(project)) { DecisionLink(decision: $0) }
+                                }
+                            } else {
+                                RecoverySection(project: parent, jobs: fleet.jobs(project))
+                            }
+                        }
                     }
                 case let .goal(project, id):
                     if let goal = store.goals?.goals(project).first(where: { $0.id == id }) {
@@ -115,7 +138,7 @@ struct Detail: View {
                 }
             }
         }
-        .navigationTitle("Details")
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await store.refresh() }
         .onChange(of: phase) { if phase != .active { review = nil } }
@@ -124,7 +147,8 @@ struct Detail: View {
             let submit: () -> Void = { Task { await store.confirm(item) } }
             let count = item.jobs.count
             let scope = count > 1 ? "\n\n\(count) tasks affected." : ""
-            let message = "\(item.decision.title)\n\n\(item.action.effect)\(scope)"
+            let target = item.jobs.first { $0.id == item.decision.taskID }?.title ?? item.decision.title
+            let message = "\(target)\n\n\(item.action.effect)\(scope)"
             return Alert(title: Text("\(title) in \(item.project.name)?"),
                          message: Text(store.demo ? "Offline demo. Nothing will be sent.\n\n\(message)" : message),
                          primaryButton: item.action == .abort
@@ -134,13 +158,26 @@ struct Detail: View {
         }
     }
 
+    private var title: String {
+        switch destination {
+        case let .job(project, id):
+            store.fleet?.jobs(project).first { $0.id == id }?.status == "done" ? "Task result" : "Task"
+        case .decision: "Decision"
+        case .goal: "Automation"
+        }
+    }
+
     @ViewBuilder private func decisionDetails(_ decision: Decision, _ project: Fleet.Project, _ fleet: Fleet) -> some View {
         let affected = fleet.affected(by: decision)
+        let target = affected.first { $0.id == decision.taskID }
         Section(project.name) {
-            Text(decision.title).font(.title3.bold())
-            if decision.summary != decision.title { Text(decision.summary).textSelection(.enabled) }
+            RemoteMarkdown.inline(target?.title ?? decision.title, links: false).font(.title3.bold())
+            if let target, target.title != decision.title {
+                RemoteMarkdown.inline(decision.title, links: false).font(.headline)
+            }
+            if decision.summary != decision.title { RemoteMarkdown(decision.summary).equatable().textSelection(.enabled) }
             if decision.diagnosticSummary != decision.summary {
-                Text(decision.diagnosticSummary).foregroundStyle(.secondary).textSelection(.enabled)
+                RemoteMarkdown(decision.diagnosticSummary).equatable().foregroundStyle(.secondary).textSelection(.enabled)
             }
             if let evidence = decision.evidenceJSON, !evidence.isEmpty {
                 DisclosureGroup("Evidence") {
@@ -148,7 +185,6 @@ struct Detail: View {
                 }
             }
         }
-        ForEach(affected) { job in jobDetails(job, fleet) }
         Section("Decision") {
             ForEach(decision.actions, id: \.rawValue) { action in
                 Button(action.rawValue.capitalized, role: action == .abort ? .destructive : nil) {
@@ -157,11 +193,12 @@ struct Detail: View {
             }
             if decision.actions.isEmpty { Text("Resolve this decision on your Mac.") }
         }.disabled(store.busy || store.error != nil || (decision.taskID != nil && !affected.contains { $0.id == decision.taskID }))
+        ForEach(affected) { job in jobDetails(job, fleet) }
     }
 
     @ViewBuilder private func jobDetails(_ job: Job, _ fleet: Fleet) -> some View {
         Section("Task") {
-            Text(job.title).font(.headline)
+            RemoteMarkdown.inline(job.title, links: false).font(.headline)
             JobStatus(job: job)
             if job.hasExternalSideEffect {
                 Label("May change data outside Helm", systemImage: "exclamationmark.triangle")
@@ -169,15 +206,15 @@ struct Detail: View {
             if let live = fleet.liveActivities.first(where: { $0.taskID == job.id && $0.isRunning }) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("\(live.agentName) on \(live.machineName)").font(.subheadline).foregroundStyle(.secondary)
-                    Text(live.latestStep)
+                    RemoteMarkdown(live.latestStep).equatable()
                 }
             }
             LabeledContent("Attempts", value: "\(job.attemptCount) of \(job.maxAttempts)")
             if !job.instructions.isEmpty && job.instructions != job.title {
-                DisclosureGroup("Instructions") { Text(job.instructions).textSelection(.enabled) }
+                DisclosureGroup("Instructions") { RemoteMarkdown(job.instructions).equatable().textSelection(.enabled) }
             }
-            if let failure = job.errorSummary { Text(failure).foregroundStyle(.red).textSelection(.enabled) }
-            if let result = job.resultSummary { Text(result).textSelection(.enabled) }
+            if let failure = job.errorSummary { RemoteMarkdown(failure).equatable().foregroundStyle(.red).textSelection(.enabled) }
+            if let result = job.resultSummary { RemoteMarkdown(result).equatable().textSelection(.enabled) }
             if !job.artifactPaths.isEmpty {
                 Text(job.artifactPaths.joined(separator: "\n")).font(.footnote.monospaced()).textSelection(.enabled)
             }
@@ -199,9 +236,9 @@ struct RecoverySection: View {
             Section {
                 ForEach(retry) { job in
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(job.title).font(.headline)
+                        RemoteMarkdown.inline(job.title, links: false).font(.headline)
                         if let error = job.errorSummary {
-                            Text(error).foregroundStyle(.secondary).font(.subheadline).lineLimit(3)
+                            RemoteMarkdown.inline(error, links: false).foregroundStyle(.secondary).font(.subheadline).lineLimit(3)
                         }
                     }
                 }

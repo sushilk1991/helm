@@ -115,8 +115,34 @@ extension Fleet {
                 hasExternalSideEffect: status == "needsHuman", resultSummary: summary,
                 errorSummary: nil, artifactPaths: status == "done" ? ["Reports/verification.md"] : [])
         }
-        let release = job("Distribute the beta build", "needsHuman", 3)
-        let tests = job("Verify offline map downloads", "running", 1)
+        let previews = Job(id: UUID(), title: "Fix route previews in dark mode", instructions: """
+            ## Check contrast
+            Compare **day and night** themes for the map and the route card.
+
+            - Verify the route line stays visible.
+            - Keep the existing `RouteCard` layout.
+            """, status: "done", updatedAt: .now.addingTimeInterval(-660), attemptCount: 1,
+            maxAttempts: 3, hasExternalSideEffect: false, resultSummary: """
+            ## Visual checks
+            All **16 snapshots** matched. The route line now uses `routeAccent` in dark mode.
+
+            | Screen | Day | Night |
+            | --- | --- | --- |
+            | Map | 4 passed | 4 passed |
+            | Route card | 4 passed | 4 passed |
+
+            ### Verification
+            - [x] Check contrast on both themes
+            - [x] Compare the saved [reference images](https://example.com/previews)
+
+            ```sh
+            swift test --filter RoutePreviewTests
+            ```
+            """, errorSummary: nil, artifactPaths: ["Reports/verification.md"])
+        var release = job("Distribute the beta build", "needsHuman", 3)
+        release.waitingOn = [previews.id]
+        var tests = job("Verify offline map downloads", "running", 1)
+        tests.waitingOn = [previews.id]
         let decision = Decision(
             id: UUID(), projectID: project.id, taskID: release.id, agentID: nil,
             status: "open", title: "Send build 42 to TestFlight?", severity: "attention",
@@ -127,7 +153,7 @@ extension Fleet {
         return Fleet(hubName: "Studio", generatedAt: .now, projects: [project],
                      tasksByProject: [key: [
                         tests, release, job("Draft release notes", "queued", 4),
-                        job("Fix route previews in dark mode", "done", 11, "16 snapshots matched."),
+                        previews,
                         job("Migrate saved places", "done", 18, "All 240 fixtures migrated.")
                      ]], openExceptionsByProject: [key: [decision]],
                      liveActivities: [.init(taskID: tests.id, agentName: "Mira", machineName: "Studio",

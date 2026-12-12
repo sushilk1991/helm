@@ -187,8 +187,8 @@ private struct Dashboard: View {
                         ForEach(jobs) { job in
                             NavigationLink(value: Destination.job(project.id, job.id)) {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    Text(job.title).font(.body.weight(.medium)).lineLimit(3)
-                                    JobStatus(job: job)
+                                    RemoteMarkdown.inline(job.title, links: false).font(.body.weight(.medium)).lineLimit(3)
+                                    JobStatus(job: job, showAction: true)
                                 }.padding(.vertical, 4)
                             }
                         }

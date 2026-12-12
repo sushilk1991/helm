@@ -178,7 +178,7 @@ struct GoalLink: View {
             Detail(destination: .goal(project, goal.id)).environment(store)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
-                Text(goal.title).font(.body.weight(.medium)).lineLimit(2)
+                RemoteMarkdown.inline(goal.title, links: false).font(.body.weight(.medium)).lineLimit(2)
                 GoalStatus(goal: goal)
             }.padding(.vertical, 4)
         }
@@ -192,7 +192,7 @@ struct GoalDetail: View {
 
     var body: some View {
         Section(project) {
-            Text(goal.title).font(.title3.bold())
+            RemoteMarkdown.inline(goal.title, links: false).font(.title3.bold())
             GoalStatus(goal: goal)
             LabeledContent("Type", value: goal.kind)
             LabeledContent("Schedule", value: goal.schedule)
@@ -214,7 +214,7 @@ struct GoalDetail: View {
         .disabled(store.busy || store.error != nil)
         if let summary = goal.lastRunSummary {
             Section {
-                Text(summary).textSelection(.enabled)
+                RemoteMarkdown(summary).equatable()
             } header: {
                 if let last = goal.lastRunAt { Text("Latest result · \(last, format: .relative(presentation: .named))") }
                 else { Text("Latest result") }
@@ -230,15 +230,18 @@ struct GoalDetail: View {
         if !goal.recentRuns.isEmpty {
             Section("Recent runs") {
                 ForEach(goal.recentRuns, id: \.startedAt) { run in
-                    VStack(alignment: .leading, spacing: 4) {
+                    DisclosureGroup {
+                        if !run.summary.isEmpty {
+                            RemoteMarkdown(run.summary).equatable()
+                        } else {
+                            Text("No summary recorded.").foregroundStyle(.secondary)
+                        }
+                    } label: {
                         HStack {
                             Text(run.status.capitalized).font(.subheadline.weight(.medium))
                             Spacer()
                             Text(run.startedAt, format: .dateTime.month().day().hour().minute())
                                 .font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        if !run.summary.isEmpty {
-                            Text(run.summary).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
                         }
                     }.padding(.vertical, 2)
                 }
@@ -259,7 +262,7 @@ extension GoalBoard {
             schedule: "Every 6 hours", state: "scheduled", isEnabled: true,
             nextRunAt: .now.addingTimeInterval(2 * 3600), lastRunAt: .now.addingTimeInterval(-4 * 3600),
             lastRunStatus: "completed",
-            lastRunSummary: "99.71% crash-free over the last 24 hours across 3,214 sessions. No new crash signatures.",
+            lastRunSummary: "**99.71% crash-free** across 3,214 sessions.\n\n- No new crash signatures.\n- [Review the report](https://example.com/reports).",
             artifactURL: "https://studio.tailnet.ts.net/a/\(UUID().uuidString.lowercased())",
             recentRuns: [run(4, "completed", "99.71% crash-free. No new signatures."),
                          run(10, "completed", "99.64% crash-free. One known signature in map tiles.")],

@@ -34,7 +34,7 @@ UUID_OR_NONEMPTY_STR = (str,)
 STATEFUL_SUBCOMMANDS = frozenset(
     {"project", "agent", "run", "exceptions", "state", "chat", "work-feed", "tasks"}
 )
-VALID_ISOLATION_MODES = frozenset({"virtualizationVM", "seatbeltSandbox"})
+VALID_ISOLATION_MODES = frozenset({"hostNative", "seatbeltSandbox"})
 VALID_TRUST_POLICIES = frozenset({"sandboxed", "standardWorkspace", "trustedFullAccess"})
 VALID_CHAT_SENDER_KINDS = frozenset({"user", "agent", "orchestrator", "system"})
 VALID_WORK_PHASES = frozenset(
@@ -210,15 +210,6 @@ def require_helm_app() -> Path:
     if path is None:
         raise UnbuiltTargetSkip("Helm.app bundle not built yet")
     return path
-
-
-def require_vm_assets() -> Dict[str, Path]:
-    assets = find_vm_assets()
-    if assets is None:
-        raise UnbuiltTargetSkip(
-            "Alpine ARM64 VM kernel/initramfs assets not present (set HELM_E2E_VM_READY=1 or cache vmlinuz-virt/initramfs-virt)"
-        )
-    return assets
 
 
 def require_focus_probe() -> Path:

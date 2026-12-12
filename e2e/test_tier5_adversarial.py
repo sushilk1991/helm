@@ -21,7 +21,6 @@ from e2e_common import (
     inspect_png,
     require_helm_app,
     require_helmctl,
-    require_vm_assets,
     run_helmctl,
     run_tier_module_cli,
     validate_agent_work_entry,
@@ -374,17 +373,16 @@ class Tier5AdversarialTests(E2ETestCase):
         time.sleep(0.2)
         self.assertEqual(_helm_chrome_pids() - pre_chrome, set())
 
-    def test_T5_ADV_02_concurrent_2x_vm_and_2x_browser_under_focus_guard(self) -> None:
-        """T5-ADV-02: Concurrent 2x Virtualization VM + 2x Headless Browser under FocusGuard."""
+    def test_T5_ADV_02_concurrent_2x_seatbelt_and_2x_browser_under_focus_guard(self) -> None:
+        """T5-ADV-02: Concurrent 2x Seatbelt + 2x Headless Browser under FocusGuard."""
         require_helmctl()
-        require_vm_assets()
         pre_chrome = _helm_chrome_pids()
 
         with TempWorkspace() as ws1, TempWorkspace() as ws2, FixtureServer() as srv:
             assert ws1.ws_path is not None and ws2.ws_path is not None
             assert ws1.artifacts_dir is not None and ws2.artifacts_dir is not None
 
-            def run_vm(tag: str, workdir: Any) -> Dict[str, Any]:
+            def run_seatbelt(tag: str, workdir: Any) -> Dict[str, Any]:
                 return validate_execution_result(
                     run_helmctl(
                         [
@@ -393,9 +391,9 @@ class Tier5AdversarialTests(E2ETestCase):
                             "--workspace",
                             str(workdir),
                             "--cmd",
-                            f"uname -s && printf '{tag}_VM_OK'",
+                            f"uname -s && printf '{tag}_SANDBOX_OK'",
                             "--mode",
-                            "vm",
+                            "seatbelt",
                             "--timeout",
                             "45",
                         ],
@@ -422,23 +420,25 @@ class Tier5AdversarialTests(E2ETestCase):
 
             with FocusGuard(interval_ms=50, strict_cursor=True) as guard:
                 with ThreadPoolExecutor(max_workers=4) as pool:
-                    f_vm1 = pool.submit(run_vm, "A", ws1.ws_path)
-                    f_vm2 = pool.submit(run_vm, "B", ws2.ws_path)
+                    f_seatbelt1 = pool.submit(run_seatbelt, "A", ws1.ws_path)
+                    f_seatbelt2 = pool.submit(run_seatbelt, "B", ws2.ws_path)
                     f_br1 = pool.submit(run_browser, "/", ws1.artifacts_dir / "conc1.png")
                     f_br2 = pool.submit(run_browser, "/ocr-target", ws2.artifacts_dir / "conc2.png")
 
-                    vm1 = f_vm1.result()
-                    vm2 = f_vm2.result()
+                    seatbelt1 = f_seatbelt1.result()
+                    seatbelt2 = f_seatbelt2.result()
                     br1 = f_br1.result()
                     br2 = f_br2.result()
 
             assert guard.result is not None
             self.assertFalse(guard.result["focusChanged"])
             self.assertFalse(guard.result["cursorMoved"])
-            self.assertEqual(vm1["exitCode"], 0)
-            self.assertEqual(vm2["exitCode"], 0)
-            self.assertIn("A_VM_OK", vm1["stdout"])
-            self.assertIn("B_VM_OK", vm2["stdout"])
+            self.assertEqual(seatbelt1["modeUsed"], "seatbeltSandbox")
+            self.assertEqual(seatbelt2["modeUsed"], "seatbeltSandbox")
+            self.assertEqual(seatbelt1["exitCode"], 0)
+            self.assertEqual(seatbelt2["exitCode"], 0)
+            self.assertIn("A_SANDBOX_OK", seatbelt1["stdout"])
+            self.assertIn("B_SANDBOX_OK", seatbelt2["stdout"])
             self.assertIn("HARBOR READY", "\n".join(l["text"] for l in br1["ocrLines"]).upper())
             self.assertIn("BRAVO ACTION", "\n".join(l["text"] for l in br2["ocrLines"]).upper())
 

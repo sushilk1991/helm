@@ -24,7 +24,6 @@ from e2e_common import (
     require_feature_field,
     require_helm_app,
     require_helmctl,
-    require_vm_assets,
     run_helmctl,
     run_helmctl_feature,
     run_tier_module_cli,
@@ -1216,61 +1215,36 @@ class Tier1FeatureTests(E2ETestCase):
             self.assertTrue(artifact.is_file())
             self.assertEqual(artifact.read_text(encoding="utf-8"), "v1")
 
-    def test_T1_F7_03_vm_exec_linux_uname(self) -> None:
-        """T1-F7-03: Execute command in Alpine ARM64 Virtualization.framework VM (--mode vm)."""
+    def test_T1_F7_03_retired_vm_mode_cannot_fall_back_to_host(self) -> None:
+        """T1-F7-03: A legacy VM command must fail before executing on the host."""
         require_helmctl()
-        require_vm_assets()
-        with TempWorkspace() as ws:
-            assert ws.ws_path is not None
-            with FocusGuard() as guard:
-                res = run_helmctl(
-                    [
-                        "sandbox",
-                        "exec",
-                        "--workspace",
-                        str(ws.ws_path),
-                        "--cmd",
-                        "uname -s && echo VM_OK",
-                        "--mode",
-                        "vm",
-                    ],
-                    timeout=90.0,
-                )
-            assert guard.result is not None
-            self.assertFalse(guard.result["focusChanged"])
-            self.assertFalse(guard.result["cursorMoved"])
-            payload = validate_execution_result(res.json)
-            self.assertEqual(payload["modeUsed"], "virtualizationVM")
-            self.assertEqual(payload["exitCode"], 0)
-            self.assertIn("Linux", payload["stdout"])
-            self.assertIn("VM_OK", payload["stdout"])
-
-    def test_T1_F7_04_vm_virtiofs_workspace_mount_parity(self) -> None:
-        """T1-F7-04: virtiofs workspace mount parity in VM lane (--mode vm)."""
-        require_helmctl()
-        require_vm_assets()
         with TempWorkspace() as ws:
             assert ws.ws_path is not None
             with FocusGuard():
                 res = run_helmctl(
-                    [
-                        "sandbox",
-                        "exec",
-                        "--workspace",
-                        str(ws.ws_path),
-                        "--cmd",
-                        "echo vm_art > vm_out.txt",
-                        "--mode",
-                        "vm",
-                    ],
-                    timeout=90.0,
+                    ["sandbox", "exec", "--workspace", str(ws.ws_path),
+                     "--cmd", "touch unexpected", "--mode", "vm"],
+                    check=False,
+                )
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("Invalid --mode", json.loads(res.stderr)["error"])
+            self.assertFalse((ws.ws_path / "unexpected").exists())
+
+    def test_T1_F7_04_explicit_native_workspace(self) -> None:
+        """T1-F7-04: Explicit native execution uses the requested workspace."""
+        require_helmctl()
+        with TempWorkspace() as ws:
+            assert ws.ws_path is not None
+            with FocusGuard():
+                res = run_helmctl(
+                    ["sandbox", "exec", "--workspace", str(ws.ws_path),
+                     "--cmd", "uname -s && echo native > result.txt", "--mode", "native"]
                 )
             payload = validate_execution_result(res.json)
-            self.assertEqual(payload["modeUsed"], "virtualizationVM")
+            self.assertEqual(payload["modeUsed"], "hostNative")
             self.assertEqual(payload["exitCode"], 0)
-            out_file = ws.ws_path / "vm_out.txt"
-            self.assertTrue(out_file.is_file())
-            self.assertEqual(out_file.read_text(encoding="utf-8").strip(), "vm_art")
+            self.assertIn("Darwin", payload["stdout"])
+            self.assertEqual((ws.ws_path / "result.txt").read_text().strip(), "native")
 
     def test_T1_F7_05_sandbox_propagates_nonzero_exit_code(self) -> None:
         """T1-F7-05: Non-zero command exit code propagated accurately without crashing runner."""
@@ -1810,21 +1784,20 @@ class Tier1FeatureTests(E2ETestCase):
             a_info = inspect_png(alert[0])
             self.assertNotEqual(s_info["pixel_sha256"], a_info["pixel_sha256"])
 
-    def test_T1_F11_05_virtualization_entitlement_signed(self) -> None:
-        """T1-F11-05: Entitlement com.apple.security.virtualization present on signed Helm.app."""
+    def test_T1_F11_05_app_signature_and_entitlements(self) -> None:
+        """T1-F11-05: Verify the signed app and ensure the retired VM privilege is absent."""
         require_helm_app()
         bundle = find_helm_app_bundle()
-        self.assertIsNotNone(bundle)
         assert bundle is not None
-        proc = subprocess.run(
-            ["codesign", "-d", "--entitlements", ":-", str(bundle)],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
+        subprocess.run(
+            ["codesign", "--verify", "--deep", "--strict", str(bundle)],
+            check=True, capture_output=True, timeout=15.0,
         )
-        combined = proc.stdout + "\n" + proc.stderr
-        self.assertEqual(proc.returncode, 0, f"codesign failed: {combined}")
-        self.assertIn("com.apple.security.virtualization", combined)
+        proc = subprocess.run(
+            ["codesign", "-d", "--entitlements", "-", str(bundle)],
+            check=True, capture_output=True, timeout=10.0,
+        )
+        self.assertNotIn(b"com.apple.security.virtualization", proc.stdout)
 
     # ------------------------------------------------------------------
     # F12 — Pattern-Assigned Animated Agent Characters

@@ -21,7 +21,6 @@ from e2e_common import (
     require_feature_field,
     require_helm_app,
     require_helmctl,
-    require_vm_assets,
     run_helmctl,
     run_helmctl_feature,
     run_tier_module_cli,
@@ -368,10 +367,9 @@ class Tier3PairwiseTests(E2ETestCase):
                 "Expected HELM_UNTRUSTED_WEB_SNIPPET to be recorded as untrustedData or rejected with drift alert",
             )
 
-    def test_T3_PW_05_F7_vm_and_seatbelt_execution_parity(self) -> None:
-        """T3-PW-05 (F7 VM + F7 Seatbelt + F1): Identical script yields identical file output and exit code."""
+    def test_T3_PW_05_F7_native_and_seatbelt_execution_parity(self) -> None:
+        """T3-PW-05 (F7 native + F7 Seatbelt + F1): Identical script yields identical file output and exit code."""
         require_helmctl()
-        require_vm_assets()
         script = "printf 'PARITY_42' > parity.txt && cat parity.txt"
         with TempWorkspace() as ws1, TempWorkspace() as ws2:
             assert ws1.ws_path is not None and ws2.ws_path is not None
@@ -390,7 +388,7 @@ class Tier3PairwiseTests(E2ETestCase):
                         ]
                     ).json
                 )
-                vm = validate_execution_result(
+                native = validate_execution_result(
                     run_helmctl(
                         [
                             "sandbox",
@@ -400,15 +398,15 @@ class Tier3PairwiseTests(E2ETestCase):
                             "--cmd",
                             script,
                             "--mode",
-                            "vm",
+                            "native",
                         ],
                         timeout=90.0,
                     ).json
                 )
             self.assertEqual(sb["modeUsed"], "seatbeltSandbox")
-            self.assertEqual(vm["modeUsed"], "virtualizationVM")
-            self.assertEqual(sb["exitCode"], vm["exitCode"])
-            self.assertEqual(sb["stdout"], vm["stdout"])
+            self.assertEqual(native["modeUsed"], "hostNative")
+            self.assertEqual(sb["exitCode"], native["exitCode"])
+            self.assertEqual(sb["stdout"], native["stdout"])
             self.assertEqual(
                 (ws1.ws_path / "parity.txt").read_text(encoding="utf-8"),
                 (ws2.ws_path / "parity.txt").read_text(encoding="utf-8"),

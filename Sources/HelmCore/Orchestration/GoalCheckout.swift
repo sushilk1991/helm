@@ -93,6 +93,12 @@ struct GoalCheckout: Sendable {
         }
     }
 
+    /// Discard even ignored files and local Git configuration left by a failed writer.
+    func restoreBase() async throws {
+        try FileManager.default.removeItem(at: clone)
+        try await materialize(base, from: source, at: clone)
+    }
+
     func remove() {
         try? FileManager.default.removeItem(at: directory)
     }

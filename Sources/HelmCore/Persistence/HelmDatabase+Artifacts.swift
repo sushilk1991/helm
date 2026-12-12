@@ -91,7 +91,7 @@ extension HelmDatabase {
         guard goal.mode != .chat, let summary = goal.lastRunSummary, !summary.isEmpty,
               let status = goal.lastRunStatus, !["running", "failed", "interrupted"].contains(status) else { return }
         let finding = findingBody(summary)
-        _ = try publishDocument(.init(title: goal.title, subtitle: goal.schedule.humanDisplayString + " · " + status,
+        _ = try publishDocument(.init(title: goal.title, subtitle: goal.scheduleLabel + " · " + status,
             kind: goal.mode == .monitor ? "report" : "patch",
             sections: [.init(id: "result", title: "Latest result", body: finding),
                        .init(id: "goal", title: "Goal", body: String(goal.prompt.prefix(16000)))]), id: goal.id, routineID: goal.id)

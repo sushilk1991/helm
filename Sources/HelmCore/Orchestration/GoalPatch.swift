@@ -5,6 +5,8 @@ import SQLite3
 // needs neither a project checkout nor access to the user's remote or Git history.
 struct GoalPatchJob: Codable, Sendable {
     static let action = "goal-patch-v1"
+    static let subscriptionCapability = "goal-subscription-v1"
+    var subscriptionOnly: Bool? = nil
     static let maxPack = 32 * 1024 * 1024
     static let maxDiff = 2 * 1024 * 1024
     let base: String
@@ -23,7 +25,7 @@ struct GoalPatchJob: Codable, Sendable {
     static func read(_ url: URL, limit: Int) throws -> Data {
         guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
               (1...limit).contains(size) else {
-            throw ControlPlaneError.invalidInput("Empty or oversized Git transfer. Limit is \(limit / 1_048_576) MiB.")
+            throw WriterUnavailable("Empty or oversized Git transfer. Limit is \(limit / 1_048_576) MiB.")
         }
         return try Data(contentsOf: url)
     }
@@ -43,8 +45,15 @@ struct GoalPatchJob: Codable, Sendable {
         guard try await GoalCheckout.git(["rev-parse", "HEAD"], in: work) == base else {
             throw ControlPlaneError.invalidInput("The writer could not restore the requested base.")
         }
-        let writer = try await DeliveryAttempt.write(agentID: agentID, model: model, instructions: instructions,
+        let writer: NativeHarnessResult
+        if subscriptionOnly == true {
+            var access = GoalSubscriptions(codex: await GoalSubscriptions.signedIn(.codex), claude: false)
+            (writer, _) = try await access.write(agentID: agentID, projectID: agentID, model: model,
+                                                instructions: instructions, root: work, timeout: timeout)
+        } else {
+            writer = try await DeliveryAttempt.write(agentID: agentID, model: model, instructions: instructions,
                                                      in: work, timeout: timeout, onProgress: nil)
+        }
         try await GoalCheckout.git(["add", "-A"], in: work)
         let tree = try await GoalCheckout.git(["write-tree"], in: work)
         let file = root.appendingPathComponent("change.patch")
@@ -57,10 +66,35 @@ struct GoalPatchJob: Codable, Sendable {
 }
 
 extension MachineNode {
+    public var supportsSubscriptionPatches: Bool {
+        supportsGoalPatches && capabilities.contains(GoalPatchJob.subscriptionCapability)
+    }
+
     public var supportsGoalPatches: Bool {
         role == .remote && osName == "macOS" && capabilities.contains(GoalPatchJob.action)
             && FleetScheduler.isAdvertisedBackend(.codexCLI, in: harnesses)
     }
+}
+
+extension HelmDatabase {
+    func idleGoalWriter(pressure: PreflightVerdict, now: Date = Date()) throws -> UUID? {
+        switch pressure {
+        case .warn, .hold: break
+        default: return nil
+        }
+        let busy = try activeDispatchCountsByMachine()
+        return try listMachines().filter { node in
+            guard node.supportsSubscriptionPatches,
+                  node.status == .online, let seen = node.lastSeenAt, now.timeIntervalSince(seen) < 45,
+                  busy[node.id] == nil, let t = node.telemetry else { return false }
+            return t.activeDispatchCount == 0 && t.freeMemoryGB >= 2 && t.cpuLoadPercent < 90
+        }.max { ($0.telemetry?.freeMemoryGB ?? 0) < ($1.telemetry?.freeMemoryGB ?? 0) }?.id
+    }
+}
+
+struct WriterUnavailable: LocalizedError {
+    let errorDescription: String?
+    init(_ reason: String) { errorDescription = reason }
 }
 
 extension GoalCheckout {
@@ -87,12 +121,13 @@ extension GoalCheckout {
     }
 
     func remoteWrite(machineID: UUID, database: HelmDatabase, agent: AgentProfile, instructions: String,
-                     timeout: TimeInterval) async throws -> (NativeHarnessResult, String, String) {
+                     timeout: TimeInterval, subscriptionOnly: Bool = false, automatic: Bool = false) async throws -> (NativeHarnessResult, String, String) {
         guard let machine = try await database.fetchMachine(id: machineID), machine.supportsGoalPatches,
+              !subscriptionOnly || machine.capabilities.contains(GoalPatchJob.subscriptionCapability),
               machine.status == .online, let lastSeen = machine.lastSeenAt, Date().timeIntervalSince(lastSeen) < 90 else {
-            throw ControlPlaneError.invalidInput("The selected Mac is offline or needs the current Helm node and Codex.")
+            throw WriterUnavailable("The selected Mac is offline or needs the current Helm node and Codex.")
         }
-        let job = GoalPatchJob(base: base, pack: try await snapshot(), instructions: instructions,
+        let job = GoalPatchJob(subscriptionOnly: subscriptionOnly, base: base, pack: try await snapshot(), instructions: instructions,
                                model: agent.modelOverride, timeout: timeout)
         let payload = try JSONEncoder().encode(job)
         let item = DispatchOutboxItem(projectID: agent.projectID, agentID: agent.id, machineID: machineID,
@@ -104,12 +139,12 @@ extension GoalCheckout {
         let deadline = ContinuousClock.now.advanced(by: .seconds(timeout + 8 * 120 + 120))
         while ContinuousClock.now < deadline {
             try await Task.sleep(for: .seconds(1))
-            if let result = try await database.goalPatchResult(item.id) {
+            if let result = try await database.goalPatchResult(item.id, automatic: automatic) {
                 let writer = try await apply(result)
                 return (writer, result.tree, machine.name)
             }
         }
-        throw ControlPlaneError.invalidInput("Timed out waiting for the patch from \(machine.name). Nothing was integrated.")
+        throw WriterUnavailable("Timed out waiting for the patch from \(machine.name). Nothing was integrated.")
     }
 }
 
@@ -132,7 +167,7 @@ extension HelmDatabase {
         return sqlite3_changes(dbHandle) == 1
     }
 
-    func goalPatchResult(_ id: UUID, now: Date = Date()) throws -> GoalPatchJob.Result? {
+    func goalPatchResult(_ id: UUID, automatic: Bool = false, now: Date = Date()) throws -> GoalPatchJob.Result? {
         let stmt = try prepare("""
             SELECT status,updated_at,attempt,payload_json FROM dispatch_outbox WHERE id=? AND action=?
             """)
@@ -144,10 +179,11 @@ extension HelmDatabase {
         let age = now.timeIntervalSince1970 - seen
         switch columnText(stmt, index: 0) {
         case "pending":
-            guard age < 120 else { throw ControlPlaneError.invalidInput("The selected Mac did not pick up the patch request.") }
+            guard age < (automatic ? 25 : 120) else { throw WriterUnavailable("The selected Mac did not pick up the patch request.") }
             return nil
         case "dispatched":
             guard age >= 60 else { return nil }
+            if automatic { throw WriterUnavailable("Lost contact with the paired writer.") }
             guard sqlite3_column_int(stmt, 2) < 3 else {
                 throw ControlPlaneError.invalidInput("Lost contact with the remote writer three times.")
             }
@@ -166,12 +202,17 @@ extension HelmDatabase {
             return nil
         case "completed":
             return try JSONDecoder().decode(GoalPatchJob.Result.self, from: Data((columnText(stmt, index: 3) ?? "").utf8))
-        case "failed": throw ControlPlaneError.invalidInput(columnText(stmt, index: 3) ?? "Remote writer failed.")
+        case "failed":
+            let message = columnText(stmt, index: 3) ?? "Remote writer failed."
+            if automatic && message.contains("No available ChatGPT or Claude subscription") {
+                throw WriterUnavailable("Remote subscription unavailable.")
+            }
+            throw ControlPlaneError.invalidInput(message)
         default: throw ControlPlaneError.invalidInput("The patch dispatch is no longer active.")
         }
     }
 
-    // Called inside the same transaction as the run receipt, including crash recovery.
+    // Called on finish, crash recovery or before taking an automatic dispatch back locally.
     // The routine lease permits only one running goal per project.
     func clearGoalPatches(projectID: UUID) throws {
         let stmt = try prepare("DELETE FROM dispatch_outbox WHERE project_id=? AND action=?")

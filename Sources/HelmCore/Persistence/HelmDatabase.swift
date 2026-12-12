@@ -119,6 +119,9 @@ public actor HelmDatabase {
                     if lockedVersion < 9 {
                         try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV9SQL)
                     }
+                    if lockedVersion < 10 {
+                        try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV10SQL)
+                    }
                     try Self.execRaw(on: opened, sql: "PRAGMA user_version = \(HelmDatabaseSchema.currentVersion);")
                 }
                 try Self.execRaw(on: opened, sql: "COMMIT;")
@@ -1998,8 +2001,8 @@ public actor HelmDatabase {
             id, project_id, title, prompt, target_agent_ids_json, schedule_json,
             is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
             created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot,
-            mode, github_repo, delivery_check, web_search
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            mode, github_repo, delivery_check, web_search, chat_action
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -2029,6 +2032,7 @@ public actor HelmDatabase {
         try bindOptionalText(stmt, index: index + 1, value: routine.githubRepo)
         try bindOptionalText(stmt, index: index + 2, value: routine.deliveryCheck?.rawValue)
         try bindInt(stmt, index: index + 3, value: routine.webSearch == true ? 1 : 0)
+        try bindOptionalText(stmt, index: index + 4, value: routine.chatAction?.rawValue)
     }
 
     public func updateRoutine(_ routine: ProjectRoutine) throws {
@@ -2038,7 +2042,7 @@ public actor HelmDatabase {
             is_enabled = ?, last_run_at = ?, next_run_at = ?, last_run_status = ?,
             last_run_summary = ?, updated_at = ?, target_machine_id = ?,
             trigger_kind = ?, webhook_token = ?, is_bot = ?,
-            mode = ?, github_repo = ?, delivery_check = ?, web_search = ?
+            mode = ?, github_repo = ?, delivery_check = ?, web_search = ?, chat_action = ?
         WHERE id = ?;
         """
         let stmt = try prepare(sql)
@@ -2058,7 +2062,7 @@ public actor HelmDatabase {
         try bindOptionalText(stmt, index: 13, value: routine.webhookToken)
         try bindInt(stmt, index: 14, value: routine.isBot ? 1 : 0)
         try bindRoutinePolicy(routine, stmt, from: 15)
-        try bindText(stmt, index: 19, value: routine.id.uuidString)
+        try bindText(stmt, index: 20, value: routine.id.uuidString)
         try stepDone(stmt)
         if sqlite3_changes(box.db) == 0 {
             throw HelmDatabaseError.notFound("Routine \(routine.id.uuidString)")
@@ -2080,7 +2084,7 @@ public actor HelmDatabase {
         SELECT id, project_id, title, prompt, target_agent_ids_json, schedule_json,
                is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
                created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot,
-            mode, github_repo, delivery_check, web_search
+            mode, github_repo, delivery_check, web_search, chat_action
         FROM project_routines WHERE id = ?;
         """
         let stmt = try prepare(sql)
@@ -2099,7 +2103,7 @@ public actor HelmDatabase {
         SELECT id, project_id, title, prompt, target_agent_ids_json, schedule_json,
                is_enabled, last_run_at, next_run_at, last_run_status, last_run_summary,
                created_at, updated_at, target_machine_id, trigger_kind, webhook_token, is_bot,
-            mode, github_repo, delivery_check, web_search
+            mode, github_repo, delivery_check, web_search, chat_action
         FROM project_routines WHERE project_id = ? ORDER BY created_at ASC;
         """
         let stmt = try prepare(sql)
@@ -2218,6 +2222,7 @@ public actor HelmDatabase {
             routine.deliveryCheck = suite
         }
         if sqlite3_column_int(stmt, 20) != 0 { routine.webSearch = true }
+        routine.chatAction = columnText(stmt, index: 21).flatMap(ChatAction.init(rawValue:))
         return routine
     }
 

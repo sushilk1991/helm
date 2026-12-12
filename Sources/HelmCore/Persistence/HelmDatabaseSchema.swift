@@ -1,7 +1,11 @@
 import Foundation
 
 public enum HelmDatabaseSchema {
-    public static let currentVersion: Int32 = 9
+    public static let currentVersion: Int32 = 10
+
+    public static let migrationV10SQL = """
+    ALTER TABLE project_routines ADD COLUMN chat_action TEXT;
+    """
 
     public static let migrationV9SQL = """
     CREATE TABLE review_documents (

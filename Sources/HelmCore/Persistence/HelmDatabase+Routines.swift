@@ -90,6 +90,12 @@ extension HelmDatabase {
             guard var latest = try fetchRoutine(id: run.routineID) else { return }
             try clearGoalPatches(projectID: run.projectID)
             try updateRoutineRun(run)
+            if latest.chatAction != nil && (run.status != "completed" || latest.lastRunSummary != run.summary) {
+                let label = run.status == "advanced" ? "Patch verified" : run.status.capitalized
+                try insertChatMessage(ChatMessage(projectID: run.projectID, channelKind: .crew,
+                    senderKind: .system, senderName: latest.title,
+                    content: "\(label) · \(latest.title)\n\n" + String(run.summary.prefix(4000))))
+            }
             latest.lastRunAt = run.startedAt
             latest.lastRunStatus = run.status
             latest.lastRunSummary = String(run.summary.prefix(4000))

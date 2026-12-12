@@ -6,10 +6,36 @@ Helm coordinates coding agents from a Mac. Team Chat keeps work visible as a che
 - **Settings** has three tabs for CLI accounts, execution safety, and updates. The sidebar also checks for GitHub releases.
 - **Engines** include local CLI providers (Claude, Codex, Agy, and Pi), direct HTTP, Apple Foundation Models, and a deterministic Mock provider for offline testing.
 
-## Build & review · development build
+## Give Team Chat a task
+
+On the hub Mac, pick **Chat & tasks** in the composer or type the command and goal in one message. Send another task while the first runs. Open **Automations** for the queue, results and schedule controls. Plain messages, DMs, bots and incoming webhooks keep their existing behavior.
+
+| Team Chat example | What Helm does |
+| --- | --- |
+| `/do Fix the export rounding bug and test negative values.` | Plans against committed HEAD. Writes locally by default. Under memory pressure Auto may send the tracked tree to an idle, up-to-date paired Mac. A selected machine stays pinned. |
+| `/local Fix the import crash and add a regression test.` | Uses the same isolated branch and review loop with the writer on this Mac. |
+| `/research https://example.com/ Suggest three GEO improvements with evidence.` | Reads the page in a fresh browser, runs public research and stops. |
+| `/daily Find two ASO changes worth discussing. Cite sources. Ideas only.` | Starts now and repeats every 24 hours. Results stay in Helm. |
+
+Put a public HTTPS URL first to request a live page read. Supply only public information. If navigation fails, Helm labels its public-search fallback. Browser text is untrusted input. These research tasks have no posting or account tools. The browser uses a disposable profile on the host network. Only open trusted destinations.
+
+Chat builds require a Git repository with write access and a supported suite in HEAD. Helm looks for a Swift package, npm test script or Python unittest files. Tests run with your user permissions. Use trusted projects and paired computers only. Use `/local` to keep the checkout on the hub. Both modes share code with the selected model services.
+
+Helm uses the signed-in ChatGPT and Claude CLI subscriptions for these actions. It reuses an unpinned Codex project profile or adds one as the task owner. Local builds prefer Codex and use a fresh Claude reviewer when available. One subscription can cover both roles in separate processes. Helm checks sign-in and responds to reported quota and login errors. It does not predict remaining usage. A provider switch discards partial edits. Failed tests and rejected patches go to the writer for correction. Missing evidence stops delivery.
+
+The first three cycles can run back to back. After that an unfinished goal with a verified advance continues hourly. A completed or blocked build pauses. Review the local `helm/goal-…` branch before merging. Auto withdraws a job after 25 seconds without pickup or 60 seconds without progress and can try locally. A pinned writer follows the retry rules below.
+
+The operator CLI uses the same queue. Omit `--wait` for a durable enqueue, then keep the hub app or scheduled `loop tick` running. With `--wait` the CLI returns the last turn of the initial burst. A busy project stays queued.
+
+```sh
+helmctl --db "$DB" chat send --project "$PROJECT" --channel crew --content "/do Fix the export bug and add a test" --wait
+helmctl --db "$DB" chat send --project "$PROJECT" --channel crew --content "/research Find two ASO ideas with public sources" --wait
+```
+
+## Build & review · manual checklist
 
 1. Open a dedicated Git checkout with an initial commit. Add an unpinned Codex CLI agent and use a project with workspace write access.
-2. In Team Chat choose **Build & review**. Enter one feature or fix per line, up to 20. **Apply a skill** adds editable guidance for a regression, feature or simplification. Ordinary chat stays separate.
+2. In Team Chat choose **Chat & tasks → Manual checklist**. Enter one feature or fix per line, up to 20. **Apply a skill** adds editable guidance for a regression, feature or simplification. Ordinary chat stays separate.
 3. Select the test suite for a trusted project. Helm can run `swift test`, `npm test` or `python3 -B -m unittest discover` on the host after each item. These execute repository code with your account’s permissions. The default runs a Git whitespace check and a read-only model review without a host suite.
 4. Open the progress strip to see all items. Select one for the result, tests and files. **Stop** pauses work and **Resume checklist** restarts the unfinished item. **Cancel checklist** or **Abort** cancels the remaining items. Already written files stay on disk.
 

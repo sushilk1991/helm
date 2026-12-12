@@ -534,7 +534,7 @@ public struct RoutinesCanvasView: View {
         case .manual:
             parts.append("Manual")
         case .schedule:
-            parts.append(routine.schedule.humanDisplayString)
+            parts.append(routine.scheduleLabel)
             if routine.isEnabled, let next = routine.nextRunAt {
                 parts.append("next \(next.formatted(dateFormat))")
             }

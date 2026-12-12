@@ -36,7 +36,7 @@ public actor HelmNodeClient {
         let ts = await TailscaleDiscovery.discover()
         let harnesses = Self.detectLocalHarnesses()
         let telemetry = Self.runnerTelemetry(activeDispatches: 0)
-        let caps = telemetry.embedding(into: ["native", "macos", "git", GoalPatchJob.action])
+        let caps = telemetry.embedding(into: ["native", "macos", "git", GoalPatchJob.action, GoalPatchJob.subscriptionCapability])
         let body: [String: Any] = [
             "code": pairingCode.trimmingCharacters(in: .whitespacesAndNewlines),
             "name": machineName,
@@ -215,7 +215,7 @@ public actor HelmNodeClient {
         req.setValue("Bearer \(config.authToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let telemetry = Self.runnerTelemetry(activeDispatches: activeTask.isEmpty ? 0 : 1)
-        let caps = telemetry.embedding(into: ["native", "macos", "git", GoalPatchJob.action])
+        let caps = telemetry.embedding(into: ["native", "macos", "git", GoalPatchJob.action, GoalPatchJob.subscriptionCapability])
         let body: [String: Any] = [
             "os": "macOS",
             "harnesses": Self.detectLocalHarnesses(),

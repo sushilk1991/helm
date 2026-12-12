@@ -43,6 +43,27 @@ struct M3WorkspaceUITests {
         return (store, db, cp, ws)
     }
 
+    @MainActor @Test("A busy project queues a chat action once without blocking the composer or invoking normal chat")
+    func queuedResearch() async throws {
+        let (store, db, cp, ws) = try makeInMemoryStore { _, _, _ in
+            Issue.record("Chat actions should not fan out to the crew")
+            return []
+        }
+        defer { try? FileManager.default.removeItem(at: ws) }
+        let project = try await cp.createProject(name: "Example", goal: "Research", workspaceRoot: ws)
+        let busy = try await cp.createRoutine(ProjectRoutine(projectID: project.id, title: "Busy", prompt: "Check CI"))
+        let claim = try #require(try await db.claimRoutine(id: busy.id, dueAt: nil, webhook: false, modes: [.chat]))
+        defer { withExtendedLifetime(claim) {} }
+        let prompt = "/daily Look for new public ASO examples"
+        let outcome = await store.sendChatMessageWithOutcome(content: prompt, to: .crew, projectID: project.id)
+        #expect(outcome.succeeded && !store.isSendingSelectedChat)
+        let queued = try #require(try await db.listRoutines(projectID: project.id).first { $0.chatAction == .daily })
+        #expect(queued.mode == .monitor && queued.webSearch == true && queued.nextRunAt! <= Date())
+        #expect(try await db.listRoutineRuns(routineID: queued.id).isEmpty)
+        let messages = try await cp.listChatMessages(projectID: project.id)
+        #expect(messages.filter { $0.content == prompt }.map(\.id) == [queued.id])
+    }
+
     // MARK: - R1: Chat-First Workspace (Crew & 1-on-1 Direct Channels)
 
     @Test("R1: HelmWorkspaceStore supports Shared Crew and 1-on-1 Direct chat channels with isolation and reply hook")

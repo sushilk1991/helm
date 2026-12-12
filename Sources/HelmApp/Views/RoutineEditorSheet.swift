@@ -488,10 +488,13 @@ public struct RoutineEditorSheet: View {
     private var machineSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             let remoteWriter = mode == .continuous
-            let choices = store.machines.filter { !remoteWriter || $0.supportsGoalPatches }
+            let automatic = remoteWriter && editBase?.chatAction == .build
+            let choices = store.machines.filter {
+                !remoteWriter || (editBase?.chatAction != .local && (automatic ? $0.supportsSubscriptionPatches : $0.supportsGoalPatches))
+            }
             sectionLabel(remoteWriter ? "Writer" : "Machine")
             Picker(remoteWriter ? "Writer" : "Machine", selection: $selectedMachineID) {
-                Text(remoteWriter ? "This Mac" : "Automatic").tag(Optional<UUID>.none)
+                Text(automatic ? "Auto · paired Macs" : remoteWriter ? "This Mac" : "Automatic").tag(Optional<UUID>.none)
                 if let id = selectedMachineID, !choices.contains(where: { $0.id == id }) {
                     Text("Unavailable machine").tag(Optional(id))
                 }
@@ -503,7 +506,8 @@ public struct RoutineEditorSheet: View {
             .labelsHidden()
             .fixedSize()
             if remoteWriter {
-                Text(selectedMachineID == nil ? "The writer and reviewer run on this Mac." :
+                Text(automatic && selectedMachineID == nil ? "Under memory pressure a paired Mac can write. This Mac verifies." :
+                     selectedMachineID == nil ? "The writer and reviewer run on this Mac." :
                     "The writer receives the committed files. This Mac tests and reviews the returned patch.")
                     .font(HelmType.meta(textScale)).foregroundStyle(HelmInk.secondary)
             }

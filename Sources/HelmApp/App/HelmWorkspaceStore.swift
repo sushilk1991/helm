@@ -1543,19 +1543,23 @@ public final class HelmWorkspaceStore {
             }
         }
 
-        if let machineOverrideID {
-            controlPlane.nextMachineOverrideByMessageID[optimistic.id] = machineOverrideID
-        }
-
         do {
-            _ = try await controlPlane.sendChatMessage(
-                projectID: targetProjectID,
-                channel: targetChannel,
-                content: trimmed,
-                referencedFiles: referencedFiles,
-                relatedTaskID: relatedTaskID,
-                messageID: optimistic.id
-            )
+            if targetChannel == .crew, ChatAction.parse(trimmed) != nil {
+                let goal = try await controlPlane.queueChatAction(projectID: targetProjectID,
+                    content: trimmed, messageID: optimistic.id, machineID: machineOverrideID)
+                // The SQLite claim owns the work. Keep the composer free for the next task.
+                Task {
+                    do { _ = try await controlPlane.runChatAction(id: goal.id) }
+                    catch { chatErrorByProject[targetProjectID] = error.localizedDescription }
+                    await refreshProjectDetails(projectID: targetProjectID, notifyExceptions: true)
+                    await refreshRoutineRuns(routineID: goal.id)
+                }
+            } else {
+                if let machineOverrideID { controlPlane.nextMachineOverrideByMessageID[optimistic.id] = machineOverrideID }
+                _ = try await controlPlane.sendChatMessage(
+                    projectID: targetProjectID, channel: targetChannel, content: trimmed,
+                    referencedFiles: referencedFiles, relatedTaskID: relatedTaskID, messageID: optimistic.id)
+            }
             pendingChatMessagesByProject[targetProjectID]?.removeAll { $0.id == optimistic.id }
             if pendingChatMessagesByProject[targetProjectID]?.isEmpty == true {
                 pendingChatMessagesByProject[targetProjectID] = nil

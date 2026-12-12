@@ -31,6 +31,10 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
     }
 
     public func complete(_ request: LLMRequest) async throws -> LLMResponse {
+        try await completeGoal(request, write: nil)
+    }
+
+    func completeGoal(_ request: LLMRequest, write: Bool?) async throws -> LLMResponse {
         let start = CFAbsoluteTimeGetCurrent()
         let systemPrompt = LLMToolPromptCodec.buildSystemPrompt(
             baseSystemPrompt: request.systemPrompt,
@@ -64,17 +68,18 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
             "--json",
             "--ephemeral",
             "--skip-git-repo-check",
-            "-s", "read-only",
+            "-s", write == true ? "workspace-write" : "read-only",
         ])
-        if documentOnly {
-            args += ["--ignore-user-config", "--disable", "shell_tool", "--disable", "unified_exec",
-                     "--disable", "multi_agent", "-c", "web_search='disabled'"]
+        if documentOnly || write != nil {
+            args += ["--ignore-user-config", "--disable", "multi_agent"]
+            if !webSearch { args += ["-c", "web_search='disabled'"] }
         }
+        if documentOnly { args += ["--disable", "shell_tool", "--disable", "unified_exec"] }
         if let model = request.model, !model.isEmpty {
             args.append(contentsOf: ["-m", model])
         }
 
-        var processEnv = ProcessRunner.sanitizedEnvironment()
+        var processEnv = write == nil ? ProcessRunner.sanitizedEnvironment() : GoalSubscriptions.environment
         processEnv["PATH"] = CLIAuthService.augmentedPATH(from: processEnv["PATH"])
         if processEnv["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
            let helmDir = processEnv["HELM_CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -104,6 +109,11 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
         }
 
         guard output.exitCode == 0 else {
+            if write != nil {
+                do { _ = try Self.parseCodexJSONL(output.stdout, hasTools: false) }
+                catch let error where GoalSubscriptions.unavailable(error) { throw error }
+                catch {}
+            }
             throw LLMProviderError.processFailed(exitCode: output.exitCode, stderr: output.stderr)
         }
 

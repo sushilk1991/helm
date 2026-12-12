@@ -80,6 +80,7 @@ public struct ProjectCanvasView: View {
                             showTaskDetailDrawer = true
                         }
                         .id(Conversation(projectID: project.id, channel: store.selectedChatChannel))
+                        if store.selectedChatChannel == .crew { chatGoalProgress }
                         chatFeedArea(project: project)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -1169,7 +1170,9 @@ public struct ProjectCanvasView: View {
         let conversation = Conversation(projectID: project.id, channel: channel)
         let suggestions: [String] = [
             "Inspect \(folderName) and summarize how it's structured.",
-            "Run the test suite in \(folderName) and fix any failures.",
+            channel == .crew && !store.isConnectedAsRemoteNode
+                ? "/do Fix the failing tests in \(folderName) and verify the change."
+                : "Run the test suite in \(folderName) and fix any failures.",
             "Review open priorities in \(folderName) and start working through them."
         ]
 
@@ -1230,6 +1233,60 @@ public struct ProjectCanvasView: View {
 
     // MARK: - Centered Chat Composer
 
+    @ViewBuilder private var chatGoalProgress: some View {
+        let pending = store.selectedProjectRoutines.filter {
+            $0.chatAction != nil && $0.isEnabled && ($0.lastRunStatus == "running" ||
+                $0.lastRunStatus == "advanced" || $0.lastRunAt == nil)
+        }
+        if let first = pending.first(where: { $0.lastRunStatus == "running" }) ?? pending.first {
+            Button { store.showProjectCanvas(.routines) } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checklist")
+                    Text("\(pending.count) active").fontWeight(.semibold)
+                    Text(first.title).lineLimit(1).foregroundStyle(HelmInk.secondary)
+                    Spacer()
+                    Text("Automations")
+                    Image(systemName: "chevron.right")
+                }
+                .font(HelmType.meta(textScale)).foregroundStyle(HelmAccent.primary)
+                .padding(.horizontal, 22).padding(.vertical, 9)
+                .background(HelmSurface.well)
+            }.buttonStyle(.plain)
+        }
+    }
+
+    private func chatActionMenu(_ text: Binding<String>, project: Project) -> some View {
+        let current = ChatAction.parse(text.wrappedValue)
+        func choose(_ action: ChatAction?) {
+            let original = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = original.dropFirst(current?.rawValue.count ?? 0).trimmingCharacters(in: .whitespacesAndNewlines)
+            text.wrappedValue = (action.map { $0.rawValue + " " } ?? "") + body
+            isComposerFocused = true
+        }
+        return Menu {
+            Button("Chat") { choose(nil) }
+            Divider()
+            Button("Build & review · Auto or pinned Mac") { choose(.build) }
+            Button("Build & review · This Mac only") { choose(.local) }
+            Button("Research once") { choose(.research) }
+            Button("Research daily") { choose(.daily) }
+            Divider()
+            Button("Manual checklist…") {
+                choose(nil)
+                showChecklist = true
+            }
+        } label: {
+            Label(current == nil ? "Chat & tasks" : current == .daily ? "Daily" : current == .research ? "Research" :
+                  current == .local ? "Local build" : "Build & review", systemImage: "checklist")
+                .font(HelmType.meta(textScale, weight: .semibold)).foregroundStyle(HelmAccent.primary)
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        .help("Choose a task for this message. Auto can send the committed tree to a paired Mac under memory pressure.")
+        .sheet(isPresented: $showChecklist) {
+            BuildChecklistSheet(store: store, project: project, draft: text) { text.wrappedValue = "" }
+        }
+    }
+
     private func chatComposerBar(project: Project) -> some View {
         let channel = store.selectedChatChannel
         let conversation = Conversation(projectID: project.id, channel: channel)
@@ -1246,6 +1303,7 @@ public struct ProjectCanvasView: View {
         }()
 
         let draftText = composerText.wrappedValue
+        let action = channel == .crew && !store.isConnectedAsRemoteNode ? ChatAction.parse(draftText) : nil
         let mentionToken: String? = {
             guard channel == .crew, let at = draftText.lastIndex(of: "@") else { return nil }
             let tail = draftText[draftText.index(after: at)...]
@@ -1301,16 +1359,14 @@ public struct ProjectCanvasView: View {
             }
 
             let canSend = !composerText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.isSendingSelectedChat
-            let online = store.onlineMachines
+            let online = store.onlineMachines.filter { action == nil || (action == .build && $0.supportsSubscriptionPatches) }
             let chosenID = store.selectedTargetMachineByProject[project.id] ?? nil
             let chosenMachine = chosenID.flatMap { id in online.first(where: { $0.id == id }) }
             let machinePillTitle: String = {
                 if let chosen = chosenMachine {
                     return HelmWorkspaceStore.compactMachineLabel(store.displayMachineName(chosen.name))
                 }
-                if online.count == 1, let only = online.first {
-                    return HelmWorkspaceStore.compactMachineLabel(store.displayMachineName(only.name))
-                }
+                if chosenID != nil { return "Offline" }
                 return "Auto"
             }()
 
@@ -1354,43 +1410,27 @@ public struct ProjectCanvasView: View {
                 // Integrated bottom control bar inside the composer card
                 HStack(spacing: 8) {
                     if channel == .crew && !store.isConnectedAsRemoteNode {
-                        Button { showChecklist = true } label: {
-                            Label("Build & review", systemImage: "checklist")
-                                .font(HelmType.meta(textScale, weight: .semibold))
-                                .foregroundStyle(HelmAccent.primary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Turn this draft into a local checklist with independent review")
-                        .sheet(isPresented: $showChecklist) {
-                            BuildChecklistSheet(store: store, project: project, draft: composerText) {
-                                composerDrafts[conversation] = nil
-                            }
-                        }
+                        chatActionMenu(composerText, project: project)
                     }
-                    if !online.isEmpty {
+                    if !online.isEmpty || (chosenID != nil && (action == nil || action == .build)) {
                         Menu {
-                            if online.count > 1 {
-                                Button {
-                                    store.selectedTargetMachineByProject[project.id] = nil
-                                } label: {
-                                    Label(
-                                        chosenID == nil ? "✓ Auto (Smart Compute)" : "Auto (Smart Compute)",
-                                        systemImage: "sparkles"
-                                    )
-                                }
-                                Divider()
+                            Button {
+                                store.selectedTargetMachineByProject[project.id] = nil
+                            } label: {
+                                Label(chosenID == nil ? "✓ Auto" : "Auto", systemImage: "sparkles")
                             }
+                            Divider()
                             ForEach(online) { machine in
                                 Button {
                                     store.selectedTargetMachineByProject[project.id] = machine.id
                                 } label: {
-                                    let isChosen = chosenID == machine.id || (online.count == 1 && chosenID == nil)
+                                    let isChosen = chosenID == machine.id
                                     Text("\(isChosen ? "✓ " : "")\(store.displayMachineName(machine.name)) · \(machine.compactLoadSummary)")
                                 }
                             }
                         } label: {
                             HStack(spacing: 5) {
-                                Image(systemName: chosenMachine == nil && online.count > 1 ? "sparkles" : "desktopcomputer")
+                                Image(systemName: chosenMachine == nil ? "sparkles" : "desktopcomputer")
                                     .font(.system(size: 11 * textScale, weight: .semibold))
                                 Text(machinePillTitle)
                                     .font(.system(size: 12 * textScale, weight: .medium))

@@ -33,7 +33,8 @@ struct GoalCheckoutTests {
         await #expect(throws: ControlPlaneError.self) {
             try await hub.apply(.init(base: hub.base, tree: "wrong", diff: diff, report: "passed"))
         }
-        try await git(["reset", "--hard", hub.base], in: hub.clone)
+        try await hub.restoreBase()
+        #expect(!FileManager.default.fileExists(atPath: hub.clone.appendingPathComponent("asset").path))
         _ = try await hub.apply(.init(base: hub.base, tree: tree, diff: diff, report: ""))
         #expect(try Data(contentsOf: hub.clone.appendingPathComponent("asset")) == binary)
         let candidate = try await hub.commit(message: "candidate")

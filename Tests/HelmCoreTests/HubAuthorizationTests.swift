@@ -383,6 +383,32 @@ struct HubAuthorizationTests {
         #expect(await f.log.calls.isEmpty)
     }
 
+    @Test("Automatic offload needs pressure and a fresh idle subscription writer. Withdrawal fences a late patch.")
+    func automaticPatch() async throws {
+        let f = try await makeFixture()
+        var peer = f.paired
+        let now = Date()
+        peer.lastSeenAt = now
+        peer.harnesses = ["codex"]
+        peer.capabilities = MachineTelemetry(freeMemoryGB: 8).embedding(into:
+            [GoalPatchJob.action, GoalPatchJob.subscriptionCapability])
+        try await f.db.upsertMachine(peer)
+        let pressure = PreflightVerdict.warn(reason: "Memory", availableBytes: 1 << 30)
+        #expect(try await f.db.idleGoalWriter(pressure: .proceed(availableBytes: 8 << 30, pressure: "normal")) == nil)
+        #expect(try await f.db.idleGoalWriter(pressure: pressure, now: now.addingTimeInterval(90)) == nil)
+        #expect(try await f.db.idleGoalWriter(pressure: pressure) == peer.id)
+        let job = DispatchOutboxItem(projectID: f.project.id, agentID: f.agent.id, machineID: peer.id,
+                                     action: GoalPatchJob.action, payloadJSON: "{}")
+        try await f.db.enqueueDispatch(job)
+        let claim = try #require(try await f.db.claimNextPendingDispatch(machineID: peer.id))
+        #expect(try await f.db.idleGoalWriter(pressure: pressure) == nil)
+        await #expect(throws: WriterUnavailable.self) {
+            try await f.db.goalPatchResult(job.id, automatic: true, now: claim.updatedAt.addingTimeInterval(61))
+        }
+        try await f.db.clearGoalPatches(projectID: f.project.id)
+        #expect(try await !f.db.returnGoalPatch(id: claim.dispatchID, machineID: peer.id, ok: true, payload: "{}"))
+    }
+
     private func enqueueDispatched(_ f: Fixture, machineID: UUID) async throws -> UUID {
         let item = DispatchOutboxItem(
             projectID: f.project.id,

@@ -71,11 +71,11 @@ public enum HelmCLIRunner {
 
         if group == "artifact" {
             guard !isScopedAgentCaller else { throw ControlPlaneError.invalidInput("Use the operator CLI for private artifacts.") }
-            return try await handleArtifact(args: tail, dbPath: dbPath)
+            return try await handleArtifact(args: tail, dbPath: dbPath, browser: browserServiceFactory?())
         }
         if group == "loop" {
             guard !isScopedAgentCaller else { throw ControlPlaneError.invalidInput("Goal loops require the operator CLI.") }
-            return try await handleLoop(args: tail, dbPath: dbPath)
+            return try await handleLoop(args: tail, dbPath: dbPath, browser: browserServiceFactory?())
         }
 
         switch group {
@@ -135,7 +135,7 @@ public enum HelmCLIRunner {
     }
 
     @MainActor
-    private static func handleArtifact(args: [String], dbPath: String) async throws -> CLIExecutionOutput {
+    private static func handleArtifact(args: [String], dbPath: String, browser: (any BrowserOCRService)?) async throws -> CLIExecutionOutput {
         guard let command = args.first else { throw ControlPlaneError.invalidInput("Choose list, show, publish or serve.") }
         let flags = try parseFlags(Array(args.dropFirst()))
         let db = try HelmDatabase(path: dbPath)
@@ -168,7 +168,7 @@ public enum HelmCLIRunner {
                 throw ControlPlaneError.invalidInput("Set HELM_ARTIFACT_ORIGIN to the Tailscale Serve HTTPS origin on this Mac.")
             }
             let login = try await artifactOwner(origin: origin)
-            let cp = try HelmControlPlane(databasePath: dbPath)
+            let cp = try HelmControlPlane(databasePath: dbPath, browserService: browser)
             for project in try await db.listProjects() {
                 for goal in try await db.listRoutines(projectID: project.id) {
                     if try await db.document(goal.id) == nil { try await db.publishGoal(goal) }
@@ -194,10 +194,10 @@ public enum HelmCLIRunner {
 
 
     @MainActor
-    private static func handleLoop(args: [String], dbPath: String) async throws -> CLIExecutionOutput {
+    private static func handleLoop(args: [String], dbPath: String, browser: (any BrowserOCRService)?) async throws -> CLIExecutionOutput {
         guard let sub = args.first else { throw ControlPlaneError.invalidInput("Choose add, writers, list, run, tick, history, pause or resume.") }
         let flags = try parseFlags(Array(args.dropFirst()))
-        let cp = try HelmControlPlane(databasePath: dbPath)
+        let cp = try HelmControlPlane(databasePath: dbPath, browserService: browser)
         func id(_ name: String) throws -> UUID {
             guard let value = UUID(uuidString: try requireFlag(name, in: flags)) else {
                 throw ControlPlaneError.invalidInput("Invalid --\(name) UUID.")
@@ -618,6 +618,20 @@ public enum HelmCLIRunner {
                 )
             }
 
+            if channel == .crew, ChatAction.parse(content) != nil {
+                let machine = flags.values["machine"].flatMap(UUID.init(uuidString:))
+                if flags.values["machine"] != nil && (machine == nil || ChatAction.parse(content) != .build) {
+                    throw ControlPlaneError.invalidInput("Use --machine <writer-uuid> only with /do.")
+                }
+                let goal = try await cp.queueChatAction(projectID: projectID, content: content, machineID: machine)
+                if wait {
+                    guard let run = try await cp.runChatAction(id: goal.id) else {
+                        throw ControlPlaneError.invalidInput("Project busy. Task queued in Automations.")
+                    }
+                    return CLIExecutionOutput(exitCode: run.status == "blocked" ? 1 : 0, stdout: try encodeJSON(run), stderr: "")
+                }
+                return CLIExecutionOutput(exitCode: 0, stdout: try encodeJSON(goal), stderr: "")
+            }
             if wait {
                 let sent: ChatMessage
                 do {
@@ -839,6 +853,8 @@ public enum HelmCLIRunner {
           helmctl agent add --project <uuid> --name <str> --role <role> --goal <str> [--backend mock|claude|codex|agy|pi|http|foundation] [--personality <p>] [--system-prompt <str>] [--capabilities <csv>] [--db <path>]
           helmctl agent list --project <uuid> [--db <path>]
           helmctl agent update --id <uuid> [--name <str>] [--goal <str>] [--system-prompt <str>] [--personality <p>] [--backend <b>] [--apply-template] [--db <path>]
+          helmctl chat send --project <uuid> --channel crew --content "/do <task>" [--machine <writer-uuid>] [--wait]
+          helmctl chat send --project <uuid> --channel crew --content "/local|/research|/daily <goal>" [--wait]
           helmctl chat send --project <uuid> --channel crew|direct:<agent_uuid> --content <str> [--wait] [--db <path>]
           helmctl chat list --project <uuid> [--channel crew|direct:<agent_uuid>] [--limit <N>] [--db <path>]
           helmctl work-feed list --project <uuid> [--agent <uuid>] [--limit <N>] [--db <path>]

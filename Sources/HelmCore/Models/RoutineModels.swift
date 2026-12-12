@@ -117,6 +117,10 @@ public struct ProjectRoutine: Identifiable, Codable, Sendable, Equatable, Hashab
     public var githubRepo: String?
     public var deliveryCheck: DeliveryCheck?
     public var webSearch: Bool?
+    public internal(set) var chatAction: ChatAction?
+    public var scheduleLabel: String {
+        chatAction == .research ? "Once" : schedule.humanDisplayString
+    }
     public var isBot: Bool
     public var isEnabled: Bool
     public var lastRunAt: Date?

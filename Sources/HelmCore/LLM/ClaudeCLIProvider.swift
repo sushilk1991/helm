@@ -26,6 +26,10 @@ public struct ClaudeCLIProvider: LLMProvider, Sendable {
     }
 
     public func complete(_ request: LLMRequest) async throws -> LLMResponse {
+        try await completeGoal(request, step: nil)
+    }
+
+    func completeGoal(_ request: LLMRequest, step: GoalSubscriptions.Step?) async throws -> LLMResponse {
         let start = CFAbsoluteTimeGetCurrent()
         let systemPrompt = LLMToolPromptCodec.buildSystemPrompt(
             baseSystemPrompt: request.systemPrompt,
@@ -46,19 +50,31 @@ public struct ClaudeCLIProvider: LLMProvider, Sendable {
             execURL = URL(fileURLWithPath: effectivePath)
         }
 
+        let tools: String
+        switch step {
+        case .write: tools = "Read,Glob,Grep,Edit,Write"
+        case .review, .plan: tools = "Read,Glob,Grep"
+        case .research: tools = "WebSearch,WebFetch"
+        case nil: tools = ""
+        }
+        if let step {
+            args += ["--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "",
+                     "--permission-mode", step == .write ? "acceptEdits" : "dontAsk"]
+            if step == .research { args += ["--allowedTools", tools] }
+        }
         // CRITICAL: Never pass --bare (which disables Keychain/OAuth auth).
         args.append(contentsOf: [
             "-p", request.userPrompt,
             "--output-format", "json",
             "--no-session-persistence",
-            "--tools", "",
+            "--tools", tools,
             "--system-prompt", systemPrompt,
         ])
-        if let model = request.model, !model.isEmpty {
+        if step == nil, let model = request.model, !model.isEmpty {
             args.append(contentsOf: ["--model", model])
         }
 
-        var processEnv = ProcessRunner.sanitizedEnvironment()
+        var processEnv = step == nil ? ProcessRunner.sanitizedEnvironment() : GoalSubscriptions.environment
         processEnv["PATH"] = CLIAuthService.augmentedPATH(from: processEnv["PATH"])
         if processEnv["CLAUDE_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
            let helmDir = processEnv["HELM_CLAUDE_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -83,6 +99,10 @@ public struct ClaudeCLIProvider: LLMProvider, Sendable {
         }
 
         guard output.exitCode == 0 else {
+            if step != nil, let json = try? JSONSerialization.jsonObject(with: output.stdoutData) as? [String: Any],
+               json["is_error"] as? Bool == true, let detail = json["result"] as? String {
+                throw LLMProviderError.processFailed(exitCode: output.exitCode, stderr: detail)
+            }
             throw LLMProviderError.processFailed(exitCode: output.exitCode, stderr: output.stderr)
         }
 

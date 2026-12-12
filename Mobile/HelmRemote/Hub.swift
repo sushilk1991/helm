@@ -10,6 +10,7 @@ enum HubError: String, Error {
     case response = "Unexpected response. Check that Tailscale Serve points to your Helm hub."
     case changed = "The decision or its tasks changed. Review the latest details before continuing."
     case uncertain = "Couldn’t confirm the result. Refresh and check the decision before trying again."
+    case refused = "Helm on your Mac didn’t accept that. Refresh to see the goal’s latest state."
 }
 
 private final class NoRedirects: NSObject, URLSessionTaskDelegate {
@@ -100,6 +101,23 @@ actor Hub {
         guard receipt.ok else { throw HubError.uncertain }
     }
 
+    func goals() async throws -> GoalBoard {
+        guard let pairing else { throw HubError.unauthorized }
+        return try await request(pairing.origin, "client/goals", token: pairing.token)
+    }
+
+    // Goal actions are idempotent on the hub, so one retry after a dropped connection is safe.
+    func control(_ goal: UUID, _ action: GoalAction) async throws -> Goal {
+        guard let pairing else { throw HubError.unauthorized }
+        let path = "client/goals/\(goal.uuidString)/\(action.rawValue)"
+        do {
+            return try await request(pairing.origin, path, token: pairing.token, body: Data("{}".utf8))
+        } catch is URLError {
+            try await Task.sleep(for: .seconds(1))
+            return try await request(pairing.origin, path, token: pairing.token, body: Data("{}".utf8))
+        }
+    }
+
     private func request<Value: Decodable>(_ base: String, _ path: String, token: String? = nil,
                                            body: Data? = nil) async throws -> Value {
         guard let url = URL(string: "\(base)/api/v1/\(path)") else { throw HubError.origin }
@@ -115,6 +133,7 @@ actor Hub {
         switch http.statusCode {
         case 200: break
         case 401, 403: throw token == nil ? HubError.code : HubError.unauthorized
+        case 409: throw HubError.refused
         default: throw HubError.response
         }
         let decoder = JSONDecoder()

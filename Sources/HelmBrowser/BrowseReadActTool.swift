@@ -18,7 +18,7 @@ public struct BrowserActionReport: Codable, Sendable, Equatable {
         self.evalResult = evalResult
     }
 
-    public func toCLIOutput() -> BrowserObservationCLIOutput {
+    public func toCLIOutput(steps: [BrowserStepOutcome]? = nil) -> BrowserObservationCLIOutput {
         BrowserObservationCLIOutput(
             url: observation.url,
             title: observation.title,
@@ -28,7 +28,9 @@ public struct BrowserActionReport: Codable, Sendable, Equatable {
             domElements: observation.domElements,
             trustTag: .untrustedData,
             latencyMs: observation.latencyMs,
-            passkeyRejected: passkeyRejected
+            passkeyRejected: passkeyRejected,
+            evalResult: evalResult ?? steps?.last(where: { $0.evalResult != nil })?.evalResult,
+            steps: steps
         )
     }
 }
@@ -45,6 +47,10 @@ public struct BrowserObservationCLIOutput: Codable, Sendable, Equatable {
     public let trustTag: TrustLevel
     public let latencyMs: Double
     public let passkeyRejected: Bool
+    /// Result of the last `eval` step, if any.
+    public let evalResult: String?
+    /// One entry per executed step, in order (absent for decoders of older output).
+    public let steps: [BrowserStepOutcome]?
 
     public init(
         url: String,
@@ -55,7 +61,9 @@ public struct BrowserObservationCLIOutput: Codable, Sendable, Equatable {
         domElements: [DOMInteractiveElement],
         trustTag: TrustLevel = .untrustedData,
         latencyMs: Double,
-        passkeyRejected: Bool
+        passkeyRejected: Bool,
+        evalResult: String? = nil,
+        steps: [BrowserStepOutcome]? = nil
     ) {
         self.url = url
         self.title = title
@@ -66,6 +74,8 @@ public struct BrowserObservationCLIOutput: Codable, Sendable, Equatable {
         self.trustTag = .untrustedData
         self.latencyMs = latencyMs
         self.passkeyRejected = passkeyRejected
+        self.evalResult = evalResult
+        self.steps = steps
     }
 
     public init(from decoder: Decoder) throws {
@@ -80,6 +90,8 @@ public struct BrowserObservationCLIOutput: Codable, Sendable, Equatable {
         self.trustTag = .untrustedData
         self.latencyMs = try container.decode(Double.self, forKey: .latencyMs)
         self.passkeyRejected = try container.decodeIfPresent(Bool.self, forKey: .passkeyRejected) ?? false
+        self.evalResult = try container.decodeIfPresent(String.self, forKey: .evalResult)
+        self.steps = try container.decodeIfPresent([BrowserStepOutcome].self, forKey: .steps)
     }
 }
 
@@ -154,6 +166,28 @@ public actor BrowseReadActTool: BrowserOCRService {
         screenshotOutURL: URL? = nil,
         timeoutSeconds: TimeInterval = 60.0
     ) async throws -> BrowserActionReport {
+        let result = try await performStep(
+            .action(action),
+            sessionID: sessionID,
+            observe: true,
+            screenshotOutURL: screenshotOutURL,
+            timeoutSeconds: timeoutSeconds
+        )
+        guard let report = result.report else {
+            throw HelmBrowserError.cdpProtocolError("No browser observation produced.")
+        }
+        return report
+    }
+
+    /// Runs one step. With `observe == false` it skips the screenshot + OCR snapshot (the costly part)
+    /// and returns only the eval result, so multi-step runs observe just the final page.
+    public func performStep(
+        _ step: BrowserStep,
+        sessionID: UUID,
+        observe: Bool,
+        screenshotOutURL: URL? = nil,
+        timeoutSeconds: TimeInterval = 60.0
+    ) async throws -> BrowserStepResult {
         guard timeoutSeconds > 0, timeoutSeconds.isFinite else {
             throw HelmBrowserError.invalidArgument("timeoutSeconds must be a positive finite number.")
         }
@@ -164,63 +198,84 @@ public actor BrowseReadActTool: BrowserOCRService {
         let startClock = ContinuousClock.now
         let ocrService = self.ocrService
 
-        let report: BrowserActionReport
+        let result: BrowserStepResult
         do {
-            report = try await withDeadline(seconds: timeoutSeconds, onTimeout: {
+            result = try await withDeadline(seconds: timeoutSeconds, onTimeout: {
                 await entry.cdp.terminate()
             }) {
                 var evalResult: String? = nil
 
-                switch action {
-                case .navigate(let url):
-                    try await entry.cdp.navigate(url: url)
-
-                case .clickCSS(let x, let y):
-                    try await entry.cdp.clickCSS(x: x, y: y)
-
-                case .clickOCRText(let query):
-                    let currentLines: [OCRLine]
+                // The cached observation is only valid when the previous step was observed;
+                // unobserved steps clear it, so OCR is recomputed against the live page.
+                let currentOCRLines: @Sendable () async throws -> [OCRLine] = {
                     if let cached = entry.lastObservation {
-                        currentLines = cached.ocrLines
-                    } else {
-                        let preSnap = try await entry.cdp.captureSnapshotState()
-                        currentLines = try await ocrService.recognizeText(
-                            pngData: preSnap.pngData,
-                            viewportSize: preSnap.viewportSize
-                        )
+                        return cached.ocrLines
                     }
-                    guard let matched = VisionOCRService.matchOCRLine(query: query, in: currentLines) else {
-                        throw HelmBrowserError.ocrTargetNotFound(
-                            query: query,
-                            availableTexts: currentLines.map(\.text)
-                        )
+                    let preSnap = try await entry.cdp.captureSnapshotState()
+                    return try await ocrService.recognizeText(
+                        pngData: preSnap.pngData,
+                        viewportSize: preSnap.viewportSize
+                    )
+                }
+                let clickOCR: @Sendable (String) async throws -> Void = { query in
+                    let lines = try await currentOCRLines()
+                    guard let matched = VisionOCRService.matchOCRLine(query: query, in: lines) else {
+                        throw HelmBrowserError.ocrTargetNotFound(query: query, availableTexts: lines.map(\.text))
                     }
                     let targetPoint = CoordinateMapper.centerPoint(
                         of: matched.cssRect,
                         clampedTo: HeadlessChromeCDP.defaultViewportSize
                     )
                     try await entry.cdp.clickCSS(x: targetPoint.x, y: targetPoint.y)
+                }
 
-                case .typeText(let selectorOrOCR, let text, let submit):
-                    let currentLines: [OCRLine]
-                    if let cached = entry.lastObservation {
-                        currentLines = cached.ocrLines
-                    } else {
-                        let preSnap = try await entry.cdp.captureSnapshotState()
-                        currentLines = try await ocrService.recognizeText(
-                            pngData: preSnap.pngData,
-                            viewportSize: preSnap.viewportSize
+                switch step {
+                case .action(.navigate(let url)):
+                    try await entry.cdp.navigate(url: url)
+
+                case .action(.clickCSS(let x, let y)):
+                    try await entry.cdp.clickCSS(x: x, y: y)
+
+                case .action(.clickOCRText(let query)):
+                    try await clickOCR(query)
+
+                case .action(.typeText(let selectorOrOCR, let text, let submit)):
+                    // DOM resolution first; OCR (a full snapshot) only if the DOM has no match.
+                    do {
+                        try await entry.cdp.typeText(
+                            selectorOrOCR: selectorOrOCR,
+                            text: text,
+                            submit: submit,
+                            ocrLines: entry.lastObservation?.ocrLines ?? []
+                        )
+                    } catch HelmBrowserError.ocrTargetNotFound where entry.lastObservation == nil {
+                        try await entry.cdp.typeText(
+                            selectorOrOCR: selectorOrOCR,
+                            text: text,
+                            submit: submit,
+                            ocrLines: try await currentOCRLines()
                         )
                     }
-                    try await entry.cdp.typeText(
-                        selectorOrOCR: selectorOrOCR,
-                        text: text,
-                        submit: submit,
-                        ocrLines: currentLines
-                    )
 
-                case .evaluateJS(let script):
+                case .action(.evaluateJS(let script)):
                     evalResult = try await entry.cdp.evaluateJS(script: script)
+
+                case .clickSelector(let selector):
+                    guard try await entry.cdp.clickElement(selector, byText: false) else {
+                        throw HelmBrowserError.targetNotFound("No element matches selector '\(selector)'.")
+                    }
+
+                case .clickText(let text):
+                    if try await entry.cdp.clickElement(text, byText: true) == false {
+                        try await clickOCR(text)
+                    }
+
+                case .waitFor(let text, let selector, let waitSeconds):
+                    try await entry.cdp.waitFor(text: text, selector: selector, timeoutSeconds: waitSeconds)
+                }
+
+                guard observe else {
+                    return BrowserStepResult(evalResult: evalResult, report: nil)
                 }
 
                 let snapshot = try await entry.cdp.captureSnapshotState()
@@ -249,11 +304,11 @@ public actor BrowseReadActTool: BrowserOCRService {
                     trustTag: .untrustedData,
                     latencyMs: max(0.0, latencyMs)
                 )
-                return BrowserActionReport(
+                return BrowserStepResult(evalResult: evalResult, report: BrowserActionReport(
                     observation: observation,
                     passkeyRejected: snapshot.passkeyRejected,
                     evalResult: evalResult
-                )
+                ))
             }
         } catch {
             if error is CancellationError {
@@ -273,12 +328,12 @@ public actor BrowseReadActTool: BrowserOCRService {
         }
 
         if var updated = sessions[sessionID] {
-            updated.lastObservation = report.observation
-            updated.lastPasskeyRejected = report.passkeyRejected
+            updated.lastObservation = result.report?.observation
+            updated.lastPasskeyRejected = result.report?.passkeyRejected ?? false
             sessions[sessionID] = updated
         }
 
-        return report
+        return result
     }
 
     public func closeSession(_ sessionID: UUID) async {

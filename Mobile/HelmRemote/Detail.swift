@@ -3,6 +3,7 @@ import SwiftUI
 enum Destination: Hashable {
     case job(UUID, UUID)
     case decision(UUID, UUID)
+    case goal(UUID, UUID)
 }
 
 struct JobStatus: View {
@@ -74,6 +75,12 @@ struct Detail: View {
                         decisionDetails(decision, parent, fleet)
                     } else {
                         ContentUnavailableView("No longer pending", systemImage: "checkmark.circle")
+                    }
+                case let .goal(project, id):
+                    if let goal = store.goals?.goals(project).first(where: { $0.id == id }) {
+                        GoalDetail(project: fleet.projects.first { $0.id == project }?.name ?? "Goal", goal: goal)
+                    } else {
+                        ContentUnavailableView("Goal unavailable", systemImage: "target")
                     }
                 }
             }

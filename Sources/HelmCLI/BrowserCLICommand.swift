@@ -59,44 +59,41 @@ enum BrowserCLICommand {
                 .appendingPathComponent("helm_browser_shot_\(UUID().uuidString).png")
         }
 
-        var actions: [BrowserAction] = [.navigate(url: options.url)]
-        for pair in options.types {
-            actions.append(.typeText(selectorOrOCR: pair.target, text: pair.value, submit: false))
-        }
-        if let clickCSS = options.clickCSS {
-            actions.append(.clickCSS(x: clickCSS.x, y: clickCSS.y))
-        }
-        if let clickOCR = options.clickOCR {
-            actions.append(.clickOCRText(query: clickOCR))
-        }
-        if let evalJS = options.evalJS {
-            actions.append(.evaluateJS(script: evalJS))
-        }
+        let steps: [BrowserStep] = [.action(.navigate(url: options.url))] + options.steps
 
         let tool = BrowseReadActTool()
         let timeoutSeconds = options.timeoutSeconds
-        let actionSequence = actions
 
         do {
             let cliOutput: BrowserObservationCLIOutput = try await withThrowingTaskGroup(of: BrowserObservationCLIOutput.self) { group in
                 group.addTask {
                     let sessionID = try await tool.openSession(projectID: UUID())
                     do {
-                        var lastReport: BrowserActionReport?
-                        for (index, action) in actionSequence.enumerated() {
-                            let isFinal = (index == actionSequence.count - 1)
-                            lastReport = try await tool.performDetailed(
-                                action,
-                                sessionID: sessionID,
-                                screenshotOutURL: isFinal ? screenshotURL : nil,
-                                timeoutSeconds: timeoutSeconds
-                            )
+                        var outcomes: [BrowserStepOutcome] = []
+                        var finalReport: BrowserActionReport?
+                        for (index, step) in steps.enumerated() {
+                            let isFinal = (index == steps.count - 1)
+                            let result: BrowserStepResult
+                            do {
+                                // Only the final step pays for screenshot + OCR.
+                                result = try await tool.performStep(
+                                    step,
+                                    sessionID: sessionID,
+                                    observe: isFinal,
+                                    screenshotOutURL: isFinal ? screenshotURL : nil,
+                                    timeoutSeconds: timeoutSeconds
+                                )
+                            } catch {
+                                throw StepFailure(index: index + 1, total: steps.count, summary: step.summary, underlying: error)
+                            }
+                            outcomes.append(BrowserStepOutcome(step: step.summary, evalResult: result.evalResult))
+                            finalReport = result.report
                         }
                         await tool.closeSession(sessionID)
-                        guard let finalReport = lastReport else {
+                        guard let finalReport else {
                             throw HelmBrowserError.cdpProtocolError("No browser observation produced.")
                         }
-                        return finalReport.toCLIOutput()
+                        return finalReport.toCLIOutput(steps: outcomes)
                     } catch {
                         await tool.closeSession(sessionID)
                         throw error
@@ -134,24 +131,40 @@ enum BrowserCLICommand {
 
     private struct ParsedActOptions: Sendable {
         let url: String
-        let clickOCR: String?
-        let clickCSS: (x: Double, y: Double)?
-        let types: [(target: String, value: String)]
-        let evalJS: String?
+        /// Steps after the initial navigation, in command-line order.
+        let steps: [BrowserStep]
         let screenshotOut: String?
         let timeoutSeconds: TimeInterval
     }
 
+    private struct StepFailure: LocalizedError {
+        let index: Int
+        let total: Int
+        let summary: String
+        let underlying: Error
+
+        var errorDescription: String? {
+            "Step \(index)/\(total) (\(summary)) failed: \(underlying.localizedDescription)"
+        }
+    }
+
     private static let usageText = """
-    helmctl browser act --url <url> [--click-ocr <text>] [--click-css <x,y>] [--type <target>=<val>]... [--eval-js <script>] [--screenshot-out <path>] [--timeout <sec>]
+    helmctl browser act --url <url> [action...] [--screenshot-out <path>] [--timeout <sec>]
+      Actions run in command-line order after loading --url; each flag is repeatable:
+        --type <target>=<value>   fill a field (CSS selector, id, name, label or placeholder)
+        --click-css <x,y>         click viewport CSS coordinates
+        --click-ocr <text>        click on-screen text found by OCR
+        --eval-js <script>        evaluate JavaScript; result is reported as evalResult
+        --step <json>             {"action":"click","selector":"#go"} | {"action":"click","text":"Next"}
+                                  {"action":"type","selector":"#email","text":"a@b.co","submit":false}
+                                  {"action":"wait","text":"Thanks","timeout":10} | {"action":"wait","selector":"#done"}
+                                  {"action":"eval","script":"document.title"} | {"action":"navigate","url":"..."}
+      Only the final page is screenshotted and OCR'd. --timeout (default 60) bounds the whole run.
     """
 
     private static func parseActOptions(_ args: [String]) throws -> ParsedActOptions {
         var url: String?
-        var clickOCR: String?
-        var clickCSS: (x: Double, y: Double)?
-        var types: [(target: String, value: String)] = []
-        var evalJS: String?
+        var steps: [BrowserStep] = []
         var screenshotOut: String?
         var timeoutSeconds: TimeInterval = 60.0
 
@@ -186,7 +199,10 @@ enum BrowserCLICommand {
                 }
                 url = trimmed
             case "click-ocr":
-                clickOCR = value
+                guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw HelmBrowserError.invalidArgument("--click-ocr cannot be empty.")
+                }
+                steps.append(.action(.clickOCRText(query: value)))
             case "click-css":
                 let parts = value.split(separator: ",", maxSplits: 2, omittingEmptySubsequences: false)
                 guard parts.count == 2,
@@ -196,7 +212,7 @@ enum BrowserCLICommand {
                 else {
                     throw HelmBrowserError.invalidArgument("Invalid --click-css '\(value)'. Expected '<x>,<y>'.")
                 }
-                clickCSS = (x, y)
+                steps.append(.action(.clickCSS(x: x, y: y)))
             case "type":
                 guard let eqIdx = value.firstIndex(of: "=") else {
                     throw HelmBrowserError.invalidArgument("Invalid --type '\(value)'. Expected '<target>=<value>'.")
@@ -206,9 +222,11 @@ enum BrowserCLICommand {
                 guard !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw HelmBrowserError.invalidArgument("--type target cannot be empty in '\(value)'.")
                 }
-                types.append((target: target, value: text))
+                steps.append(.action(.typeText(selectorOrOCR: target, text: text, submit: false)))
             case "eval-js":
-                evalJS = value
+                steps.append(.action(.evaluateJS(script: value)))
+            case "step":
+                steps.append(try BrowserStep.parse(json: value))
             case "screenshot-out":
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else {
@@ -228,16 +246,10 @@ enum BrowserCLICommand {
         guard let resolvedURL = url else {
             throw HelmBrowserError.invalidArgument("Missing required flag '--url'.")
         }
-        if clickOCR != nil && clickCSS != nil {
-            throw HelmBrowserError.invalidArgument("--click-ocr and --click-css cannot be combined in one command.")
-        }
 
         return ParsedActOptions(
             url: resolvedURL,
-            clickOCR: clickOCR,
-            clickCSS: clickCSS,
-            types: types,
-            evalJS: evalJS,
+            steps: steps,
             screenshotOut: screenshotOut,
             timeoutSeconds: timeoutSeconds
         )

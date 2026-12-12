@@ -64,6 +64,7 @@ enum RoutineModeCopy {
         case .chat: return "Prompt"
         case .monitor: return "Monitor"
         case .improve: return "Improve"
+        case .continuous: return "Continuous"
         }
     }
 
@@ -73,6 +74,8 @@ enum RoutineModeCopy {
             return "Send a prompt to Team Chat. Choose agents or let the coordinator route it."
         case .monitor:
             return "Codex inspects this checkout read-only and reports changes on each scheduled run."
+        case .continuous:
+            return "Each run tests one change on a separate local branch. Continues on schedule until done or blocked."
         case .improve:
             return "Codex plans one change in a clean checkout, tests it and requests a separate review. The schedule pauses after each run."
         }
@@ -142,7 +145,7 @@ public struct RoutineEditorSheet: View {
     }
 
     private var availableScheduleModes: [ScheduleMode] {
-        isGoal ? ScheduleMode.allCases.filter { $0 != .webhook } : ScheduleMode.allCases
+        ScheduleMode.allCases.filter { (!isGoal || $0 != .webhook) && (mode != .continuous || $0 != .manual) }
     }
 
     private var trimmedRepo: String {
@@ -178,12 +181,13 @@ public struct RoutineEditorSheet: View {
     /// Explains why Save is unavailable, beyond the obvious empty title or goal.
     private var blockingReason: String? {
         if isLockedOnRemote {
-            return "Monitor and Improve goals run only on the hub Mac. Open Helm there to create or change this one."
+            return "Goals run only on the hub Mac. Open Helm there to create or change this one."
         }
         guard isGoal else { return nil }
         if codexAgents.isEmpty {
             return "Add a Codex agent with Automatic machine selection first."
         }
+        if mode == .continuous && deliveryCheck == nil { return "Choose a test suite for continuous work." }
         if !isRepoValid {
             return "Enter the GitHub repository as owner/repo, for example apple/swift."
         }
@@ -217,7 +221,7 @@ public struct RoutineEditorSheet: View {
                             Toggle("Allow live web search for public research", isOn: $webSearch)
                                 .help("Only use public search terms. Queries leave this Mac.")
                         }
-                        if mode == .improve {
+                        if mode == .improve || mode == .continuous {
                             deliverySection
                         }
                         if !isGoal {
@@ -237,7 +241,9 @@ public struct RoutineEditorSheet: View {
         .background(HelmSurface.canvas)
         .onAppear(perform: applySeed)
         .onChange(of: mode) { _, newMode in
-            if newMode != .chat && scheduleMode == .webhook {
+            if newMode == .continuous && (scheduleMode == .manual || scheduleMode == .webhook) {
+                scheduleMode = .daily
+            } else if newMode != .chat && scheduleMode == .webhook {
                 scheduleMode = .manual
             }
         }
@@ -292,7 +298,7 @@ public struct RoutineEditorSheet: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 320)
+            .frame(maxWidth: 430)
             Text(RoutineModeCopy.explanation(mode))
                 .font(HelmType.meta(textScale))
                 .foregroundStyle(HelmInk.secondary)
@@ -455,14 +461,14 @@ public struct RoutineEditorSheet: View {
         VStack(alignment: .leading, spacing: 6) {
             sectionLabel("After each change")
             Picker("After each change", selection: $deliveryCheck) {
-                Text("Read-only review and Git check").tag(DeliveryCheck?.none)
+                Text(mode == .continuous ? "Choose a test suite" : "Read-only review and Git check").tag(DeliveryCheck?.none)
                 ForEach(DeliveryCheck.allCases, id: \.self) { suite in
                     Text("Also run \(suite.rawValue)").tag(Optional(suite))
                 }
             }
             .labelsHidden()
             .fixedSize()
-            Text(deliveryCheck == nil
+            Text(mode == .continuous ? "Runs trusted tests on this Mac. Changes stay on a separate branch." : deliveryCheck == nil
                  ? "Works in this project’s folder. Use a clean Git checkout. Nothing is merged automatically."
                  : "Only for trusted repositories. Tests run on this Mac with your account’s permissions.")
                 .font(HelmType.meta(textScale))
@@ -587,7 +593,7 @@ public struct RoutineEditorSheet: View {
             : agents.map(\.id).filter { selectedAgentIDs.contains($0) }
         let machineID = isGoal ? nil : selectedMachineID
         let repo = isGoal && !trimmedRepo.isEmpty ? trimmedRepo : nil
-        let check = mode == .improve ? deliveryCheck : nil
+        let check = mode == .improve || mode == .continuous ? deliveryCheck : nil
         let schedule = resolvedSchedule
         let trigger = resolvedTriggerKind
         let routineMode = mode

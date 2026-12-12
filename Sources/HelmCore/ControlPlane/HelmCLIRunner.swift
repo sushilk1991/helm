@@ -69,6 +69,10 @@ public enum HelmCLIRunner {
             }
         }
 
+        if group == "artifact" {
+            guard !isScopedAgentCaller else { throw ControlPlaneError.invalidInput("Use the operator CLI for private artifacts.") }
+            return try await handleArtifact(args: tail, dbPath: dbPath)
+        }
         if group == "loop" {
             guard !isScopedAgentCaller else { throw ControlPlaneError.invalidInput("Goal loops require the operator CLI.") }
             return try await handleLoop(args: tail, dbPath: dbPath)
@@ -103,20 +107,85 @@ public enum HelmCLIRunner {
             return try await handleWorkFeed(args: tail, dbPath: dbPath)
         case "tasks":
             return try await handleTasks(args: tail, dbPath: dbPath)
-        case "sandbox":
-            let payload = """
-            {"status":"not_implemented","milestone":"M2","module":"HelmIsolation"}
-            """
-            return CLIExecutionOutput(exitCode: 69, stdout: payload, stderr: "sandbox exec is scheduled for Milestone M2.\n")
-        case "browser":
-            let payload = """
-            {"status":"not_implemented","milestone":"M3","module":"HelmBrowser"}
-            """
-            return CLIExecutionOutput(exitCode: 69, stdout: payload, stderr: "browser act is scheduled for Milestone M3.\n")
+        case "sandbox", "browser":
+            // The executable routes these commands to their linked modules before entering HelmCore.
+            return CLIExecutionOutput(exitCode: 69, stdout: "{\"status\":\"not_implemented\"}",
+                                      stderr: "Run this command through the helmctl executable.\n")
         default:
             return CLIExecutionOutput(exitCode: 2, stdout: "", stderr: encodeErrorJSON("Unknown command '\(group)'."))
         }
     }
+
+    private static func artifactOwner(origin: String) async throws -> String {
+        // A service can pin the owner's login at installation. The GUI Tailscale binary
+        // is not guaranteed to run as a CLI from a background LaunchAgent.
+        if let owner = ProcessInfo.processInfo.environment["HELM_ARTIFACT_OWNER"], !owner.isEmpty {
+            return owner
+        }
+        guard let cli = TailscaleDiscovery.resolveCLIPath() else {
+            throw ControlPlaneError.invalidInput("Install Tailscale or configure HELM_ARTIFACT_OWNER.")
+        }
+        let out = try await ProcessRunner.run(executableURL: URL(fileURLWithPath: cli), arguments: ["status", "--json"], timeoutSeconds: 10)
+        guard let info = try JSONSerialization.jsonObject(with: Data(out.stdout.utf8)) as? [String: Any],
+              let node = info["Self"] as? [String: Any], let owner = node["UserID"] as? NSNumber,
+              let dns = node["DNSName"] as? String, URL(string: origin)?.host == dns.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              let users = info["User"] as? [String: [String: Any]], let login = users[owner.stringValue]?["LoginName"] as? String,
+              !login.isEmpty else { throw ControlPlaneError.invalidInput("No matching Tailscale owner or hostname.") }
+        return login
+    }
+
+    @MainActor
+    private static func handleArtifact(args: [String], dbPath: String) async throws -> CLIExecutionOutput {
+        guard let command = args.first else { throw ControlPlaneError.invalidInput("Choose list, show, publish or serve.") }
+        let flags = try parseFlags(Array(args.dropFirst()))
+        let db = try HelmDatabase(path: dbPath)
+        func output<T: Encodable>(_ value: T) throws -> CLIExecutionOutput {
+            CLIExecutionOutput(exitCode: 0, stdout: try encodeJSON(value), stderr: "")
+        }
+        let id = flags.values["id"].flatMap(UUID.init(uuidString:))
+        if flags.values["id"] != nil && id == nil { throw ControlPlaneError.invalidInput("Invalid document ID.") }
+        switch command {
+        case "list": return try output(try await db.documentLibrary())
+        case "show":
+            let version = flags.values["version"].flatMap(Int.init)
+            guard flags.values["version"] == nil || version != nil, let id,
+                  let doc = try await db.document(id, version: version) else {
+                throw ControlPlaneError.invalidInput("Unknown artifact or revision.")
+            }
+            return try output(doc)
+        case "publish":
+            let source = URL(fileURLWithPath: try requireFlag("file", in: flags))
+            let data = try Data(contentsOf: source)
+            let draft = source.pathExtension.lowercased() == "md"
+                ? HelmArtifact.Draft.markdown(String(decoding: data, as: UTF8.self))
+                : try HelmJSON.makeDecoder().decode(HelmArtifact.Draft.self, from: data)
+            let doc = try await db.publishDocument(draft, id: id ?? UUID())
+            return try output(["id": doc.id, "version": String(doc.version), "url": (HelmArtifact.origin ?? "") + "/a/" + doc.id])
+        case "serve":
+            guard let origin = HelmArtifact.origin, let port = UInt16(flags.values["port"] ?? "17428") else {
+                throw ControlPlaneError.invalidInput("Set HELM_ARTIFACT_ORIGIN to the Tailscale Serve HTTPS origin on this Mac.")
+            }
+            let login = try await artifactOwner(origin: origin)
+            let cp = try HelmControlPlane(databasePath: dbPath)
+            for project in try await db.listProjects() {
+                for goal in try await db.listRoutines(projectID: project.id) {
+                    if try await db.document(goal.id) == nil { try await db.publishGoal(goal) }
+                }
+            }
+            let server = cp.hubServer
+            await server.setDelegate(cp.makeHubDelegate())
+            try await server.startArtifactProxy(login: login, port: port)
+            try await Task.sleep(for: .seconds(1))
+            if await server.isRunning { try await server.resumeQuestions() }
+            while await server.isRunning {
+                try await Task.sleep(for: .seconds(5))
+                withExtendedLifetime(cp) {}
+            }
+            throw ControlPlaneError.invalidInput("The local artifact proxy stopped. Check port availability.")
+        default: throw ControlPlaneError.invalidInput("Unknown artifact command.")
+        }
+    }
+
 
     @MainActor
     private static func handleLoop(args: [String], dbPath: String) async throws -> CLIExecutionOutput {
@@ -135,7 +204,7 @@ public enum HelmCLIRunner {
         switch sub {
         case "add":
             guard let mode = RoutineMode(rawValue: try requireFlag("mode", in: flags)), mode != .chat else {
-                throw ControlPlaneError.invalidInput("Choose monitor or improve.")
+                throw ControlPlaneError.invalidInput("Choose monitor, improve or continuous.")
             }
             var schedule = RoutineScheduleKind.manual
             if let raw = flags.values["hours"] {
@@ -154,8 +223,8 @@ public enum HelmCLIRunner {
             }
             if let name = flags.values["suite"] {
                 let suites: [String: DeliveryCheck] = ["swift": .swift, "python": .python, "npm": .npm]
-                guard mode == .improve, let suite = suites[name] else {
-                    throw ControlPlaneError.invalidInput("Select swift, python or npm for an improve loop.")
+                guard mode == .improve || mode == .continuous, let suite = suites[name] else {
+                    throw ControlPlaneError.invalidInput("Select swift, python or npm for an improve or continuous loop.")
                 }
                 loop.deliveryCheck = suite
             }
@@ -170,8 +239,11 @@ public enum HelmCLIRunner {
             guard flags.values.isEmpty, flags.booleans.isSubset(of: ["monitors-only"]) else {
                 throw ControlPlaneError.invalidInput("Use loop tick with optional --monitors-only.")
             }
-            let runs = try await cp.runDueRoutines(modes: flags.booleans.contains("monitors-only") ? [.monitor] : [.monitor, .improve])
+            let runs = try await cp.runDueRoutines(modes: flags.booleans.contains("monitors-only") ? [.monitor] : [.monitor, .improve, .continuous])
             return try output(runs, failed: runs.contains { $0.status == "failed" })
+        case "candidate":
+            let destination = URL(fileURLWithPath: try requireFlag("out", in: flags))
+            return try output(try await cp.prepareCandidate(id: id("id"), commit: requireFlag("commit", in: flags), destination: destination))
         case "run", "history", "pause", "resume":
             guard var loop = try await cp.database.fetchRoutine(id: try id("id")), loop.mode != .chat else {
                 throw ControlPlaneError.invalidInput("Unknown goal loop.")
@@ -741,7 +813,9 @@ public enum HelmCLIRunner {
     private static func usageText() -> String {
         """
         Usage:
-          helmctl loop add --project <uuid> --agent <uuid> --title <str> --goal <str> --mode monitor|improve [--hours <N>] [--github owner/repo] [--web-search] [--suite swift|python|npm] [--db <path>]
+          helmctl loop add --project <uuid> --agent <uuid> --title <str> --goal <str> --mode monitor|improve|continuous [--hours <N>] [--github owner/repo] [--web-search] [--suite swift|python|npm] [--db <path>]
+          helmctl loop candidate --id <uuid> --commit <full-sha> --out <source.zip>
+          helmctl artifact serve | list | show --id <uuid> | publish --file <markdown-or-json> [--id <uuid>]
           helmctl loop list | tick [--monitors-only] | run|pause|resume|history --id <uuid> [--db <path>]
           helmctl project create --name <str> --goal <str> --workspace <dir> [--trust-policy sandboxed|standardWorkspace|trustedFullAccess] [--db <path>]
           helmctl project list [--db <path>]

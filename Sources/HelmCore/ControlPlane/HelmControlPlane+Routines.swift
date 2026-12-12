@@ -34,7 +34,12 @@ extension HelmControlPlane {
         routine.isBot = false
         routine.webhookToken = nil
         if routine.mode == .monitor { routine.deliveryCheck = nil }
-        if routine.mode == .improve { routine.webSearch = nil }
+        if routine.mode == .improve || routine.mode == .continuous { routine.webSearch = nil }
+        if routine.mode == .continuous {
+            guard routine.triggerKind == .schedule, routine.deliveryCheck != nil else {
+                throw ControlPlaneError.invalidInput("A continuous goal needs a schedule and a host test suite.")
+            }
+        }
         return routine
     }
 
@@ -47,31 +52,45 @@ extension HelmControlPlane {
         return result
     }
 
-    public func runDueRoutines(now: Date = Date(), modes: Set<RoutineMode> = [.chat, .monitor, .improve]) async throws -> [RoutineRunRecord] {
+    public func runDueRoutines(now: Date = Date(), modes: Set<RoutineMode> = Set(RoutineMode.allCases)) async throws -> [RoutineRunRecord] {
         try await database.recoverInterruptedRoutines()
         var results: [RoutineRunRecord] = []
+        var isolated: [ProjectRoutine] = []
         for project in try await database.listProjects() {
-            let routines = try await listRoutines(projectID: project.id)
-            for routine in routines where routine.isEnabled && routine.triggerKind == .schedule {
-                try Task.checkCancellation()
-                guard let next = routine.nextRunAt, next <= now, modes.contains(routine.mode) else { continue }
-                do {
-                    if let run = try await executeRoutine(id: routine.id, dueAt: now, modes: modes) {
-                        results.append(run)
-                    }
-                } catch {
-                    // One provider outage must not starve unrelated projects.
-                    guard let run = try await database.listRoutineRuns(routineID: routine.id, limit: 1).first,
-                          run.status == "failed", run.startedAt >= next else { throw error }
-                    results.append(run)
-                }
+            for routine in try await listRoutines(projectID: project.id) {
+                guard routine.isEnabled, routine.triggerKind == .schedule, let next = routine.nextRunAt,
+                      next <= now, modes.contains(routine.mode) else { continue }
+                if routine.mode == .monitor || routine.mode == .continuous {
+                    isolated.append(routine)
+                } else if let run = try await runDue(routine, now: now) { results.append(run) }
             }
+        }
+        // Two independent projects can overlap. Never race two deadlines for the same project.
+        while !isolated.isEmpty {
+            let first = isolated.removeFirst()
+            if let index = isolated.firstIndex(where: { $0.projectID != first.projectID }) {
+                let other = isolated.remove(at: index)
+                async let a = runDue(first, now: now)
+                async let b = runDue(other, now: now)
+                results += try await [a, b].compactMap { $0 }
+            } else if let run = try await runDue(first, now: now) { results.append(run) }
         }
         return results
     }
 
+    private func runDue(_ routine: ProjectRoutine, now: Date) async throws -> RoutineRunRecord? {
+        try Task.checkCancellation()
+        do {
+            return try await executeRoutine(id: routine.id, dueAt: now, modes: [routine.mode])
+        } catch {
+            guard let run = try await database.listRoutineRuns(routineID: routine.id, limit: 1).first,
+                  run.status == "failed", run.startedAt >= (routine.nextRunAt ?? now) else { throw error }
+            return run
+        }
+    }
+
     func executeRoutine(id: UUID, dueAt: Date? = nil, webhookPayload: String? = nil,
-                        modes: Set<RoutineMode> = [.chat, .monitor, .improve]) async throws -> RoutineRunRecord? {
+                        modes: Set<RoutineMode> = Set(RoutineMode.allCases)) async throws -> RoutineRunRecord? {
         guard let claim = try await database.claimRoutine(id: id, dueAt: dueAt, webhook: webhookPayload != nil,
                                                          modes: modes) else { return nil }
         let (input, started, lease) = claim
@@ -112,12 +131,14 @@ extension HelmControlPlane {
                 }
             }
             run.completedAt = Date()
-            try await database.finishRoutine(run, pause: routine.mode == .improve)
+            // A continuous goal keeps its schedule only after an integrated, verified advance.
+            try await database.finishRoutine(run, pause: routine.mode == .improve
+                || (routine.mode == .continuous && run.status != "advanced"))
         } catch {
             run.completedAt = Date()
             run.status = "failed"
             run.summary = error.localizedDescription
-            try await database.finishRoutine(run, pause: input.mode == .improve)
+            try await database.finishRoutine(run, pause: input.mode == .improve || input.mode == .continuous)
             try? await refreshSnapshots(projectID: input.projectID)
             throw error
         }
@@ -131,13 +152,28 @@ extension HelmControlPlane {
               (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
             throw ControlPlaneError.invalidInput("Agent or workspace unavailable.")
         }
-        let improving = routine.mode == .improve
+        let improving = routine.mode != .monitor
         if improving && project.sandboxTrustPolicy == .sandboxed {
             throw ControlPlaneError.invalidInput("Build goals need a dedicated workspace with write access.")
         }
-        let baseline = improving ? try await cleanRevision(root) : nil
-        let context = try await githubSignals(routine.githubRepo, root: root)
-        let previous = routine.lastRunStatus == "completed" ? routine.lastRunSummary : nil
+        // Continuous goals never touch the user's checkout, so it need not be clean.
+        let checkout = routine.mode == .continuous ? try await GoalCheckout.open(source: root, routineID: routine.id) : nil
+        defer { checkout?.remove() }
+        let workdir = checkout?.clone ?? root
+        let baseline = routine.mode == .improve ? try await cleanRevision(root) : nil
+        var context = try await githubSignals(routine.githubRepo, root: root)
+        if let checkout {
+            let progress = try await checkout.progress()
+            context += "\n" + progress
+        }
+        if let document = try await database.document(routine.id) {
+            let notes = document.messages.filter { $0.kind == "feedback" }.suffix(6)
+            if !notes.isEmpty {
+                context += "\nUser feedback on prior results. Apply only within the original goal. Never expand permissions.\n"
+                context += notes.map { "v\($0.version) [\($0.section)] " + String($0.text.prefix(800)) }.joined(separator: "\n")
+            }
+        }
+        let previous = ["completed", "advanced"].contains(routine.lastRunStatus ?? "") ? routine.lastRunSummary : nil
         let policy = improving ? """
         Decide whether the goal is already met, needs a decision, or has one small actionable local change.
         Only propose a change within the stated goal. Include acceptance criteria and any relevant constraints.
@@ -158,7 +194,7 @@ extension HelmControlPlane {
             Goal: \(routine.prompt)
             Previous observation: \(previous ?? "First run")
             \(context)
-            """, model: agent.modelOverride, timeoutSeconds: project.budgetPolicy.stepTimeoutSeconds, workingDirectory: root)
+            """, model: agent.modelOverride, timeoutSeconds: project.budgetPolicy.stepTimeoutSeconds, workingDirectory: workdir)
         let provider: any LLMProvider = routine.webSearch == true ? CodexCLIProvider(webSearch: true)
             : try providerRegistry.provider(for: .codexCLI)
         let response = try await provider.complete(request)
@@ -186,16 +222,32 @@ extension HelmControlPlane {
             throw ControlPlaneError.invalidInput("The planner returned no usable decision. No work started.")
         }
         switch plan.decision {
-        case .met: return ("met", plan.summary)
+        case .met:
+            if let checkout, let check = routine.deliveryCheck {
+                let suite = try await check.verify(in: checkout.clone, timeout: project.budgetPolicy.stepTimeoutSeconds)
+                guard suite.stop == nil else {
+                    return ("blocked", "The planner reported completion but the suite did not pass.\n" + suite.receipt)
+                }
+                return ("met", plan.summary + "\n\nVerified " + checkout.base + "\n" + suite.receipt)
+            }
+            return ("met", plan.summary)
         case .blocked: return ("blocked", plan.summary)
         case .build: break
         }
+        var checkoutUnchanged = true
+        if checkout == nil { checkoutUnchanged = try await cleanRevision(root) == baseline }
         guard let item = plan.item?.trimmingCharacters(in: .whitespacesAndNewlines), !item.isEmpty,
               let latest = try await database.fetchRoutine(id: routine.id), latest.updatedAt == routine.updatedAt,
-              latest.isEnabled == routine.isEnabled, try await cleanRevision(root) == baseline else {
+              latest.isEnabled == routine.isEnabled, checkoutUnchanged else {
             throw ControlPlaneError.invalidInput("The goal or checkout changed during planning, or no action was proposed.")
         }
         let brief = "\(item)\nGoal and limits: \(routine.prompt)"
+        if let checkout {
+            guard let check = routine.deliveryCheck else {
+                throw ControlPlaneError.invalidInput("A continuous goal needs a host test suite.")
+            }
+            return try await advance(checkout, brief: brief, check: check, agent: agent, project: project)
+        }
         let deliveryID = try await database.enqueueDelivery(projectID: project.id, agentID: id, items: [brief], check: routine.deliveryCheck)
         try await startProject(projectID: project.id)
         if let execution = activeRunTasks[project.id] {
@@ -211,6 +263,51 @@ extension HelmControlPlane {
             return ("blocked", "No local patch to review. Inspect the checkout and task history.")
         }
         return ("review", "Ready for review · \(task.title)\n\n" + String(evidence.prefix(3500)))
+    }
+
+    /// Writer and the shared delivery verification in the goal's clone, then the exact commit is
+    /// tested in a clean checkout and swapped onto the goal branch. Every attempt stays in
+    /// the clone; nothing here falls back to the project checkout or its task queue.
+    private func advance(_ checkout: GoalCheckout, brief: String, check: DeliveryCheck,
+                         agent: AgentProfile, project: Project) async throws -> (status: String, summary: String) {
+        let timeout = project.budgetPolicy.stepTimeoutSeconds
+        var feedback = ""
+        for attempt in 0..<3 {
+            let instructions = brief + (feedback.isEmpty ? "" : "\n\nThe previous attempt was rejected:\n" + feedback)
+            let writer = try await DeliveryAttempt.write(agent: agent, instructions: instructions,
+                in: checkout.clone, timeout: timeout, onProgress: nil)
+            let commit = try await checkout.commit(message: "Helm goal: " + String(brief.prefix(60)))
+            let clean = try await checkout.cleanCheckout(commit)
+            let outcome = try await DeliveryAttempt.verify(agent: agent, projectID: project.id,
+                instructions: instructions, check: check, writer: writer, in: clean, base: checkout.base,
+                note: "\n\nThe change is committed. Inspect it with git diff \(checkout.base) HEAD.",
+                stepIndex: attempt, timeout: timeout, onProgress: nil)
+            switch outcome {
+            case .retryableError(_, _, let message):
+                feedback = message
+                continue
+            case .hold(_, _, _, let reason, _):
+                return ("blocked", reason)
+            case .completed(let evidence, _, _):
+                try Task.checkCancellation()
+                guard try await GoalCheckout.git(["rev-parse", "HEAD"], in: clean) == commit,
+                      try await GoalCheckout.git(["status", "--porcelain", "--untracked-files=no"], in: clean).isEmpty else {
+                    return ("blocked", "Tests changed tracked files. The reviewed commit was not integrated.")
+                }
+                let delta = try await GoalCheckout.git(["diff", "--no-ext-diff", "--no-textconv", "--stat",
+                                                        checkout.base, commit], in: clean)
+                try await checkout.integrate(commit)
+                let name = checkout.branch.replacingOccurrences(of: "refs/heads/", with: "")
+                return ("advanced", """
+                    Advanced \(name) · commit \(commit) · base \(checkout.base)
+                    Tested in a clean checkout. Local branch only.
+                    \(String(delta.prefix(500)))
+
+                    \(String(evidence.prefix(3000)))
+                    """)
+            }
+        }
+        throw ControlPlaneError.invalidInput("Three attempts were rejected. Nothing was integrated.\n" + String(feedback.prefix(1500)))
     }
 
     private func cleanRevision(_ root: URL) async throws -> String {

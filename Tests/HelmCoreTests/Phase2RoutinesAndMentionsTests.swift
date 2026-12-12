@@ -236,11 +236,12 @@ struct Phase2RoutinesAndMentionsTests {
         try await db.insertProject(project)
         var goal = ProjectRoutine(projectID: project.id, title: "Watch", prompt: "CI", nextRunAt: .distantPast)
         goal.mode = .monitor
+        goal.lastRunStatus = "completed"
         try await db.insertRoutine(goal)
         do {
             let claim = try await db.claimRoutine(id: goal.id, dueAt: Date(), webhook: false, modes: [.monitor])
             defer { withExtendedLifetime(claim) {} }
-            #expect(claim != nil)
+            #expect(claim?.0.lastRunStatus == "completed")
             try await other.recoverInterruptedRoutines()
             #expect(try await other.hasRunningRoutine(projectID: project.id))
             let duplicate = try await other.claimRoutine(id: goal.id, dueAt: nil, webhook: false, modes: [.monitor])
@@ -250,5 +251,20 @@ struct Phase2RoutinesAndMentionsTests {
         let saved = try #require(try await other.fetchRoutine(id: goal.id))
         #expect(!saved.isEnabled && saved.nextRunAt == nil)
         #expect(saved.lastRunStatus == "interrupted")
+    }
+
+    @Test("A section comment stays on its revision and a stale tab cannot overwrite a newer brief")
+    func artifactRevisions() async throws {
+        let db = try HelmDatabase(path: ":memory:")
+        let id = UUID()
+        let draft = HelmArtifact.Draft.markdown("# Build\n## Evidence\nTwo checks passed")
+        let first = try await db.publishDocument(draft, id: id)
+        let note = HelmArtifact.Message(section: "evidence", kind: "feedback", text: "Show the names", version: first.version)
+        _ = try await db.appendMessage(note, to: id)
+        let second = try await db.publishDocument(.markdown("# Build\n## Evidence\nUnit and integration passed"), id: id)
+        #expect(second.version == 2)
+        await #expect(throws: ControlPlaneError.self) { try await db.appendMessage(note, to: id) }
+        #expect(try await db.document(id)?.messages.map(\.version) == [1])
+        #expect(try await db.document(id, version: 1)?.sections.first?.body == "Two checks passed")
     }
 }

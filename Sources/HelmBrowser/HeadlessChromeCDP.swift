@@ -388,6 +388,7 @@ public actor HeadlessChromeCDP {
     private let continuationStore = CDPContinuationStore()
     private var loadGeneration: Int = 0
     private var frameStartedGeneration: Int = 0
+    private var frameStoppedGeneration: Int = 0
     private var isClosed = false
 
     public init(sessionID: UUID = UUID(), chromePath: String? = nil, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
@@ -452,7 +453,9 @@ public actor HeadlessChromeCDP {
             "--mute-audio",
             "--password-store=basic",
             "--use-mock-keychain",
-            "--disable-features=WebAuthentication,WebAuthnRemoteDesktopSupport",
+            // Chrome honours only the last --disable-features switch, so every feature lives in this one.
+            // MacAppCodeSignClone stops each headless launch from leaving a cloned Chrome bundle behind.
+            "--disable-features=WebAuthentication,WebAuthnRemoteDesktopSupport,MacAppCodeSignClone",
             "--window-size=1280,800",
             "about:blank",
         ]
@@ -565,6 +568,121 @@ public actor HeadlessChromeCDP {
         try await waitForPostActionSettle(preURL: preURL, preLoadGen: preLoadGen, preFrameGen: preFrameGen)
     }
 
+    /// Clicks the element matching a CSS selector or `@eN` ref (`byText == false`), or the visible
+    /// interactive element whose text/value/aria-label matches `target` (`byText == true`).
+    /// Returns `false` when nothing matches so callers can fall back (e.g. to OCR); throws for
+    /// invalid selectors and disabled elements.
+    public func clickElement(_ target: String, byText: Bool) async throws -> Bool {
+        guard !isClosed else { throw HelmBrowserError.sessionNotFound(sessionID) }
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw HelmBrowserError.invalidArgument("click target cannot be empty.")
+        }
+        let resolveJS = """
+        ((target, byText) => {
+          const interactive = 'a[href],button,input,select,textarea,summary,label,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[onclick],[tabindex]:not([tabindex="-1"])';
+          const visible = (n) => {
+            const r = n.getBoundingClientRect();
+            const st = getComputedStyle(n);
+            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+          };
+          const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+          let el = null;
+          if (byText) {
+            const want = norm(target);
+            const label = (n) => norm(n.innerText || n.value || n.getAttribute('aria-label') || n.getAttribute('title') || '');
+            const nodes = Array.from(document.querySelectorAll(interactive)).filter(visible);
+            el = nodes.find((n) => label(n) === want) || nodes.find((n) => label(n).includes(want)) || null;
+          } else if (/^@e\\d+$/.test(target)) {
+            // Same ordering as the snapshot's domElements refs.
+            const refSel = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"],[onclick],[tabindex]:not([tabindex="-1"])';
+            const all = Array.from(document.querySelectorAll(refSel)).filter(visible);
+            el = all[parseInt(target.slice(2), 10) - 1] || null;
+          } else {
+            try { el = document.querySelector(target); }
+            catch (e) { return { error: 'Invalid CSS selector ' + JSON.stringify(target) + ': ' + e.message }; }
+          }
+          if (!el) return { found: false };
+          if (el.disabled) return { error: 'Element ' + JSON.stringify(target) + ' is disabled.' };
+          el.scrollIntoView({ block: 'center', inline: 'center' });
+          const r = el.getBoundingClientRect();
+          const x = r.left + r.width / 2;
+          const y = r.top + r.height / 2;
+          const hit = document.elementFromPoint(x, y);
+          window.__helmClickTarget = el;
+          return { found: true, x, y, reachable: Boolean(hit && (hit === el || el.contains(hit) || hit.contains(el))) };
+        })(\(try encodeStringLiteral(trimmed)), \(byText));
+        """
+        let resolved = try await evaluateRawJS(resolveJS)
+        if let message = resolved["error"]?.stringValue {
+            throw HelmBrowserError.invalidArgument(message)
+        }
+        guard resolved["found"]?.boolValue == true else { return false }
+
+        let preURL = try await currentDocumentURL()
+        let preLoadGen = loadGeneration
+        let preFrameGen = frameStartedGeneration
+        if resolved["reachable"]?.boolValue == true,
+           let x = resolved["x"]?.doubleValue, let y = resolved["y"]?.doubleValue,
+           x >= 0, x <= Self.defaultViewportSize.width, y >= 0, y <= Self.defaultViewportSize.height {
+            try await dispatchClick(x: x, y: y)
+        } else {
+            // Covered or off-viewport (sticky header, zero-size wrapper): a DOM click still fires
+            // the element's activation behaviour, which is what form flows need.
+            _ = try await evaluateRawJS("(() => { const el = window.__helmClickTarget; if (el) el.click(); return true; })()")
+        }
+        _ = try? await evaluateRawJS("delete window.__helmClickTarget")
+        try await waitForPostActionSettle(preURL: preURL, preLoadGen: preLoadGen, preFrameGen: preFrameGen)
+        return true
+    }
+
+    /// Polls until the page's visible text contains `text` (case-insensitive) and/or a visible element
+    /// matches `selector`. Evaluation errors mid-navigation count as "not yet".
+    public func waitFor(text: String?, selector: String?, timeoutSeconds: TimeInterval) async throws {
+        guard !isClosed else { throw HelmBrowserError.sessionNotFound(sessionID) }
+        guard text != nil || selector != nil else {
+            throw HelmBrowserError.invalidArgument("wait needs 'text' or 'selector'.")
+        }
+        let textLiteral = try text.map(encodeStringLiteral) ?? "null"
+        let selectorLiteral = try selector.map(encodeStringLiteral) ?? "null"
+        let probeJS = """
+        ((text, sel) => {
+          const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+          if (text !== null && !(document.body && norm(document.body.innerText).includes(norm(text)))) return false;
+          if (sel !== null) {
+            const el = document.querySelector(sel);
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+          }
+          return true;
+        })(\(textLiteral), \(selectorLiteral))
+        """
+        let deadline = ContinuousClock.now + .seconds(max(0.1, timeoutSeconds))
+        var lastError: Error?
+        while true {
+            do {
+                if try await evaluateRawJS(probeJS).boolValue == true {
+                    try await settlePaintAndMicrotasks()
+                    return
+                }
+                lastError = nil
+            } catch let error as HelmBrowserError {
+                if case .sessionNotFound = error { throw error }
+                lastError = error
+            }
+            guard ContinuousClock.now < deadline else { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        var what: [String] = []
+        if let text { what.append("text '\(text)'") }
+        if let selector { what.append("selector '\(selector)'") }
+        let suffix = lastError.map { " Last error: \($0.localizedDescription)" } ?? ""
+        throw HelmBrowserError.targetNotFound(
+            "Timed out after \(String(format: "%.1f", timeoutSeconds))s waiting for \(what.joined(separator: " and ")).\(suffix)"
+        )
+    }
+
     public func hitTestElement(x: Double, y: Double) async throws -> HitTestResult {
         let js = """
         ((x, y) => {
@@ -674,6 +792,7 @@ public actor HeadlessChromeCDP {
             ) || null;
           }
           if (!el) return { found: false };
+          window.__helmTypeTarget = el;
           el.scrollIntoView({ block: 'center', inline: 'center' });
           const rect = el.getBoundingClientRect();
           return {
@@ -711,6 +830,7 @@ public actor HeadlessChromeCDP {
                 }
               }
               if (!el) return { found: false };
+              window.__helmTypeTarget = el;
               el.scrollIntoView({ block: 'center', inline: 'center' });
               const rect = el.getBoundingClientRect();
               return { found: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, tagName: (el.tagName || '').toLowerCase() };
@@ -728,6 +848,31 @@ public actor HeadlessChromeCDP {
                 availableTexts: ocrLines.map(\.text)
             )
         }
+
+        if resolved["tagName"]?.stringValue == "select" {
+            // Clicking a <select> opens a popup that swallows typed input; pick the option directly.
+            let chosen = try await evaluateRawJS("""
+            ((want) => {
+              const el = window.__helmTypeTarget;
+              delete window.__helmTypeTarget;
+              if (!el) return false;
+              const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+              const opts = Array.from(el.options);
+              const opt = opts.find((o) => o.value === want) || opts.find((o) => norm(o.text) === norm(want));
+              if (!opt) return false;
+              el.value = opt.value;
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              return true;
+            })(\(try encodeStringLiteral(text)))
+            """)
+            guard chosen.boolValue == true else {
+                throw HelmBrowserError.targetNotFound("No option with value or label '\(text)' in <select> '\(trimmedTarget)'.")
+            }
+            try await settlePaintAndMicrotasks()
+            return
+        }
+        _ = try? await evaluateRawJS("delete window.__helmTypeTarget")
 
         let clampedX = max(0.0, min(Self.defaultViewportSize.width, clickX))
         let clampedY = max(0.0, min(Self.defaultViewportSize.height, clickY))
@@ -1044,6 +1189,8 @@ public actor HeadlessChromeCDP {
             case "Page.loadEventFired":
                 loadGeneration += 1
                 continuationStore.completeAllLoadWaiters()
+            case "Page.frameStoppedLoading":
+                frameStoppedGeneration += 1
             case "Page.javascriptDialogOpening":
                 Task { [weak self] in
                     _ = try? await self?.sendCDP("Page.handleJavaScriptDialog", params: ["accept": .bool(false)])
@@ -1079,12 +1226,17 @@ public actor HeadlessChromeCDP {
 
     private func waitForPostActionSettle(preURL: String, preLoadGen: Int, preFrameGen: Int) async throws {
         try await Task.sleep(for: .milliseconds(80))
-        let postURL = (try? await currentDocumentURL()) ?? preURL
-        let ready = (try? await evaluateReadyState()) ?? "complete"
-        if (frameStartedGeneration > preFrameGen || postURL != preURL || ready != "complete"),
-           loadGeneration == preLoadGen,
-           ready != "complete" {
-            try await waitForLoadGeneration(greaterThan: preLoadGen)
+        // A form submit keeps the old document "complete" until the response commits, so a started
+        // frame load must be awaited too; otherwise the next step races the navigation. Done when
+        // the load event fires, or every started frame load has stopped and the document is complete
+        // (204s, downloads, iframes). Bounded so a stuck load cannot hang the step.
+        let deadline = ContinuousClock.now + .seconds(15)
+        while loadGeneration == preLoadGen, ContinuousClock.now < deadline {
+            let ready = (try? await evaluateReadyState()) ?? "loading"
+            let navigationPending = frameStartedGeneration > preFrameGen
+                && frameStoppedGeneration < frameStartedGeneration
+            if ready == "complete" && !navigationPending { break }
+            try await Task.sleep(for: .milliseconds(50))
         }
         try await settlePaintAndMicrotasks()
     }

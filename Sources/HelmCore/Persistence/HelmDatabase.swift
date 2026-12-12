@@ -116,6 +116,9 @@ public actor HelmDatabase {
                     if lockedVersion < 8 {
                         try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV8SQL)
                     }
+                    if lockedVersion < 9 {
+                        try Self.execRaw(on: opened, sql: HelmDatabaseSchema.migrationV9SQL)
+                    }
                     try Self.execRaw(on: opened, sql: "PRAGMA user_version = \(HelmDatabaseSchema.currentVersion);")
                 }
                 try Self.execRaw(on: opened, sql: "COMMIT;")

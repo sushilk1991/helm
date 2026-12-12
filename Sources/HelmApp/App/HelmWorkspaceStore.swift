@@ -852,11 +852,14 @@ public final class HelmWorkspaceStore {
 
         // If this Mac is already paired to a live primary Hub on Tailscale (via ~/.helm-client.json
         // or ~/.helm-runner.json), automatically sync into the unified single view!
-        let syncedRemote = await autoConnectSavedRemoteHubIfReachable()
+        let usingPrivateService = HelmArtifact.origin != nil
+        let syncedRemote = usingPrivateService ? false : await autoConnectSavedRemoteHubIfReachable()
         if !syncedRemote {
             Task {
-                await controlPlane.startHub()
-                await self.scanTailscaleHubs()
+                if !usingPrivateService {
+                    await controlPlane.startHub()
+                    await self.scanTailscaleHubs()
+                }
             }
             await reloadAll()
             if selectedProjectID == nil {

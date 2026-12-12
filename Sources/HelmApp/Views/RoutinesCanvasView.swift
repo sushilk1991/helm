@@ -138,6 +138,14 @@ public struct RoutinesCanvasView: View {
 
     private static let examples: [RoutineExample] = [
         RoutineExample(
+            id: "brief", title: "Review brief", detail: "Artifact · run manually", icon: "doc.richtext",
+            makeSeed: {
+                RoutineEditorSeed(title: "What changed and why",
+                    prompt: "Review the latest committed changes. Lead with the decision and who it affects. Use short Markdown headings for evidence, a concrete example and open questions. Cite files or commit IDs. Separate observed behavior from assumptions. No boilerplate or footer.",
+                    schedule: .manual, mode: .monitor)
+            }
+        ),
+        RoutineExample(
             id: "research", title: "Competitor research", detail: "Monitor · Mondays 9 AM", icon: "text.magnifyingglass",
             makeSeed: {
                 RoutineEditorSeed(
@@ -176,7 +184,7 @@ public struct RoutinesCanvasView: View {
             Text("New from template")
                 .font(HelmType.label(textScale, weight: .semibold))
                 .foregroundStyle(HelmInk.secondary)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], alignment: .leading, spacing: 10) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 184), spacing: 10)], alignment: .leading, spacing: 10) {
                 ForEach(Self.examples) { example in
                     Button {
                         editorSeed = example.makeSeed()
@@ -322,6 +330,10 @@ public struct RoutinesCanvasView: View {
                 .disabled(isRunning || isLockedOnRemote)
                 .help(isLockedOnRemote ? "Edit this goal from Helm on the hub Mac" : "Edit")
 
+                if isGoal, routine.lastRunSummary != nil, !isLockedOnRemote,
+                   let origin = HelmArtifact.origin, let link = URL(string: origin + "/a/" + routine.id.uuidString.lowercased()) {
+                    Link("Open artifact", destination: link)
+                }
                 Button(isExpanded ? "Hide History" : "History") {
                     if isExpanded {
                         expandedRoutineIDs.remove(routine.id)
@@ -478,6 +490,8 @@ public struct RoutinesCanvasView: View {
             return RoutineStatus(label: "Running", symbol: "arrow.triangle.2.circlepath", color: HelmAccent.primary)
         case "completed":
             return RoutineStatus(label: "Completed", symbol: "checkmark.circle.fill", color: HelmSemantic.steady)
+        case "advanced":
+            return RoutineStatus(label: "Branch updated", symbol: "arrow.triangle.branch", color: HelmSemantic.steady)
         case "met":
             return RoutineStatus(label: "Goal met", symbol: "checkmark.seal.fill", color: HelmSemantic.steady)
         case "blocked":
@@ -531,7 +545,7 @@ public struct RoutinesCanvasView: View {
         parts.append(agents.isEmpty ? "coordinator" : agents.map(\.name).joined(separator: ", "))
         if let machineName { parts.append(machineName) }
         if let repo = routine.githubRepo, !repo.isEmpty { parts.append(repo) }
-        if routine.mode == .improve, let check = routine.deliveryCheck { parts.append("runs \(check.rawValue)") }
+        if routine.mode == .improve || routine.mode == .continuous, let check = routine.deliveryCheck { parts.append("runs \(check.rawValue)") }
         return parts.joined(separator: " · ")
     }
 

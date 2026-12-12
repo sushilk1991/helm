@@ -95,7 +95,7 @@ public enum RoutineTriggerKind: String, Codable, Sendable, Equatable, Hashable, 
 }
 
 public enum RoutineMode: String, Codable, CaseIterable, Sendable {
-    case chat, monitor, improve
+    case chat, monitor, improve, continuous
 }
 
 public struct ProjectRoutine: Identifiable, Codable, Sendable, Equatable, Hashable {

@@ -1,7 +1,21 @@
 import Foundation
 
 public enum HelmDatabaseSchema {
-    public static let currentVersion: Int32 = 8
+    public static let currentVersion: Int32 = 9
+
+    public static let migrationV9SQL = """
+    CREATE TABLE review_documents (
+        id TEXT NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL,
+        routine_id TEXT REFERENCES project_routines(id) ON DELETE CASCADE,
+        PRIMARY KEY(id, version)
+    );
+    CREATE TABLE review_messages (
+        id TEXT PRIMARY KEY, document_id TEXT NOT NULL, version INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        FOREIGN KEY(document_id, version) REFERENCES review_documents(id, version) ON DELETE CASCADE
+    );
+    CREATE INDEX review_thread ON review_messages(document_id, version);
+    """
 
     public static let migrationV8SQL = """
     ALTER TABLE project_routines ADD COLUMN mode TEXT NOT NULL DEFAULT 'chat';

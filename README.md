@@ -21,7 +21,7 @@ On the hub Mac, open **Automations**. Choose **Competitor research**, **Watch CI
 
 - **Monitor** reads the workspace and records changes in chat and History. Enter a GitHub owner/repository to include the latest five Actions runs and five open issues via authenticated `gh-axi`. A completed observation says nothing about whether CI passed. Live web search is optional and sends queries off the Mac. Use a public workspace for competitor research.
 - **Improve** requires a clean, trusted, dedicated Git checkout. The planner can report the goal met, identify a blocker or send one change through Build & review. A reported goal met is a planner judgment. A patch gets a separate reviewer. **Review changes** shows the current checkout relative to HEAD and lists untracked files. Every Improve run pauses its schedule. Inspect and integrate or discard the patch before resuming. No automatic publishing or release.
-- The Mac app checks schedules while open. For unattended monitors, run the following against the same database from a recurring job in the logged-in user session. Without `--monitors-only`, a tick can also start due Improve jobs. Manual Run works even while a schedule is paused. Interrupted runs pause for inspection. Each project can have one active automation per database.
+- The Mac app checks schedules while open. For unattended monitors, run the following against the same database from a recurring job in the logged-in user session. Without `--monitors-only`, a tick can also start due Improve and Continuous jobs. Manual Run works even while a schedule is paused. Interrupted runs pause for inspection. Each project can have one active automation per database.
 
 ```sh
 helmctl --db "$DB" loop add --mode monitor --project "$PROJECT" --agent "$AGENT" \
@@ -34,13 +34,56 @@ helmctl --db "$DB" loop history --id "$ID"
 
 Use `loop run`, `loop pause` or `loop resume` with the same ID. Omit `--hours` for manual runs. For Improve, use `--mode improve` and optionally `--suite swift|python|npm`. Python discovery starts in `tests/` when present. The CLI scheduler only checks existing schedules. It does not install a background service.
 
+## Continuous goals
+
+Choose **Continuous** in the Mac automation editor, select a schedule and a host suite, and specify a measurable end condition. The CLI equivalent is `loop add --mode continuous --hours 1 --suite python` with the same project, agent, title and goal flags as Monitor.
+
+- The first cycle starts at committed HEAD. A private clone excludes uncommitted work. Later cycles use the local `helm/goal-<lowercase UUID>` branch. Keep that branch out of interactive worktrees. Changes on other branches do not automatically enter the goal.
+- One cycle can make one change. Helm runs the selected suite and a separate read-only review against a fresh checkout of the candidate commit. Rejections go back to the writer for up to three attempts. Only a passing result can advance the goal branch, and a competing update stops integration.
+- On a later cycle the planner can report the goal met. The suite must then pass before the schedule stops. A blocker, crash or failed check pauses writing. Inspect History before resuming. Two independent projects can run concurrently on one hub. Host tests run as the user. Use trusted repositories only. A clone is file isolation, not a security boundary.
+- To prepare a local source candidate, use `helmctl --db "$DB" loop candidate --id "$ID" --commit "$SHA" --out source.zip`. Use the full reviewed commit from History. Helm verifies the tip, retests it, exports a source ZIP and reports its SHA-256. No checkout, push, signing or deployment is performed on the primary branch.
+
+## Private artifacts
+
+**Review brief** creates a report from a project. Goal reports automatically get a stable link and section discussions. A question asks Codex to answer from the document. Feedback stays on its original revision and the six latest comments inform the next linked run. Standalone documents have no scheduled worker.
+
+For a private service, use a new, unused HTTPS port on the hub’s Tailscale Serve configuration. The service expects a trusted local proxy providing the Tailscale user login. It rejects missing or different identities. Tagged clients without a user identity cannot open the reader. Keep the backend on loopback and restrict local access to trusted users.
+
+```sh
+export HELM_ARTIFACT_ORIGIN=https://your-mac.your-tailnet.ts.net:8448
+helmctl --db "$DB" artifact serve --port 17428
+# In another terminal
+tailscale serve --bg --https=8448 http://127.0.0.1:17428
+```
+
+Use the same origin and DB in the Mac app. This mode skips automatic fleet discovery at startup. For background services set `HELM_ARTIFACT_OWNER` to the owner’s exact Tailscale login if the desktop CLI is unavailable. For iOS use the same origin plus a phone pairing code. Paired phones can inspect goals, open artifacts and schedule an existing Monitor for the next tick, pause or resume it. They cannot edit prompts or start continuous writes.
+
+Publish a Markdown file with a top-level title and second-level section headings. For stable custom anchors use JSON with title, subtitle, kind (brief, report or patch) and sections containing id, title, body and optional code. Documents are limited to 512 KB. Reuse the ID to add a revision. Previous revisions and comments persist in the private database.
+
+```sh
+helmctl --db "$DB" artifact publish --file review.md
+helmctl --db "$DB" artifact list
+helmctl --db "$DB" artifact show --id "$ID" --version 1
+```
+
+## Browser actions
+
+Run ordered steps in a fresh headless browser. Use `helmctl browser act --help` for the full action list. Screenshots and OCR come from the final state. The browser uses a disposable profile.
+
+```sh
+helmctl browser act --url "$FORM" \
+  --step '{"action":"type","selector":"#comment","text":"Check the latest build"}' \
+  --step '{"action":"click","selector":"#save"}' \
+  --step '{"action":"wait","text":"Saved"}' --screenshot-out result.png
+```
+
 ## Machines and Helm Remote · development build
 
-- **Pair each client.** Open **Machines → Add Machine** on the hub. New connections require a one-time code, including the web console. Use **iPhone** for phone codes. Remove any old devices you no longer trust. Existing pairings remain valid until removed. Update both ends together and back up the database before opening this build. It migrates to schema 8.
+- **Pair each client.** Open **Machines → Add Machine** on the hub. New connections require a one-time code, including the web console. Use **iPhone** for phone codes. Remove any old devices you no longer trust. Existing pairings remain valid until removed. Update both ends together and back up the database before opening this build. It migrates to schema 9.
 - **Run remote sessions.** Mac nodes expect `~/Code/<project-folder>`. Re-pair older nodes that advertised a different root. For Python runners pass the parent of your project folders via `--workspace`. A requested machine must offer the chosen CLI and folder. Helm does not copy files, synchronize Git revisions or merge work between machines. Use the same branch and revision before handing off.
 - **Reconnect.** After first pairing, `helmctl node join --hub <same-url>` reuses the local credential. The Mac app and CLI share `~/.helm-client.json`. Run one runner per pairing. Keep the hub private and restrict network access to trusted devices.
 - **Use an iPhone.** Generate the Xcode project and run the HelmRemote scheme on iOS 18 or later. A device build requires signing. Connect both devices to the same tailnet. Direct a private Tailscale Serve HTTPS origin to the running hub, normally port 7420. Enter the origin such as `https://mac.tailnet.ts.net` and the iPhone pairing code. The app stores its credential in Keychain. For a disconnected preview, use the Debug launch argument `--demo`.
-- **Resolve a hold.** The phone shows project names, task details, evidence, active work and decisions across the hub. Confirm approval, retry or abort after inspecting the impact. A decision can restart held checklist work. Disconnect forgets the local token. Remove the device in Machines to revoke access on the hub. Phone clients cannot launch arbitrary jobs or act as compute nodes.
+- **Resolve a hold.** The phone shows project names, task details, evidence, active work and decisions across the hub. Confirm approval, retry or abort after inspecting the impact. A decision can restart held checklist work. Disconnect forgets the local token. Remove the device in Machines to revoke access on the hub. Phone clients can control existing monitors. They cannot launch arbitrary jobs or act as compute nodes.
 
 ## Install
 

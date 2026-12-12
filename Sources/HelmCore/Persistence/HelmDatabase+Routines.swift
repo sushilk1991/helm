@@ -62,19 +62,24 @@ extension HelmDatabase {
             }
             let projectID = routine.projectID
             guard let project = try fetchProject(id: projectID) else { throw ControlPlaneError.projectNotFound(projectID) }
-            guard try !hasRunningRoutine(projectID: projectID), project.status != .running,
-                  try listExceptions(projectID: projectID, openOnly: true).isEmpty,
-                  try listTasks(projectID: projectID, status: .running).isEmpty,
+            guard try !hasRunningRoutine(projectID: projectID),
                   let lease = try RoutineLease(database: path, projectID: projectID) else { return nil }
-            do { try requireNoPendingDelivery(projectID: projectID) }
-            catch ControlPlaneError.invalidInput { return nil }
+            // A monitor can diagnose a blocked project. A continuous job only reads its committed tree.
+            if routine.mode == .chat || routine.mode == .improve {
+                guard project.status != .running,
+                      try listExceptions(projectID: projectID, openOnly: true).isEmpty,
+                      try listTasks(projectID: projectID, status: .running).isEmpty else { return nil }
+                do { try requireNoPendingDelivery(projectID: projectID) }
+                catch ControlPlaneError.invalidInput { return nil }
+            }
             let run = RoutineRunRecord(routineID: id, projectID: projectID, summary: "Running \(routine.title)…")
             try insertRoutineRun(run)
+            let input = routine // A claim must not erase the previous observation supplied to the planner.
             routine.lastRunAt = run.startedAt
             routine.lastRunStatus = run.status
             routine.nextRunAt = nil
             try updateRoutine(routine)
-            return (routine, run, lease)
+            return (input, run, lease)
         }
     }
 
@@ -90,6 +95,11 @@ extension HelmDatabase {
                 ? latest.schedule.nextFireDate(after: run.completedAt ?? Date()) : nil
             latest.updatedAt = Date()
             try updateRoutine(latest)
+            // Saving an optional presentation must never undo the authoritative execution receipt.
+            do { try publishGoal(latest) }
+            catch {
+                FileHandle.standardError.write(Data("Could not publish the goal artifact. The run is saved in History.\n".utf8))
+            }
         }
     }
 

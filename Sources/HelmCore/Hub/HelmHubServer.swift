@@ -72,6 +72,16 @@ public actor HelmHubServer {
     public let tokenRegistry: AgentSessionTokenRegistry
     internal var delegate: HelmHubDelegate?
     private var listener: NWListener?
+    private var artifactLogin: String?
+    var pendingAnswers: Set<UUID> = []
+
+    // Only the dedicated local reverse proxy may supply the Tailscale identity.
+    // The regular hub listener never accepts these headers for authorization.
+    func startArtifactProxy(login: String, port: UInt16) throws {
+        guard !isRunning, !login.isEmpty, port > 0 else { throw ControlPlaneError.invalidInput("Invalid artifact listener.") }
+        artifactLogin = login
+        try startListener(on: port)
+    }
     public private(set) var port: UInt16 = defaultPort
     public private(set) var isRunning: Bool = false
     private var shouldKeepRunning: Bool = false
@@ -106,7 +116,10 @@ public actor HelmHubServer {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         let nwPort = targetPort == 0 ? NWEndpoint.Port.any : (NWEndpoint.Port(rawValue: targetPort) ?? .any)
-        let newListener = try NWListener(using: params, on: nwPort)
+        if artifactLogin != nil {
+            params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: nwPort)
+        }
+        let newListener = try NWListener(using: params, on: artifactLogin == nil ? nwPort : .any)
 
         newListener.stateUpdateHandler = { [weak self] state in
             Task { await self?.handleListenerState(state, requestedPort: targetPort) }
@@ -119,7 +132,7 @@ public actor HelmHubServer {
         if targetPort > 0 {
             self.port = targetPort
         }
-        self.isRunning = true
+        self.isRunning = artifactLogin == nil
     }
 
     public func stop() {
@@ -172,7 +185,7 @@ public actor HelmHubServer {
             if let parsed = Self.tryParseHTTPRequest(buffer) {
                 Task {
                     let response = await self.route(parsed)
-                    self.sendHTTPResponse(response, on: connection)
+                    await self.sendHTTPResponse(response, on: connection)
                 }
                 return
             }
@@ -184,10 +197,14 @@ public actor HelmHubServer {
         }
     }
 
-    private nonisolated func sendHTTPResponse(_ resp: HTTPResponse, on connection: NWConnection) {
+    private func sendHTTPResponse(_ resp: HTTPResponse, on connection: NWConnection) {
         let header = "HTTP/1.1 \(resp.statusCode) \(resp.reason)\r\n"
             + "Content-Type: \(resp.contentType)\r\n"
             + "Content-Length: \(resp.body.count)\r\n"
+            + "Cache-Control: no-store\r\n"
+            + "X-Content-Type-Options: nosniff\r\n"
+            + "Referrer-Policy: no-referrer\r\n"
+            + (artifactLogin == nil ? "" : "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n")
             + "Connection: close\r\n\r\n"
         var raw = Data(header.utf8)
         raw.append(resp.body)
@@ -202,6 +219,7 @@ public actor HelmHubServer {
 
     /// Internal (not private) so authorization rules can be regression-tested without sockets.
     internal func route(_ req: HTTPRequest) async -> HTTPResponse {
+        if let artifactLogin { return await routeArtifact(req, login: artifactLogin) }
         let pathOnly = req.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? req.path
 
         if req.method == "GET", pathOnly == "/api/v1/health" {
@@ -285,7 +303,7 @@ public actor HelmHubServer {
 
     // MARK: - Machine Handlers
 
-    private func handleMachinePair(_ req: HTTPRequest) async -> HTTPResponse {
+    func handleMachinePair(_ req: HTTPRequest) async -> HTTPResponse {
         guard let body = req.jsonObject,
               let code = (body["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !code.isEmpty else {
@@ -680,7 +698,8 @@ public actor HelmHubServer {
                 headers[key] = val
             }
         }
-        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+        guard let contentLength = Int(headers["content-length"] ?? "0"),
+              (0...4_194_304).contains(contentLength) else { return nil }
         let bodyStart = range.upperBound
         guard data.count >= bodyStart + contentLength else { return nil }
         let body = data.subdata(in: bodyStart..<(bodyStart + contentLength))

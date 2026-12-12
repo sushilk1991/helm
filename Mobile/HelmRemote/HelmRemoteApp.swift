@@ -118,6 +118,12 @@ private struct Dashboard: View {
                             }
                         }
                     }
+                    let goals = store.goals?.goals(project.id) ?? []
+                    if !goals.isEmpty {
+                        Section("Goals") {
+                            ForEach(goals) { GoalLink(project: project.id, goal: $0) }
+                        }
+                    }
                     Section("Tasks") {
                         if jobs.isEmpty { Text("No tasks yet").foregroundStyle(.secondary) }
                         ForEach(jobs) { job in

@@ -33,6 +33,11 @@ extension HelmHubServer {
             return .json(401, ["error": "Paired device token required. Pair this device with a pairing code first."])
         }
 
+        // Goals are read-only summaries plus idempotent Monitor controls, so phones may use them too.
+        if path == "/api/v1/client/goals" || path.hasPrefix("/api/v1/client/goals/") {
+            return await handleClientGoalsRoute(req, path: path)
+        }
+
         let isDecision = req.method == "POST" && path.hasPrefix("/api/v1/client/exceptions/") && path.hasSuffix("/resolve")
         if client.osName == "iOS", path != "/api/v1/client/snapshot", !isDecision {
             return .json(403, ["error": "Phone access is limited to monitoring and decisions."])

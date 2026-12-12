@@ -5,9 +5,11 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
     public let executablePath: String
 
     private let webSearch: Bool
+    private let documentOnly: Bool
 
-    public init(executablePath: String = CodexCLIProvider.resolveExecutablePath(), webSearch: Bool = false) {
+    public init(executablePath: String = CodexCLIProvider.resolveExecutablePath(), webSearch: Bool = false, documentOnly: Bool = false) {
         self.webSearch = webSearch
+        self.documentOnly = documentOnly
         self.executablePath = executablePath
     }
 
@@ -64,6 +66,10 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
             "--skip-git-repo-check",
             "-s", "read-only",
         ])
+        if documentOnly {
+            args += ["--ignore-user-config", "--disable", "shell_tool", "--disable", "unified_exec",
+                     "--disable", "multi_agent", "-c", "web_search='disabled'"]
+        }
         if let model = request.model, !model.isEmpty {
             args.append(contentsOf: ["-m", model])
         }

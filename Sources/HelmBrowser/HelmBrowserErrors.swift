@@ -10,6 +10,7 @@ public enum HelmBrowserError: Error, Sendable, LocalizedError, Equatable {
     case ocrTargetNotFound(query: String, availableTexts: [String])
     case elementNotInteractive(x: Double, y: Double, tagName: String?)
     case invalidArgument(String)
+    case targetNotFound(String)
 
     public var errorDescription: String? {
         switch self {
@@ -33,6 +34,8 @@ public enum HelmBrowserError: Error, Sendable, LocalizedError, Equatable {
             return "No interactive element found at CSS coordinates (\(String(format: "%.1f", x)), \(String(format: "%.1f", y))) (hit: \(tagDesc))."
         case .invalidArgument(let message):
             return "Invalid browser argument: \(message)"
+        case .targetNotFound(let message):
+            return message
         }
     }
 }

@@ -19,6 +19,7 @@ final class RemoteStore {
     private(set) var refreshing = false
     private(set) var origin: String?
     private(set) var fleet: Fleet?
+    private(set) var goals: GoalBoard?
     private(set) var error: HubError?
     private(set) var notice: String?
 
@@ -27,7 +28,9 @@ final class RemoteStore {
         if ProcessInfo.processInfo.arguments.contains("--demo") {
             demo = true
             ready = true
-            fleet = .sample
+            let sample = Fleet.sample
+            fleet = sample
+            goals = sample.projects.first.map(GoalBoard.sample)
         }
         #endif
     }
@@ -70,6 +73,7 @@ final class RemoteStore {
             try await hub.disconnect()
             origin = nil
             fleet = nil
+            goals = nil
             notice = nil
             error = nil
             ready = true
@@ -83,13 +87,39 @@ final class RemoteStore {
         defer { if current == revision { refreshing = false } }
         do {
             let snapshot = try await hub.snapshot()
+            // Goals are optional: an older hub without them must not turn into a pairing error.
+            let board = try? await hub.goals()
             guard current == revision, !Task.isCancelled else { return }
             fleet = snapshot
+            goals = board ?? goals
             error = nil
         } catch {
             guard current == revision, !Task.isCancelled else { return }
             self.error = error as? HubError ?? .unavailable
         }
+    }
+
+    func control(_ goal: Goal, _ action: GoalAction) async {
+        guard !demo else {
+            notice = "Demo only. Nothing was sent."
+            return
+        }
+        guard origin != nil, !busy, error == nil, goal.controls.contains(action) else { return }
+        busy = true
+        revision += 1  // Ignore an older background refresh, even if it finishes after the POST.
+        refreshing = false
+        notice = nil
+        defer { busy = false }
+        do {
+            let updated = try await hub.control(goal.id, action)
+            goals = goals?.replacing(updated)
+            notice = action.receipt(updated)
+        } catch HubError.unauthorized {
+            error = .unauthorized
+        } catch {
+            notice = (error as? HubError ?? .unavailable).rawValue
+        }
+        if let board = try? await hub.goals() { goals = board }
     }
 
     func confirm(_ review: Review) async {

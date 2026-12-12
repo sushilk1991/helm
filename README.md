@@ -136,7 +136,18 @@ helmctl browser act --url "$FORM" \
 
 ## Install
 
-Download the latest published Apple Silicon installer from [GitHub Releases](https://github.com/sushilk1991/helm/releases/latest) and drag Helm into Applications. Helm requires macOS 15 or later. Apple Foundation Models requires macOS 26 or later and a supported Mac. The v0.6.3 installer is named `Helm-0.6.3-arm64.dmg`.
+Download the latest published Apple Silicon installer from [GitHub Releases](https://github.com/sushilk1991/helm/releases/latest) and drag Helm into Applications. Helm requires macOS 15 or later. Apple Foundation Models requires macOS 26 or later and a supported Mac. The v0.6.4 installer is named `Helm-0.6.4-arm64.dmg`.
+
+For the command line, download `helmctl-0.6.4-arm64.zip` and its `.sha256` file from the same release. From the download folder, run the following commands and make sure `~/.local/bin` is on your PATH.
+
+```sh
+shasum -a 256 -c helmctl-0.6.4-arm64.zip.sha256
+ditto -x -k helmctl-0.6.4-arm64.zip .
+mkdir -p "$HOME/.local/bin"
+install -m 755 helm-release/helmctl "$HOME/.local/bin/helmctl"
+```
+
+Helm Remote for iPhone is available as an Xcode target in this release. Sign it with your own development team. The downloads above are for macOS.
 
 ## Build and test
 

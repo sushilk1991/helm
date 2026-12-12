@@ -233,7 +233,7 @@ public actor HelmHubServer {
             return .json(200, [
                 "ok": true,
                 "service": "helm-hub",
-                "version": "0.6.3",
+                "version": "0.6.4",
                 "port": Int(port),
                 "hub_name": localName,
                 "online_machines": onlineCount,

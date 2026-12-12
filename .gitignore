@@ -55,3 +55,7 @@ e2e/.tmp/
 *.png
 !Resources/Assets.xcassets/AppIcon.appiconset/*.png
 !e2e/fixtures/*.png
+
+# Machine-specific work notes and private artifact URLs
+/PROGRESS.md
+!Mobile/HelmRemote/Assets.xcassets/AppIcon.appiconset/Helm.png

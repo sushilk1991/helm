@@ -147,7 +147,10 @@ public struct ProjectStatusBadge: View {
 public struct TaskStatusBadge: View {
     public let status: TaskStatus
 
-    public init(status: TaskStatus) {
+    private let chat: Bool
+
+    public init(status: TaskStatus, chat: Bool = false) {
+        self.chat = chat
         self.status = status
     }
 
@@ -159,9 +162,9 @@ public struct TaskStatusBadge: View {
         switch status {
         case .queued: return "Queued"
         case .running: return "Active"
-        case .blocked: return "Blocked"
+        case .blocked: return "Waiting"
         case .needsHuman: return "Needs Human"
-        case .done: return "Done"
+        case .done: return chat ? "Replied" : "Done"
         case .failed: return "Failed"
         case .cancelled: return "Cancelled"
         case .outcomeUnknown: return "Outcome Unknown"
@@ -183,9 +186,9 @@ public struct TaskStatusBadge: View {
 
     private var color: Color {
         switch status {
-        case .queued, .cancelled: return HelmSemantic.idle
+        case .queued, .cancelled, .blocked: return HelmSemantic.idle
         case .running: return HelmSemantic.thinking
-        case .blocked, .needsHuman, .outcomeUnknown: return HelmSemantic.attention
+        case .needsHuman, .outcomeUnknown: return HelmSemantic.attention
         case .done: return HelmSemantic.steady
         case .failed: return HelmSemantic.critical
         }
@@ -193,9 +196,9 @@ public struct TaskStatusBadge: View {
 
     private var background: Color {
         switch status {
-        case .queued, .cancelled: return HelmSemantic.idleSoft
+        case .queued, .cancelled, .blocked: return HelmSemantic.idleSoft
         case .running: return HelmSemantic.thinkingSoft
-        case .blocked, .needsHuman, .outcomeUnknown: return HelmSemantic.attentionSoft
+        case .needsHuman, .outcomeUnknown: return HelmSemantic.attentionSoft
         case .done: return HelmSemantic.steadySoft
         case .failed: return HelmSemantic.criticalSoft
         }

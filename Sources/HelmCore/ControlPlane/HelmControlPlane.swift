@@ -273,7 +273,31 @@ public final class HelmControlPlane: Sendable {
         return true
     }
 
+    /// Use the same scoped retry from a decision as from Tasks. Delivery batches and
+    /// side-effect recovery have their own resolution semantics.
+    public func retryDecisionIfEligible(_ alert: ExceptionAlert) async throws -> Bool {
+        guard let id = alert.taskID, let task = try await database.fetchTask(id: id),
+              task.taskKind != .delivery, task.status == .needsHuman, !task.hasExternalSideEffect,
+              alert.suggestedOptions.contains("retry"),
+              try await database.listExceptions(projectID: alert.projectID, openOnly: true).count == 1 else { return false }
+        try await retryTask(projectID: alert.projectID, taskID: id, machineID: nil, expectedAlert: alert.id)
+        return true
+    }
+
+    func retryTask(projectID: UUID, taskID: UUID, machineID: UUID?, expectedAlert: UUID? = nil) async throws {
+        try await reconcileBootIfNeeded()
+        guard activeRunTasks[projectID] == nil else {
+            throw ControlPlaneError.invalidInput("Wait for the active run to finish.")
+        }
+        let retry = try await database.claimRetry(projectID: projectID, taskID: taskID, machineID: machineID, expectedAlert: expectedAlert)
+        try await startProject(projectID: projectID, retry: retry)
+    }
+
     public func startProject(projectID: UUID) async throws {
+        try await startProject(projectID: projectID, retry: nil)
+    }
+
+    private func startProject(projectID: UUID, retry: TaskRetry?) async throws {
         guard try await database.fetchProject(id: projectID) != nil else {
             throw ControlPlaneError.projectNotFound(projectID)
         }
@@ -292,7 +316,7 @@ public final class HelmControlPlane: Sendable {
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.runProjectUntilSettled(projectID: projectID)
+                _ = try await self.runProjectUntilSettled(projectID: projectID, maxSteps: nil, simulatedCondition: nil, retry: retry)
             } catch is CancellationError {
                 // Expected on pauseProject or superseding startProject
             } catch {
@@ -451,6 +475,11 @@ public final class HelmControlPlane: Sendable {
         maxSteps: Int? = nil,
         simulatedCondition: SimulatedConditionKind? = nil
     ) async throws -> ProjectRunReport {
+        try await runProjectUntilSettled(projectID: projectID, maxSteps: maxSteps, simulatedCondition: simulatedCondition, retry: nil)
+    }
+
+    private func runProjectUntilSettled(projectID: UUID, maxSteps: Int?, simulatedCondition: SimulatedConditionKind?,
+                                        retry: TaskRetry?) async throws -> ProjectRunReport {
         guard try await database.fetchProject(id: projectID) != nil else {
             throw ControlPlaneError.projectNotFound(projectID)
         }
@@ -470,7 +499,7 @@ public final class HelmControlPlane: Sendable {
             },
             environment: environment
         )
-        let report = try await orchestrator.run(maxSteps: maxSteps, simulatedCondition: simulatedCondition)
+        let report = try await orchestrator.run(maxSteps: maxSteps, simulatedCondition: simulatedCondition, retry: retry)
         try await refreshSnapshots(projectID: projectID)
         return report
     }

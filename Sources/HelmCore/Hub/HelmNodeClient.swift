@@ -151,7 +151,16 @@ public actor HelmNodeClient {
                     continue
                 }
 
-                await sendHeartbeat(config: config, activeTask: String(prompt.prefix(60)))
+                // Presence is independent of progress. A quiet worker should stay online without
+                // overwriting its last useful step or extending the dispatch idle deadline.
+                let activity = "Running " + backend.rawValue
+                await sendHeartbeat(config: config, activeTask: activity)
+                let heartbeat = Task {
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                        await self.sendHeartbeat(config: config, activeTask: activity)
+                    }
+                }
                 do {
                     let result = try await NativeHarnessRunner.run(
                         backend: backend,
@@ -166,7 +175,7 @@ public actor HelmNodeClient {
                             "HELM_SESSION_TOKEN": sessionToken,
                             "HELM_DISPATCH_ID": dispatchID,
                         ],
-                        timeoutSeconds: 600,
+                        timeoutSeconds: 1800,
                         idleTimeoutSeconds: 300,
                         onLiveStep: { step in
                             Task { await self.sendEvent(config: config, dispatchID: dispatchID, step: step) }
@@ -183,6 +192,7 @@ public actor HelmNodeClient {
                 } catch {
                     await sendComplete(config: config, dispatchID: dispatchID, ok: false, output: error.localizedDescription, files: [], sessionID: nil)
                 }
+                heartbeat.cancel()
                 await sendHeartbeat(config: config, activeTask: "")
             }
             try? await Task.sleep(for: .seconds(2))
@@ -251,7 +261,7 @@ public actor HelmNodeClient {
     }
 
     private func sendComplete(config: Config, dispatchID: String, ok: Bool, output: String, files: [String],
-                              sessionID: String?, retry: Bool = false) async {
+                              sessionID: String?, retry: Bool = true) async {
         guard let url = URL(string: "\(config.hubURL)/api/v1/dispatches/\(dispatchID)/complete") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"

@@ -15,10 +15,11 @@ public struct ProjectCanvasView: View {
         let channel: ChatChannelKind
     }
 
-    private enum TaskFilter: String, CaseIterable, Identifiable {
+    enum TaskFilter: String, CaseIterable, Identifiable {
         case all = "All"
         case needsAttention = "Needs Attention"
         case active = "Active"
+        case waiting = "Waiting"
         case completed = "Completed"
         case cancelled = "Cancelled"
         var id: String { rawValue }
@@ -33,6 +34,7 @@ public struct ProjectCanvasView: View {
     @State private var showPairing = false
     @State private var showChecklist = false
     @State private var taskFilter: TaskFilter = .all
+    @State private var inspectedGoal: ProjectRoutine?
     @State private var showTaskDetailDrawer: Bool = false
     @State private var showAddMemoryComposer: Bool = false
     @State private var newMemoryTitle: String = ""
@@ -101,6 +103,17 @@ public struct ProjectCanvasView: View {
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 .background(HelmSurface.canvas)
+                .sheet(item: $inspectedGoal) { goal in
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Task details").font(.headline)
+                            Spacer()
+                            Button("Close") { inspectedGoal = nil }.keyboardShortcut(.cancelAction)
+                        }.padding()
+                        Divider()
+                        RoutinesCanvasView(store: store, project: project, focus: goal.id)
+                    }.frame(minWidth: 610, idealWidth: 720, minHeight: 450, idealHeight: 580)
+                }
                 .accessibilityHidden(store.showExceptionsDrawer)
                 .overlay {
                     if store.showExceptionsDrawer {
@@ -802,7 +815,7 @@ public struct ProjectCanvasView: View {
                     Label("Copy reply", systemImage: "doc.on.doc")
                 }
 
-                if online.count > 1, !store.selectedProjectTasks.contains(where: {
+                if !store.isConnectedAsRemoteNode, online.count > 1, message.senderKind != .system, !store.selectedProjectTasks.contains(where: {
                     $0.id == message.relatedTaskID && $0.taskKind == .delivery
                 }) {
                     Menu {
@@ -813,7 +826,7 @@ public struct ProjectCanvasView: View {
                             Task {
                                 await store.rerouteTaskToMachine(
                                     projectID: project.id,
-                                    taskID: message.relatedTaskID,
+                                    taskID: nil,
                                     targetMachineID: nil,
                                     promptOverride: originPrompt,
                                     channel: message.channelKind,
@@ -832,7 +845,7 @@ public struct ProjectCanvasView: View {
                                 Task {
                                     await store.rerouteTaskToMachine(
                                         projectID: project.id,
-                                        taskID: message.relatedTaskID,
+                                        taskID: nil,
                                         targetMachineID: machine.id,
                                         promptOverride: originPrompt,
                                         channel: message.channelKind,
@@ -914,6 +927,11 @@ public struct ProjectCanvasView: View {
             }
         }
 
+        if let goal = store.selectedProjectRoutines.first(where: { $0.id == message.id }) {
+            Button { inspectedGoal = goal } label: {
+                Label("View task and runs", systemImage: "checklist").font(HelmType.meta(textScale))
+            }.buttonStyle(.plain).foregroundStyle(HelmAccent.primary)
+        }
         if let linkedTask {
             Button {
                 withAnimation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state) {
@@ -1036,7 +1054,6 @@ public struct ProjectCanvasView: View {
             }
             return store.selectedProjectAgents.first
         }()
-        let online = store.onlineMachines
         let runningMachineName = store.displayMachineName(liveDispatch?.machineName ?? "This Mac")
         let placementDetail = liveDispatch?.placementReason ?? "Auto"
         let backendTag = liveDispatch?.backendName ?? agent?.backend.rawValue ?? "claude"
@@ -1099,33 +1116,6 @@ public struct ProjectCanvasView: View {
 
                     Spacer(minLength: 0)
 
-                    if online.count > 1, !store.selectedProjectTasks.contains(where: {
-                        $0.id == (liveDispatch?.taskID ?? latest?.taskID) && $0.taskKind == .delivery
-                    }) {
-                        Menu {
-                            ForEach(online.filter { $0.id != liveDispatch?.machineID }) { target in
-                                Button {
-                                    Task {
-                                        await store.rerouteTaskToMachine(
-                                            projectID: project.id,
-                                            taskID: liveDispatch?.taskID ?? latest?.taskID,
-                                            targetMachineID: target.id,
-                                            channel: channel,
-                                            agentID: liveDispatch?.agentID ?? agent?.id
-                                        )
-                                    }
-                                } label: {
-                                    Text("Move to \(target.name) (\(target.compactLoadSummary))")
-                                }
-                            }
-                        } label: {
-                            Label("Switch machine", systemImage: "arrow.left.arrow.right")
-                                .font(HelmType.meta(textScale, weight: .medium))
-                                .foregroundStyle(HelmAccent.primary)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                    }
                 }
 
                 if let liveStepText, !liveStepText.isEmpty {
@@ -1239,13 +1229,13 @@ public struct ProjectCanvasView: View {
                 $0.lastRunStatus == "advanced" || $0.lastRunAt == nil)
         }
         if let first = pending.first(where: { $0.lastRunStatus == "running" }) ?? pending.first {
-            Button { store.showProjectCanvas(.routines) } label: {
+            Button { inspectedGoal = first } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "checklist")
                     Text("\(pending.count) active").fontWeight(.semibold)
                     Text(first.title).lineLimit(1).foregroundStyle(HelmInk.secondary)
                     Spacer()
-                    Text("Automations")
+                    Text("View task")
                     Image(systemName: "chevron.right")
                 }
                 .font(HelmType.meta(textScale)).foregroundStyle(HelmAccent.primary)
@@ -1629,18 +1619,13 @@ public struct ProjectCanvasView: View {
 
     private func tasksCanvasView(project: Project) -> some View {
         let allTasks = store.selectedProjectTasks.sorted { $0.updatedAt > $1.updatedAt }
-        let attentionCount = allTasks.filter { $0.status == .needsHuman || $0.status == .failed || $0.status == .outcomeUnknown || $0.status == .blocked }.count
-        let activeCount = allTasks.filter { $0.status == .running || $0.status == .queued }.count
-        let completedCount = allTasks.filter { $0.status == .done }.count
-        let filteredTasks: [DelegatedTask] = allTasks.filter { task in
-            switch taskFilter {
-            case .all: return true
-            case .needsAttention: return task.status == .needsHuman || task.status == .failed || task.status == .outcomeUnknown || task.status == .blocked
-            case .active: return task.status == .running || task.status == .queued
-            case .completed: return task.status == .done
-            case .cancelled: return task.status == .cancelled
-            }
-        }
+        let activity = (allTasks.map { ProjectActivity.task($0) }
+            + store.selectedProjectRoutines.filter(\.appearsInTasks).map { ProjectActivity.goal($0) })
+            .sorted { $0.date > $1.date }
+        let counts = Dictionary(grouping: activity, by: \.filter).mapValues(\.count)
+        let attentionCount = counts[.needsAttention, default: 0]
+        let activeCount = counts[.active, default: 0]
+        let filteredTasks = activity.filter { taskFilter == .all || $0.filter == taskFilter }
         let tasksByID = Dictionary(uniqueKeysWithValues: allTasks.map { ($0.id, $0) })
         let agentsByID = Dictionary(uniqueKeysWithValues: store.selectedProjectAgents.map { ($0.id, $0) })
 
@@ -1651,39 +1636,47 @@ public struct ProjectCanvasView: View {
                         Text("Tasks")
                             .font(HelmType.display(textScale))
                             .foregroundStyle(HelmInk.primary)
-                        Text("Click any task to inspect its full prompt, tool steps, and output — or retry, move to another machine, or dismiss holds.")
+                        Text("Open a task to see progress, decisions and results. Manage schedules in Automations.")
                             .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.secondary)
                     }
 
                     // Filter Pills
+                    ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        taskFilterPill(.all, count: allTasks.count)
+                        taskFilterPill(.all, count: activity.count)
                         taskFilterPill(.needsAttention, count: attentionCount, tint: attentionCount > 0 ? HelmSemantic.attention : nil)
                         taskFilterPill(.active, count: activeCount, tint: activeCount > 0 ? HelmSemantic.steady : nil)
-                        taskFilterPill(.completed, count: completedCount)
-                        let cancelled = allTasks.filter { $0.status == .cancelled }.count
+                        if counts[.waiting] != nil || taskFilter == .waiting { taskFilterPill(.waiting, count: counts[.waiting, default: 0]) }
+                        taskFilterPill(.completed, count: counts[.completed, default: 0])
+                        let cancelled = counts[.cancelled, default: 0]
                         if cancelled > 0 || taskFilter == .cancelled { taskFilterPill(.cancelled, count: cancelled) }
                         Spacer(minLength: 0)
                     }
 
+                    }
+
                     if filteredTasks.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(allTasks.isEmpty ? "No tasks yet" : "No tasks in \(taskFilter.rawValue)")
+                            Text(activity.isEmpty ? "No tasks yet" : "No tasks in \(taskFilter.rawValue)")
                                 .font(HelmType.heading(textScale))
                                 .foregroundStyle(HelmInk.primary)
-                            Text(allTasks.isEmpty ? "Send a message in Team Chat or run an Automation to track work here." : "Switch filter above to view other tasks.")
+                            Text(activity.isEmpty ? "Send a message in Team Chat or run an Automation to track work here." : "Switch filter above to view other tasks.")
                                 .font(HelmType.body(textScale))
                                 .foregroundStyle(HelmInk.secondary)
                         }
                         .padding(.vertical, 16)
                     } else {
-                        ForEach(filteredTasks) { task in
+                        ForEach(filteredTasks) { entry in
+                            switch entry {
+                            case .goal(let goal):
+                                GoalActivityRow(goal: goal) { inspectedGoal = goal }
+                            case .task(let task):
                             let isSelected = store.selectedTaskID == task.id && showTaskDetailDrawer
                             let agent = agentsByID[task.assignedAgentID]
                             let ledger = store.ledgerEntry(forTaskID: task.id)
                             let unblocks = allTasks.filter { $0.waitingOn.contains(task.id) }
-                            let needsAction = task.status == .needsHuman || task.status == .failed || task.status == .outcomeUnknown || task.status == .blocked
+                            let needsAction = task.requiresDecision
 
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(alignment: .top, spacing: 10) {
@@ -1692,7 +1685,7 @@ public struct ProjectCanvasView: View {
                                         .foregroundStyle(HelmInk.primary)
                                         .fixedSize(horizontal: false, vertical: true)
                                     Spacer(minLength: 8)
-                                    TaskStatusBadge(status: task.status)
+                                    TaskStatusBadge(status: task.status, chat: task.taskKind == .chat)
                                     Image(systemName: "chevron.right")
                                         .font(HelmType.meta(textScale, weight: .semibold))
                                         .foregroundStyle(HelmInk.muted)
@@ -1746,21 +1739,22 @@ public struct ProjectCanvasView: View {
                                         .buttonStyle(HelmSecondaryButtonStyle())
 
                                         if task.taskKind != .delivery {
-                                            Button {
-                                                Task {
-                                                    await store.rerouteTaskToMachine(
-                                                        projectID: project.id,
-                                                        taskID: task.id,
-                                                        targetMachineID: nil,
-                                                        channel: task.conversationChannel,
-                                                        agentID: task.assignedAgentID
-                                                    )
+                                            if task.canRetryDirectly {
+                                                Button {
+                                                    Task {
+                                                        await store.rerouteTaskToMachine(
+                                                            projectID: project.id,
+                                                            taskID: task.id,
+                                                            targetMachineID: nil,
+                                                            channel: task.conversationChannel,
+                                                            agentID: task.assignedAgentID
+                                                        )
+                                                    }
+                                                } label: {
+                                                    Label("Retry", systemImage: "arrow.clockwise")
                                                 }
-                                            } label: {
-                                                Label("Retry", systemImage: "arrow.clockwise")
+                                                .buttonStyle(HelmTintedButtonStyle())
                                             }
-                                            .buttonStyle(HelmTintedButtonStyle())
-
                                             Button {
                                                 Task { await store.cancelOrDismissTask(taskID: task.id) }
                                             } label: {
@@ -1774,9 +1768,11 @@ public struct ProjectCanvasView: View {
                                     .padding(.top, 2)
                                 }
 
-                                if !task.waitingOn.isEmpty {
-                                    dependencyLinks(title: "Waiting On", tasks: task.waitingOn.compactMap { tasksByID[$0] })
-                                }
+                                let prerequisites = task.waitingOn.compactMap { tasksByID[$0] }
+                                let waiting = prerequisites.filter { $0.status != .done }
+                                let finished = prerequisites.filter { $0.status == .done }
+                                if !waiting.isEmpty { dependencyLinks(title: "Waiting on", tasks: waiting) }
+                                if !finished.isEmpty { dependencyLinks(title: "Completed prerequisites", tasks: finished) }
                                 if !unblocks.isEmpty {
                                     dependencyLinks(title: "Unblocks", tasks: unblocks)
                                 }
@@ -1797,6 +1793,7 @@ public struct ProjectCanvasView: View {
                                 showTaskDetailDrawer = true
                             }
                             .id(task.id)
+                            }
                         }
                     }
                 }
@@ -1839,7 +1836,7 @@ public struct ProjectCanvasView: View {
         let steps = store.workEntries(forTaskID: task.id)
         let linkedAlert = store.selectedProjectOpenExceptions.first(where: { $0.taskID == task.id })
         let online = store.onlineMachines
-        let needsAction = task.status == .needsHuman || task.status == .failed || task.status == .outcomeUnknown || task.status == .blocked
+        let needsAction = task.requiresDecision
 
         return GeometryReader { geo in
             let panelWidth = min(560, max(400, geo.size.width * 0.54))
@@ -1858,7 +1855,7 @@ public struct ProjectCanvasView: View {
                     HStack(alignment: .top, spacing: 10) {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
-                                TaskStatusBadge(status: task.status)
+                                TaskStatusBadge(status: task.status, chat: task.taskKind == .chat)
                                 if let ledger {
                                     Text(store.displayMachineName(ledger.machineName))
                                         .font(HelmType.meta(textScale, weight: .medium))
@@ -1917,7 +1914,7 @@ public struct ProjectCanvasView: View {
                         }
                         .buttonStyle(HelmSecondaryButtonStyle())
 
-                        if task.taskKind != .delivery {
+                        if task.canRetryDirectly {
                             Menu {
                                 Button {
                                     showTaskDetailDrawer = false
@@ -1931,7 +1928,7 @@ public struct ProjectCanvasView: View {
                                         )
                                     }
                                 } label: {
-                                    Label("Auto (Smart Compute)", systemImage: "sparkles")
+                                    Label("Previous machine", systemImage: "arrow.clockwise")
                                 }
                                 Divider()
                                 ForEach(online) { machine in
@@ -1951,7 +1948,7 @@ public struct ProjectCanvasView: View {
                                     }
                                 }
                             } label: {
-                                Label(needsAction ? "Retry on…" : "Re-run on…", systemImage: "arrow.clockwise")
+                                Label("Retry on…", systemImage: "arrow.clockwise")
                                     .font(HelmType.label(textScale, weight: .medium))
                             }
                             .menuStyle(.borderlessButton)

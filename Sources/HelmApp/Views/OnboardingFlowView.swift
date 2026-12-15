@@ -11,6 +11,7 @@ public struct OnboardingFlowView: View {
 
     @State private var step: Int
     @State private var selectedBackend: LLMBackendKind = .claudeCLI
+    @State private var didChooseBackend: Bool = false
     @State private var apiBaseURL: String = ""
     @State private var apiKey: String = ""
     @State private var inlineCLIAPIKey: String = ""
@@ -83,16 +84,26 @@ public struct OnboardingFlowView: View {
         .onAppear {
             let initialBackend = store.defaultBackend == .mock ? .claudeCLI : store.defaultBackend
             selectedBackend = initialBackend
+            if CLIAuthProviderKind.from(backend: initialBackend) == nil {
+                didChooseBackend = true
+            }
             showMoreEngines = (initialBackend == .directHTTP || initialBackend == .foundationModels)
             apiBaseURL = store.apiBaseURL
             apiKey = store.apiKeyInput
             if discoveredRepos.isEmpty {
                 discoveredRepos = FleetScheduler.discoverLocalWorkspaceRepoURLs(limit: 6)
             }
+            reconcileBackendSelection()
             store.cliAuthManager.refreshAllStatuses()
             Task {
                 await store.scanTailscaleHubs()
             }
+        }
+        .onChange(of: store.cliAuthManager.states) { _, _ in
+            reconcileBackendSelection()
+        }
+        .onChange(of: store.environmentStatus) { _, _ in
+            reconcileBackendSelection()
         }
         .sheet(item: $joiningHub) { hub in
             JoinHubSheet(store: store, initialURL: hub.hubURL)
@@ -140,7 +151,7 @@ public struct OnboardingFlowView: View {
 
             Spacer()
 
-            Button(store.projects.isEmpty ? "Skip" : "Close") {
+            Button(store.projects.isEmpty ? "Set up later" : "Close") {
                 withAnimation(effectiveReduceMotion ? HelmMotion.exit : HelmMotion.state) {
                     store.completeOnboarding()
                 }
@@ -148,6 +159,7 @@ public struct OnboardingFlowView: View {
             .buttonStyle(.plain)
             .font(HelmType.label(textScale, weight: .medium))
             .foregroundStyle(HelmInk.secondary)
+            .help(store.projects.isEmpty ? "Open Helm with your current workspace and finish setup later" : "Close setup")
         }
         .padding(.horizontal, 28)
         .padding(.top, 20)
@@ -335,7 +347,12 @@ public struct OnboardingFlowView: View {
                     .foregroundStyle(HelmSemantic.critical)
             }
 
+            let needsSetup = selectedCLIProvider != nil && !isUsableSignedInCLI(selectedBackend)
             HStack {
+                if needsSetup {
+                    Text("Install and sign in to this engine before sending tasks.")
+                        .font(HelmType.meta(textScale)).foregroundStyle(HelmInk.secondary)
+                }
                 Spacer()
                 Button {
                     store.savePreferences(backend: selectedBackend, baseURL: apiBaseURL, apiKey: apiKey)
@@ -344,7 +361,7 @@ public struct OnboardingFlowView: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Text("Continue")
+                        Text(needsSetup ? "Set up later" : "Continue")
                         Image(systemName: "arrow.right")
                     }
                     .padding(.horizontal, 8)
@@ -634,6 +651,7 @@ public struct OnboardingFlowView: View {
         }
 
         return Button {
+            didChooseBackend = true
             withAnimation(HelmMotion.micro) {
                 selectedBackend = kind
             }
@@ -684,6 +702,7 @@ public struct OnboardingFlowView: View {
     ) -> some View {
         let isSelected = selectedBackend == kind
         return Button {
+            didChooseBackend = true
             withAnimation(HelmMotion.micro) {
                 selectedBackend = kind
             }
@@ -792,6 +811,44 @@ public struct OnboardingFlowView: View {
     }
 
     // MARK: - Helpers
+
+    private func reconcileBackendSelection() {
+        guard !didChooseBackend else { return }
+        if isUsableSignedInCLI(selectedBackend) { return }
+
+        if isUsableSignedInCLI(store.defaultBackend) {
+            selectedBackend = store.defaultBackend
+            return
+        }
+
+        let detected = detectedCLIBackends
+        if let signedIn = detected.first(where: { isUsableSignedInCLI($0) }) {
+            selectedBackend = signedIn
+            return
+        }
+
+        guard let selectedProvider = CLIAuthProviderKind.from(backend: selectedBackend),
+              !isCLIDetected(selectedProvider),
+              let installed = detected.first else { return }
+        selectedBackend = installed
+    }
+
+    private func isUsableSignedInCLI(_ backend: LLMBackendKind) -> Bool {
+        guard let provider = CLIAuthProviderKind.from(backend: backend) else { return false }
+        return isCLIDetected(provider) && store.cliAuthManager.state(for: provider).isSignedIn
+    }
+
+    private var detectedCLIBackends: [LLMBackendKind] {
+        let providers: [(LLMBackendKind, CLIAuthProviderKind)] = [
+            (.claudeCLI, .claude),
+            (.codexCLI, .codex),
+            (.agyCLI, .agy),
+            (.piCLI, .pi),
+        ]
+        return providers.compactMap { backend, provider in
+            isCLIDetected(provider) ? backend : nil
+        }
+    }
 
     private func isCLIDetected(_ provider: CLIAuthProviderKind) -> Bool {
         let env = store.environmentStatus

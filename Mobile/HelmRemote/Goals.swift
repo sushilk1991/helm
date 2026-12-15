@@ -24,7 +24,9 @@ struct GoalBoard: Decodable, Sendable {
 }
 
 struct Goal: Decodable, Identifiable, Equatable, Sendable {
-    struct Run: Decodable, Equatable, Sendable {
+    struct Run: Decodable, Hashable, Sendable {
+        /// Absent from hubs that predate per-run results; the phone then keeps the board excerpt.
+        let id: UUID?
         let startedAt: Date
         let completedAt: Date?
         let status, summary: String
@@ -212,7 +214,18 @@ struct GoalDetail: View {
             }
         }
         .disabled(store.busy || store.error != nil)
-        if let summary = goal.lastRunSummary {
+        // The board lists runs newest first, so its first run is the latest result. Its UUID makes
+        // the complete text readable on demand; hubs without UUIDs keep the board excerpt.
+        if let latest = goal.recentRuns.first {
+            let excerpt = latest.status == "running" ? latest.summary : (goal.lastRunSummary ?? latest.summary)
+            Section {
+                RunTimes(run: latest)
+                GoalRunResult(goalID: goal.id, run: latest, excerpt: excerpt)
+            } header: {
+                if let last = goal.lastRunAt { Text("Latest result · \(last, format: .relative(presentation: .named))") }
+                else { Text("Latest result") }
+            }
+        } else if let summary = goal.lastRunSummary {
             Section {
                 RemoteMarkdown(summary).equatable()
             } header: {
@@ -227,25 +240,108 @@ struct GoalDetail: View {
                 Text("Opens in Safari over your tailnet.")
             }
         }
-        if !goal.recentRuns.isEmpty {
-            Section("Recent runs") {
-                ForEach(goal.recentRuns, id: \.startedAt) { run in
-                    DisclosureGroup {
-                        if !run.summary.isEmpty {
-                            RemoteMarkdown(run.summary).equatable()
-                        } else {
-                            Text("No summary recorded.").foregroundStyle(.secondary)
-                        }
-                    } label: {
-                        HStack {
-                            Text(run.status.capitalized).font(.subheadline.weight(.medium))
-                            Spacer()
-                            Text(run.startedAt, format: .dateTime.month().day().hour().minute())
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
-                    }.padding(.vertical, 2)
+        if goal.recentRuns.count > 1 {
+            Section("Earlier runs") {
+                ForEach(goal.recentRuns.dropFirst(), id: \.self) { run in
+                    GoalRunRow(goalID: goal.id, run: run)
                 }
             }
+        }
+    }
+}
+
+private struct RunTimes: View {
+    let run: Goal.Run
+
+    var body: some View {
+        LabeledContent("Started") { Text(run.startedAt, format: .dateTime.month().day().hour().minute()) }
+        if let completed = run.completedAt {
+            LabeledContent("Finished") { Text(completed, format: .dateTime.month().day().hour().minute()) }
+        }
+    }
+}
+
+private struct GoalRunRow: View {
+    let goalID: UUID
+    let run: Goal.Run
+    @State private var open = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $open) {
+            if open {
+                RunTimes(run: run)
+                GoalRunResult(goalID: goalID, run: run, excerpt: run.summary)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(run.status.capitalized).font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text(run.startedAt, format: .dateTime.month().day().hour().minute())
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                if !run.summary.isEmpty {
+                    RemoteMarkdown.inline(run.summary, links: false)
+                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        }.padding(.vertical, 2)
+    }
+}
+
+/// The complete result of one run, fetched by UUID only once the row is opened, so the goal board
+/// stays small. Until it arrives, or when the hub is older, unreachable or no longer has the run,
+/// the board's excerpt stays readable and it says why it stayed an excerpt.
+private struct GoalRunResult: View {
+    @Environment(RemoteStore.self) private var store
+    let goalID: UUID
+    let run: Goal.Run
+    let excerpt: String
+    @State private var text: String?
+    @State private var failure: String?
+    @State private var loading = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let text, !text.isEmpty {
+                RemoteMarkdown(text).equatable()
+            } else if !excerpt.isEmpty {
+                RemoteMarkdown(excerpt).equatable()
+            } else if !loading {
+                Text(run.status == "running" ? "This check is still running." : "No result was recorded for this run.")
+                    .foregroundStyle(.secondary)
+            }
+            if loading {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading the full result…").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if run.id == nil && !store.demo {
+                Text("Preview only. Update the hub to read the full result.").font(.footnote).foregroundStyle(.secondary)
+            }
+            if let failure {
+                Text(failure).font(.footnote).foregroundStyle(.secondary)
+                Button("Try again") { Task { await load() } }.disabled(loading)
+            }
+        }
+        .task(id: run) { await load() }
+    }
+
+    private func load() async {
+        // Demo data carries no run UUID, and an older hub sends none either.
+        text = nil
+        failure = nil
+        loading = false
+        guard let id = run.id, !store.demo, run.status != "running" else { return }
+        loading = true
+        defer { if !Task.isCancelled { loading = false } }
+        do {
+            let result = try await store.result(goal: goalID, run: id)
+            if !Task.isCancelled { text = result }
+        } catch {
+            guard !Task.isCancelled else { return }
+            failure = (error as? HubError ?? .unavailable).rawValue
         }
     }
 }
@@ -255,7 +351,8 @@ extension GoalBoard {
     static func sample(_ project: Fleet.Project) -> GoalBoard {
         func run(_ hours: Double, _ status: String, _ summary: String) -> Goal.Run {
             let start = Date.now.addingTimeInterval(-hours * 3600)
-            return .init(startedAt: start, completedAt: start.addingTimeInterval(140), status: status, summary: summary)
+            return .init(id: UUID(), startedAt: start, completedAt: start.addingTimeInterval(140),
+                         status: status, summary: summary)
         }
         let crashes = Goal(
             id: UUID(), title: "Crash-free sessions stay above 99.5%", mode: "monitor",

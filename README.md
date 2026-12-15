@@ -58,7 +58,7 @@ helmctl --db "$DB" loop list
 helmctl --db "$DB" loop history --id "$ID"
 ```
 
-Use `loop run`, `loop pause` or `loop resume` with the same ID. Omit `--hours` for manual runs. For Improve, use `--mode improve` and optionally `--suite swift|python|npm`. Python discovery starts in `tests/` when present. The CLI scheduler only checks existing schedules. It does not install a background service.
+Use `loop run`, `loop pause` or `loop resume` with the same ID. Omit `--hours` for manual runs. For Improve, use `--mode improve` and optionally `--suite swift|python|npm`. Python runs unittest discovery from the project root and separately in `tests/` when it is not a package. Empty suites require review. The CLI scheduler only checks existing schedules. It does not install a background service.
 
 ## Continuous goals
 

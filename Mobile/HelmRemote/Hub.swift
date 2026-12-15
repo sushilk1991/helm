@@ -11,6 +11,7 @@ enum HubError: String, Error {
     case changed = "The decision or its tasks changed. Review the latest details before continuing."
     case uncertain = "Couldn’t confirm the result. Refresh and check the decision before trying again."
     case refused = "Helm on your Mac didn’t accept that. Refresh to see the latest state."
+    case result = "This result isn’t available right now. Refresh, or update Helm on your Mac if this keeps happening."
 }
 
 private final class NoRedirects: NSObject, URLSessionTaskDelegate {
@@ -27,6 +28,7 @@ actor Hub {
 
     private struct Ticket: Decodable { let auth_token: String }
     private struct Receipt: Decodable { let ok: Bool }
+    private struct RunResult: Decodable { let summary: String }
     private var pairing: Pairing?
     private let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -146,8 +148,17 @@ actor Hub {
         }
     }
 
+    /// One run's complete result, addressed by goal and run UUID. A hub that predates the route
+    /// answers 404, which surfaces as `.result` so the caller keeps the board excerpt.
+    func result(goal: UUID, run: UUID) async throws -> String {
+        guard let pairing else { throw HubError.unauthorized }
+        let path = "client/goals/\(goal.uuidString)/runs/\(run.uuidString)"
+        let result: RunResult = try await request(pairing.origin, path, token: pairing.token, notFound: .result)
+        return result.summary
+    }
+
     private func request<Value: Decodable>(_ base: String, _ path: String, token: String? = nil,
-                                           body: Data? = nil) async throws -> Value {
+                                           body: Data? = nil, notFound: HubError = .response) async throws -> Value {
         guard let url = URL(string: "\(base)/api/v1/\(path)") else { throw HubError.origin }
         var req = URLRequest(url: url)
         if let body {
@@ -161,6 +172,7 @@ actor Hub {
         switch http.statusCode {
         case 200: break
         case 401, 403: throw token == nil ? HubError.code : HubError.unauthorized
+        case 404: throw notFound
         case 409: throw HubError.refused
         default: throw HubError.response
         }

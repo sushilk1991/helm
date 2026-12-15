@@ -235,6 +235,86 @@ struct HubAuthorizationTests {
         }
     }
 
+    @Test func phoneReadsOneExactGoalRunOnDemand() async throws {
+        let f = try await makeFixture()
+        var phone = f.paired
+        phone.osName = "iOS"
+        try await f.db.upsertMachine(phone)
+
+        var monitor = ProjectRoutine(projectID: f.project.id, title: "Review", prompt: "PRIVATE-GOAL-PROMPT")
+        monitor.mode = .monitor
+        try await f.db.insertRoutine(monitor)
+        let started = Date(timeIntervalSince1970: 1_800_000_000)
+        let run = RoutineRunRecord(
+            routineID: monitor.id, projectID: f.project.id, startedAt: started,
+            completedAt: started.addingTimeInterval(95), status: "completed",
+            summary: "Result preview. " + String(repeating: "x", count: 750) + "\n\n- Checked item\nFINAL-LINE-MARKER",
+            receiptRelativePath: "/private/receipts/run.md"
+        )
+        try await f.db.insertRoutineRun(run)
+        monitor.lastRunAt = started
+        monitor.lastRunStatus = run.status
+        monitor.lastRunSummary = run.summary
+        try await f.db.updateRoutine(monitor)
+
+        // The board stays light: run UUID, time and bounded preview, never the prompt or full text.
+        let board = await f.server.route(try request("GET", "/api/v1/client/goals", token: phone.authToken))
+        #expect(board.statusCode == 200)
+        let boardText = String(decoding: board.body, as: UTF8.self)
+        #expect(boardText.contains(run.id.uuidString))
+        #expect(boardText.contains("Result preview."))
+        #expect(!boardText.contains("FINAL-LINE-MARKER"))
+        #expect(!boardText.contains("PRIVATE-GOAL-PROMPT"))
+        #expect(!boardText.contains("receipts"))
+        let boardJSON = try #require(JSONSerialization.jsonObject(with: board.body) as? [String: Any])
+        let groups = try #require(boardJSON["projects"] as? [[String: Any]])
+        let goals = try #require(groups.first?["goals"] as? [[String: Any]])
+        let goalJSON = try #require(goals.first { $0["id"] as? String == monitor.id.uuidString })
+        let runs = try #require(goalJSON["recentRuns"] as? [[String: Any]])
+        let runJSON = try #require(runs.first)
+        #expect(Set(runJSON.keys) == ["id", "startedAt", "completedAt", "status", "summary"])
+        #expect(runJSON["id"] as? String == run.id.uuidString)
+        #expect(runJSON["startedAt"] != nil && runJSON["completedAt"] != nil)
+
+        // Opening one run returns its exact full result and times, still without prompt or paths.
+        let runPath = "/api/v1/client/goals/\(monitor.id)/runs/\(run.id)"
+        let exact = await f.server.route(try request("GET", runPath, token: phone.authToken))
+        #expect(exact.statusCode == 200)
+        let exactJSON = try #require(JSONSerialization.jsonObject(with: exact.body) as? [String: Any])
+        #expect(Set(exactJSON.keys) == ["id", "startedAt", "completedAt", "status", "summary"])
+        #expect(exactJSON["summary"] as? String == run.summary)
+        #expect(exactJSON["status"] as? String == "completed")
+        #expect(exactJSON["startedAt"] != nil && exactJSON["completedAt"] != nil)
+        let exactText = String(decoding: exact.body, as: UTF8.self)
+        #expect(!exactText.contains("PRIVATE-GOAL-PROMPT"))
+        #expect(!exactText.contains("receipts"))
+
+        // The run route needs a paired-device bearer, like the rest of the client plane.
+        for token in [nil, "", f.pending.authToken, f.local.authToken] as [String?] {
+            #expect(await f.server.route(try request("GET", runPath, token: token)).statusCode == 401)
+        }
+
+        // Another goal, a chat goal and a missing run all answer the same 404.
+        var other = ProjectRoutine(projectID: f.project.id, title: "Other", prompt: "Other prompt")
+        other.mode = .monitor
+        try await f.db.insertRoutine(other)
+        let chat = ProjectRoutine(projectID: f.project.id, title: "Chat", prompt: "Chat prompt")
+        try await f.db.insertRoutine(chat)
+        let chatRun = RoutineRunRecord(routineID: chat.id, projectID: f.project.id, status: "completed", summary: "chat")
+        try await f.db.insertRoutineRun(chatRun)
+        let wrongGoal = await f.server.route(try request(
+            "GET", "/api/v1/client/goals/\(other.id)/runs/\(run.id)", token: phone.authToken))
+        let unknownGoal = await f.server.route(try request(
+            "GET", "/api/v1/client/goals/\(UUID())/runs/\(run.id)", token: phone.authToken))
+        let chatGoal = await f.server.route(try request(
+            "GET", "/api/v1/client/goals/\(chat.id)/runs/\(chatRun.id)", token: phone.authToken))
+        let missingRun = await f.server.route(try request(
+            "GET", "/api/v1/client/goals/\(monitor.id)/runs/\(UUID())", token: phone.authToken))
+        #expect(wrongGoal.statusCode == 404 && unknownGoal.statusCode == 404)
+        #expect(chatGoal.statusCode == 404 && missingRun.statusCode == 404)
+        #expect(wrongGoal.body == unknownGoal.body && wrongGoal.body == chatGoal.body && wrongGoal.body == missingRun.body)
+    }
+
     @Test func phoneReceivesOnlyMonitoringDataAndCanResolveDecisions() async throws {
         let f = try await makeFixture()
         var phone = f.paired

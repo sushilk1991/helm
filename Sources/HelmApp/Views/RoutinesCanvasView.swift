@@ -2,6 +2,192 @@ import AppKit
 import HelmCore
 import SwiftUI
 
+/// Summarizes a Monitor's existing run history so repeated identical observations are not
+/// presented as a fresh finding, while failures stay distinct from the finding they interrupted.
+struct MonitorHistory: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case finding
+        case failure
+        case running
+        case none
+    }
+
+    struct Observation: Equatable, Sendable {
+        let startedAt: Date
+        let status: String
+        let summary: String
+        let receiptRelativePath: String?
+    }
+
+    let kind: Kind
+    let latestStatus: String?
+    /// When the latest check ran (not when the current finding first appeared).
+    let checkedAt: Date?
+    let summary: String?
+    /// The oldest run in the current consecutive matching observation chain.
+    let findingSince: Date?
+    let isUnchanged: Bool
+    /// The chain reached the oldest loaded run and the history limit may hide earlier matches.
+    let isLowerBound: Bool
+    /// The most recent earlier completed result with a different summary, when known.
+    let priorChange: Observation?
+    /// The latest successful observation, including while a newer check is running or failed.
+    let lastFinding: Observation?
+
+    static func resolve(
+        routine: ProjectRoutine,
+        runs: [RoutineRunRecord],
+        historyLimit: Int = 20
+    ) -> MonitorHistory {
+        let limit = max(1, historyLimit)
+        let ordered = runs.enumerated().sorted { lhs, rhs in
+            if lhs.element.startedAt != rhs.element.startedAt {
+                return lhs.element.startedAt > rhs.element.startedAt
+            }
+            return lhs.offset < rhs.offset
+        }.map { $0.element }
+
+        let routineStatus = routine.lastRunStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let routineLastAt = routine.lastRunAt
+        let routineSummary = routine.lastRunSummary ?? ""
+        let latestRun = ordered.first
+        let completedLastFinding = ordered.first {
+            $0.status.lowercased() == "completed" && !$0.summary.isEmpty
+        }.map(Self.observation)
+
+        // The cache can lag the routine after a new claim or finish. Never date an older
+        // cached observation as the latest check; fall back to the routine's latest metadata.
+        var useRoutineLatest = latestRun == nil
+        if let latestRun, let routineLastAt {
+            if routineLastAt > latestRun.startedAt {
+                useRoutineLatest = true
+            } else if routineLastAt == latestRun.startedAt,
+                      latestRun.status.lowercased() == "running",
+                      let routineStatus, !routineStatus.isEmpty,
+                      routineStatus.lowercased() != "running" {
+                useRoutineLatest = true
+            }
+        }
+
+        if useRoutineLatest {
+            let status = routineStatus
+            let kind = Self.kind(for: status)
+            let summary: String? = routineSummary.isEmpty ? nil : routineSummary
+            var priorChange: Observation?
+            var lastFinding = completedLastFinding
+            if kind == .finding {
+                priorChange = ordered.first {
+                    $0.status.lowercased() == "completed"
+                        && !$0.summary.isEmpty
+                        && $0.summary != routineSummary
+                }.map(Self.observation)
+                if let checkedAt = routineLastAt, let summary {
+                    lastFinding = Observation(
+                        startedAt: checkedAt,
+                        status: "completed",
+                        summary: summary,
+                        receiptRelativePath: nil
+                    )
+                }
+            }
+            return MonitorHistory(
+                kind: kind,
+                latestStatus: status,
+                checkedAt: routineLastAt,
+                summary: summary,
+                findingSince: nil,
+                isUnchanged: false,
+                isLowerBound: false,
+                priorChange: priorChange,
+                lastFinding: lastFinding
+            )
+        }
+
+        let latest = latestRun!
+        let status = latest.status
+        let kind = Self.kind(for: status)
+        let rawSummary = latest.summary.isEmpty
+            ? (routineLastAt == latest.startedAt ? routineSummary : latest.summary)
+            : latest.summary
+        let summary: String? = rawSummary.isEmpty ? nil : rawSummary
+        var findingSince: Date?
+        var isUnchanged = false
+        var isLowerBound = false
+        var priorChange: Observation?
+        var lastFinding = completedLastFinding
+
+        if kind == .finding {
+            if let summary {
+                var lastMatchIndex = 0
+                // A failure or a different finding ends the consecutive matching chain.
+                if latest.summary == summary {
+                    var index = 1
+                    while index < ordered.count {
+                        let run = ordered[index]
+                        guard run.status.lowercased() == "completed", run.summary == summary else { break }
+                        lastMatchIndex = index
+                        index += 1
+                    }
+                }
+                findingSince = ordered[lastMatchIndex].startedAt
+                isUnchanged = lastMatchIndex > 0
+                isLowerBound = isUnchanged
+                    && lastMatchIndex == ordered.count - 1
+                    && ordered.count >= limit
+                if lastMatchIndex + 1 < ordered.count {
+                    priorChange = ordered[(lastMatchIndex + 1)...].first {
+                        $0.status.lowercased() == "completed"
+                            && !$0.summary.isEmpty
+                            && $0.summary != summary
+                    }.map(Self.observation)
+                }
+                lastFinding = Observation(
+                    startedAt: latest.startedAt,
+                    status: latest.status,
+                    summary: summary,
+                    receiptRelativePath: latest.receiptRelativePath
+                )
+            } else {
+                lastFinding = nil
+            }
+        }
+
+        return MonitorHistory(
+            kind: kind,
+            latestStatus: status,
+            checkedAt: latest.startedAt,
+            summary: summary,
+            findingSince: findingSince,
+            isUnchanged: isUnchanged,
+            isLowerBound: isLowerBound,
+            priorChange: priorChange,
+            lastFinding: lastFinding
+        )
+    }
+
+    private static func kind(for status: String?) -> Kind {
+        switch status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case nil, "":
+            return .none
+        case "completed":
+            return .finding
+        case "running":
+            return .running
+        default:
+            return .failure
+        }
+    }
+
+    private static func observation(_ run: RoutineRunRecord) -> Observation {
+        Observation(
+            startedAt: run.startedAt,
+            status: run.status,
+            summary: run.summary,
+            receiptRelativePath: run.receiptRelativePath
+        )
+    }
+}
+
 /// Automations canvas: recurring prompts and Monitor/Improve goals, their status, last result and run history.
 public struct RoutinesCanvasView: View {
     @Bindable var store: HelmWorkspaceStore
@@ -13,24 +199,30 @@ public struct RoutinesCanvasView: View {
     @State private var editorSeed: RoutineEditorSeed?
     @State private var expandedRoutineIDs: Set<UUID> = []
     @State private var expandedSummaryIDs: Set<UUID> = []
+    @State private var expandedEarlierResultIDs: Set<UUID> = []
     @State private var runningRoutineIDs: Set<UUID> = []
     @State private var hoveredTrashRoutineID: UUID?
     @State private var routinePendingDelete: ProjectRoutine?
     @State private var actionError: String?
 
-    public init(store: HelmWorkspaceStore, project: Project) {
+    private let focus: UUID?
+    public init(store: HelmWorkspaceStore, project: Project, focus: UUID? = nil) {
+        self.focus = focus
         self.store = store
         self.project = project
     }
 
     private var routines: [ProjectRoutine] {
         let source = store.isConnectedAsRemoteNode ? store.routinesByProject : store.controlPlane.routinesByProject
-        return source[project.id] ?? []
+        let all = source[project.id] ?? []
+        if let focus { return all.filter { $0.id == focus } }
+        return all
     }
 
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                if focus == nil {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Goals & schedules")
@@ -53,6 +245,7 @@ public struct RoutinesCanvasView: View {
                 }
 
                 examplesRow
+                }
 
                 if let actionError {
                     HStack(spacing: 6) {
@@ -102,6 +295,11 @@ public struct RoutinesCanvasView: View {
         }
         .task {
             await store.refreshRoutines(projectID: project.id)
+            if let focus {
+                expandedSummaryIDs.insert(focus)
+                expandedRoutineIDs.insert(focus)
+                await store.refreshRoutineRuns(routineID: focus)
+            }
         }
         .sheet(isPresented: $showChanges) {
             WorkspaceChanges(root: project.workspaceRoot)
@@ -229,6 +427,7 @@ public struct RoutinesCanvasView: View {
             store.selectedProjectAgents.first(where: { $0.id == id })
         }
         let runs = store.routineRunsByRoutine[routine.id] ?? []
+        let monitorHistory = routine.mode == .monitor ? MonitorHistory.resolve(routine: routine, runs: runs) : nil
         let status = Self.status(for: routine, isRunning: isRunning)
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -303,7 +502,9 @@ public struct RoutinesCanvasView: View {
                 }
             }
 
-            if let summary = routine.lastRunSummary, !summary.isEmpty {
+            if let monitorHistory {
+                monitorResult(routine, history: monitorHistory)
+            } else if let summary = routine.lastRunSummary, !summary.isEmpty {
                 lastResult(routine, summary: summary)
             }
 
@@ -368,7 +569,7 @@ public struct RoutinesCanvasView: View {
                             .font(HelmType.meta(textScale))
                             .foregroundStyle(HelmInk.secondary)
                     } else {
-                        ForEach(runs.prefix(5)) { run in
+                        ForEach(runs) { run in
                             runRow(run)
                         }
                     }
@@ -379,6 +580,181 @@ public struct RoutinesCanvasView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(HelmSurface.elevated, in: RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: HelmRadius.panel, style: .continuous).strokeBorder(HelmSurface.line, lineWidth: 1))
+        .task(id: routine) {
+            guard !store.isConnectedAsRemoteNode, routine.mode == .monitor || isExpanded,
+                  Self.needsHistoryRefresh(routine: routine, runs: store.routineRunsByRoutine[routine.id] ?? []) else { return }
+            await store.refreshRoutineRuns(routineID: routine.id)
+        }
+    }
+
+    // MARK: Monitor result
+
+    @ViewBuilder
+    private func monitorResult(_ routine: ProjectRoutine, history: MonitorHistory) -> some View {
+        switch history.kind {
+        case .finding:
+            monitorFindingResult(routine, history: history)
+        case .failure:
+            monitorFailureResult(routine, history: history)
+        case .running:
+            monitorRunningResult(routine, history: history)
+        case .none:
+            if let summary = routine.lastRunSummary, !summary.isEmpty {
+                lastResult(routine, summary: summary)
+            }
+        }
+    }
+
+    private func monitorFindingResult(_ routine: ProjectRoutine, history: MonitorHistory) -> some View {
+        let summary = history.summary ?? ""
+        let isLong = summary.count > 280 || summary.filter(\.isNewline).count >= 4
+        let isShowingAll = expandedSummaryIDs.contains(routine.id)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("Finding")
+                    .font(HelmType.meta(textScale, weight: .semibold))
+                    .foregroundStyle(HelmInk.primary)
+                if let checkedAt = history.checkedAt {
+                    Text("Checked \(checkedAt.formatted(Self.dateFormat))")
+                        .font(HelmType.meta(textScale))
+                        .foregroundStyle(HelmInk.muted)
+                }
+                Spacer(minLength: 8)
+                if isLong {
+                    Button(isShowingAll ? "Show less" : "Show all") {
+                        if isShowingAll { expandedSummaryIDs.remove(routine.id) } else { expandedSummaryIDs.insert(routine.id) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(HelmType.meta(textScale, weight: .medium))
+                    .foregroundStyle(HelmAccent.primary)
+                }
+            }
+            if history.isUnchanged, let since = history.findingSince {
+                Text((history.isLowerBound ? "Unchanged since at least " : "Unchanged since ") + since.formatted(Self.dateFormat))
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(HelmInk.secondary)
+                    .help(history.isLowerBound ? "Only the latest loaded checks were compared; earlier checks are not loaded." : "This finding first appeared at that check and has repeated unchanged.")
+            }
+            if !summary.isEmpty {
+                Text(summary)
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(HelmInk.secondary)
+                    .lineLimit(isShowingAll ? nil : 4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if let prior = history.priorChange {
+                earlierResultDisclosure(routine, title: "previous change", result: prior)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+    }
+
+    private func monitorFailureResult(_ routine: ProjectRoutine, history: MonitorHistory) -> some View {
+        let status = Self.status(raw: history.latestStatus)
+        let isFailed = history.latestStatus?.lowercased() == "failed"
+        let summary = history.summary ?? ""
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: status.symbol)
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(status.color)
+                Text(status.label)
+                    .font(HelmType.meta(textScale, weight: .semibold))
+                    .foregroundStyle(status.color)
+                if let checkedAt = history.checkedAt {
+                    Text(checkedAt.formatted(Self.dateFormat))
+                        .font(HelmType.meta(textScale))
+                        .foregroundStyle(HelmInk.muted)
+                }
+                Spacer(minLength: 8)
+            }
+            if !summary.isEmpty {
+                Text(summary)
+                    .font(HelmType.meta(textScale))
+                    .foregroundStyle(HelmInk.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if let lastFinding = history.lastFinding {
+                earlierResultDisclosure(routine, title: "last finding", result: lastFinding)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isFailed ? HelmSemantic.criticalSoft : HelmSemantic.attentionSoft, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+    }
+
+    private func monitorRunningResult(_ routine: ProjectRoutine, history: MonitorHistory) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Checking")
+                    .font(HelmType.meta(textScale, weight: .semibold))
+                    .foregroundStyle(HelmInk.primary)
+                if let checkedAt = history.checkedAt {
+                    Text("started \(checkedAt.formatted(Self.dateFormat))")
+                        .font(HelmType.meta(textScale))
+                        .foregroundStyle(HelmInk.muted)
+                }
+                Spacer(minLength: 8)
+            }
+            if let lastFinding = history.lastFinding {
+                earlierResultDisclosure(routine, title: "last finding", result: lastFinding)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(HelmSurface.well, in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func earlierResultDisclosure(_ routine: ProjectRoutine, title: String, result: MonitorHistory.Observation) -> some View {
+        let isShowing = expandedEarlierResultIDs.contains(routine.id)
+        Button(isShowing ? "Hide \(title)" : "Show \(title)") {
+            if isShowing { expandedEarlierResultIDs.remove(routine.id) } else { expandedEarlierResultIDs.insert(routine.id) }
+        }
+        .buttonStyle(.plain)
+        .font(HelmType.meta(textScale, weight: .medium))
+        .foregroundStyle(HelmAccent.primary)
+        if isShowing {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(result.startedAt.formatted(Self.dateFormat))
+                        .font(HelmType.meta(textScale, weight: .medium))
+                        .foregroundStyle(HelmInk.primary)
+                    Spacer(minLength: 8)
+                    if let receipt = result.receiptRelativePath {
+                        receiptButton(receipt)
+                    }
+                }
+                if !result.summary.isEmpty {
+                    Text(result.summary)
+                        .font(HelmType.meta(textScale))
+                        .foregroundStyle(HelmInk.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(HelmSurface.elevated.opacity(0.55), in: RoundedRectangle(cornerRadius: HelmRadius.control, style: .continuous))
+        }
+    }
+
+    private func receiptButton(_ receipt: String) -> some View {
+        Button {
+            let url = project.workspaceRoot.appendingPathComponent(receipt)
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } label: {
+            Label("Receipt", systemImage: "doc.text")
+                .font(HelmType.meta(textScale, weight: .medium))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(HelmAccent.primary)
+        .help("Show \(receipt) in Finder")
     }
 
     /// The latest result stays readable in full: collapsed to a few lines, one click to show everything.
@@ -433,16 +809,7 @@ public struct RoutinesCanvasView: View {
                     .foregroundStyle(HelmInk.secondary)
                 Spacer(minLength: 8)
                 if let receipt = run.receiptRelativePath {
-                    Button {
-                        let url = project.workspaceRoot.appendingPathComponent(receipt)
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
-                    } label: {
-                        Label("Receipt", systemImage: "doc.text")
-                            .font(HelmType.meta(textScale, weight: .medium))
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(HelmAccent.primary)
-                    .help("Show \(receipt) in Finder")
+                    receiptButton(receipt)
                 }
             }
             if !run.summary.isEmpty {
@@ -483,9 +850,22 @@ public struct RoutinesCanvasView: View {
 
     private static let dateFormat = Date.FormatStyle.dateTime.month(.abbreviated).day().hour().minute()
 
+    /// Load existing runs once when the cached history is missing or lags the routine's latest check.
+    nonisolated static func needsHistoryRefresh(routine: ProjectRoutine, runs: [RoutineRunRecord]) -> Bool {
+        guard let last = routine.lastRunAt else { return false }
+        guard let latest = runs.max(by: { $0.startedAt < $1.startedAt }) else { return true }
+        if last > latest.startedAt { return true }
+        if last == latest.startedAt, latest.status.lowercased() == "running",
+           let status = routine.lastRunStatus?.lowercased(), !status.isEmpty, status != "running" {
+            return true
+        }
+        return false
+    }
+
     /// Status for a raw run status. Goal states (met, blocked, review) come from Monitor/Improve runs.
     static func status(raw: String?) -> RoutineStatus {
         switch raw?.lowercased() {
+        case "queued": return RoutineStatus(label: "Queued", symbol: "clock", color: HelmAccent.primary)
         case "running":
             return RoutineStatus(label: "Running", symbol: "arrow.triangle.2.circlepath", color: HelmAccent.primary)
         case "completed":

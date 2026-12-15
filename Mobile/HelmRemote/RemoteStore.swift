@@ -148,6 +148,12 @@ final class RemoteStore: Identifiable {
         if let board = try? await hub.goals() { goals = board }
     }
 
+    /// One run's complete result, fetched on demand so the goal board stays small.
+    func result(goal: UUID, run: UUID) async throws -> String {
+        guard origin != nil else { throw HubError.unauthorized }
+        return try await hub.result(goal: goal, run: run)
+    }
+
     func confirm(_ review: Review) async {
         guard !demo else {
             notice = "Demo only. Nothing was sent."

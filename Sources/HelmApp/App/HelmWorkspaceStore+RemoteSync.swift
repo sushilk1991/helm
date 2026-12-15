@@ -156,6 +156,7 @@ extension HelmWorkspaceStore {
                     agentID: agentID
                 )
                 await self.refreshProjectDetails(projectID: pid, notifyExceptions: true)
+                if taskID != nil { self.ensurePollingState(forceStart: true) }
             } catch {
                 self.bannerErrorMessage = error.localizedDescription
             }

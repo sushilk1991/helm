@@ -129,13 +129,14 @@ extension HelmDatabase {
     public func listWorkLedger(
         projectID: UUID,
         afterSeq: Int64 = 0,
+        taskID: UUID? = nil,
         limit: Int = 50
     ) throws -> [WorkLedgerEntry] {
         let sql = """
         SELECT seq, id, project_id, agent_id, agent_name, machine_id, machine_name,
                task_id, summary, touched_files_json, branch_name, created_at
         FROM work_ledger
-        WHERE project_id = ? AND seq > ?
+        WHERE project_id = ? AND seq > ? AND (?3 IS NULL OR task_id = ?3)
         ORDER BY seq DESC
         LIMIT ?;
         """
@@ -143,7 +144,8 @@ extension HelmDatabase {
         defer { sqlite3_finalize(stmt) }
         try bindText(stmt, index: 1, value: projectID.uuidString)
         try bindInt64(stmt, index: 2, value: afterSeq)
-        try bindInt(stmt, index: 3, value: max(1, limit))
+        try bindOptionalText(stmt, index: 3, value: taskID?.uuidString)
+        try bindInt(stmt, index: 4, value: max(1, limit))
         var rows: [WorkLedgerEntry] = []
         while true {
             let rc = sqlite3_step(stmt)

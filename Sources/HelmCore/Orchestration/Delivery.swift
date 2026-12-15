@@ -6,19 +6,36 @@ public enum DeliveryCheck: String, Codable, CaseIterable, Sendable {
     case python = "python3 -B -m unittest discover"
     case npm = "npm test"
 
-    func command(in root: URL) -> String {
-        // unittest skips a tests directory without __init__.py during root discovery.
-        if self == .python, (try? root.appendingPathComponent("tests")
-            .resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-            return rawValue + " -s tests"
-        }
-        return rawValue
+    /// One command per discovery pass. Python needs two: root discovery only enters packages, so
+    /// a plain `tests/` directory is invisible from the root, while importing it from the root
+    /// once it is a package would run its modules twice under two names.
+    func scopes(in checkout: URL) -> [String] {
+        guard self == .python else { return [rawValue] }
+        let tests = checkout.appendingPathComponent("tests", isDirectory: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: tests.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              !FileManager.default.fileExists(atPath: tests.appendingPathComponent("__init__.py").path)
+        else { return [rawValue] }
+        return [rawValue, rawValue + " -s tests -t tests"]
     }
 
-    func run(in root: URL, timeout: TimeInterval) async throws -> ProcessOutput {
+    /// unittest's summary line, read from the whole output and from the last match, so a
+    /// truncated receipt can never make an empty or failed run look like a pass.
+    static func testCount(in output: String) -> Int? {
+        for line in output.split(whereSeparator: \.isNewline).reversed() {
+            let words = line.split(whereSeparator: \.isWhitespace)
+            guard words.count >= 3, words[0] == "Ran", words[2] == "tests" || words[2] == "test",
+                  let count = Int(words[1]) else { continue }
+            return count
+        }
+        return nil
+    }
+
+    func run(_ command: String, in root: URL, timeout: TimeInterval) async throws -> ProcessOutput {
         var env = ProcessRunner.sanitizedEnvironment(extra: ["CI": "true"])
         env["PATH"] = CLIAuthService.augmentedPATH(from: env["PATH"])
-        var args = command(in: root).split(separator: " ").map(String.init)
+        var args = command.split(separator: " ").map(String.init)
         if let baton = env["PATH"]?.split(separator: ":").map({ String($0) + "/baton" })
             .first(where: FileManager.default.isExecutableFile(atPath:)) {
             args = [baton, "run", "--lane", "auto", "--"] + args
@@ -27,19 +44,45 @@ public enum DeliveryCheck: String, Codable, CaseIterable, Sendable {
             arguments: args, currentDirectoryURL: root, environment: env, timeoutSeconds: timeout)
     }
 
-    /// Runs the suite once. Returns the receipt, or the outcome that stops this attempt.
+    /// Runs every scope once. Returns the receipt, or the outcome that stops this attempt.
     func verify(in root: URL, timeout: TimeInterval) async throws -> (receipt: String, stop: WorkerOutcome?) {
-        let output = try await run(in: root, timeout: timeout)
-        let tail = String((output.stdout + output.stderr).suffix(1800))
-        let command = command(in: root)
-        if self == .python && tail.contains("Ran 0 tests in ") {
-            return (tail, .deliveryHold("No Python tests discovered by \(command). Check the test location."))
+        let commands = scopes(in: root)
+        let isPython = self == .python
+        var receipt: [String] = []
+        var discovered = 0
+        var failures: [String] = []
+        let deadline = Date().addingTimeInterval(timeout)
+        for command in commands {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else {
+                failures.append("Test budget exhausted before " + command)
+                break
+            }
+            let output = try await run(command, in: root, timeout: remaining)
+            let text = output.stdout + output.stderr
+            let count = isPython ? Self.testCount(in: text) : nil
+            discovered += count ?? 0
+            let detail = String(text.suffix(1200))
+            receipt.append("\(command) exited \(output.exitCode)"
+                + (count.map { " · ran \($0) tests" } ?? "") + "\n" + detail)
+            // Python 3.12+ returns 5 for zero tests. Only a confirmed empty scope is benign.
+            if isPython, output.exitCode == 5, count == 0 { continue }
+            if output.exitCode != 0 {
+                failures.append("\(command) exited \(output.exitCode)\n\(detail)")
+            } else if isPython && count == nil {
+                failures.append("Missing unittest summary for " + command)
+            }
         }
-        guard output.exitCode == 0 else {
-            return (tail, .retryableError(toolName: "tests", argumentsJSON: "{}",
-                message: "\(command) exited \(output.exitCode)\n\(tail)"))
+        let joined = receipt.joined(separator: "\n\n")
+        if !failures.isEmpty {
+            return (joined, .retryableError(toolName: "tests", argumentsJSON: "{}",
+                message: failures.joined(separator: "\n\n")))
         }
-        return ("\(command) exited 0\n\(tail)", nil)
+        if isPython, discovered == 0 {
+            let attempted = commands.joined(separator: " or ")
+            return (joined, .deliveryHold("No Python tests discovered by \(attempted). Check the test location."))
+        }
+        return (joined, nil)
     }
 }
 

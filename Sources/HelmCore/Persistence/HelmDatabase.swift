@@ -41,7 +41,7 @@ private final class SQLiteConnectionBox: @unchecked Sendable {
 
 public actor HelmDatabase {
     private let box: SQLiteConnectionBox
-    public let path: String
+    public nonisolated let path: String
     private let encoder = HelmJSON.makeEncoder(prettyPrinted: false)
     private let decoder = HelmJSON.makeDecoder()
     private var transactionDepth: Int = 0
@@ -895,7 +895,19 @@ public actor HelmDatabase {
 
     // MARK: - Agent Work Feed
 
-    public func insertAgentWorkEntry(_ entry: AgentWorkEntry) throws {
+    func agentWorkEntry(id: UUID) throws -> AgentWorkEntry? {
+        let stmt = try prepare("""
+        SELECT id, project_id, agent_id, agent_name, task_id, task_title,
+               step_number, phase, summary, tool_name, tool_input_summary,
+               tool_output_summary, touched_files_json, artifact_paths_json, created_at
+        FROM agent_work_entries WHERE id = ?;
+        """)
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: id.uuidString)
+        return sqlite3_step(stmt) == SQLITE_ROW ? try decodeAgentWorkEntryRow(stmt) : nil
+    }
+
+    public func insertAgentWorkEntry(_ entry: AgentWorkEntry, replaceProgress: Bool = false) throws {
         let touchedJSON = try encodeJSONString(entry.touchedFiles)
         let artifactsJSON = try encodeJSONString(entry.artifactPaths)
         let sql = """
@@ -903,8 +915,11 @@ public actor HelmDatabase {
             id, project_id, agent_id, agent_name, task_id, task_title,
             step_number, phase, summary, tool_name, tool_input_summary,
             tool_output_summary, touched_files_json, artifact_paths_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        """
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """ + (replaceProgress ? """
+         ON CONFLICT(id) DO UPDATE SET summary = excluded.summary,
+            tool_output_summary = excluded.tool_output_summary, created_at = excluded.created_at
+        """ : "")
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
         try bindText(stmt, index: 1, value: entry.id.uuidString)
@@ -1200,7 +1215,7 @@ public actor HelmDatabase {
             let remainingOpen = try listExceptions(projectID: alert.projectID, openOnly: true)
             let tasksWithOtherOpenAlerts = Set(remainingOpen.compactMap(\.taskID))
 
-            if alert.taskID == nil || remainingOpen.isEmpty {
+            if alert.taskID == nil {
                 for var task in try listTasks(projectID: alert.projectID) {
                     guard task.id != alert.taskID,
                           !tasksWithOtherOpenAlerts.contains(task.id),
@@ -1232,7 +1247,7 @@ public actor HelmDatabase {
             if let agentID = alert.agentID {
                 try updateAgentState(id: agentID, state: targetAgentState, updatedAt: resolvedAt)
             }
-            if remainingOpen.isEmpty {
+            if alert.taskID == nil && remainingOpen.isEmpty {
                 for agent in try listAgents(projectID: alert.projectID) where agent.activityState == .exception && agent.id != alert.agentID {
                     try updateAgentState(id: agent.id, state: targetAgentState, updatedAt: resolvedAt)
                 }

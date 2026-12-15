@@ -129,6 +129,11 @@ public actor OrchestratorActor {
         simulatedCondition: SimulatedConditionKind? = nil,
         allowHumanDecisionTool: Bool = false
     ) async throws -> ProjectRunReport {
+        try await run(maxSteps: maxSteps, simulatedCondition: simulatedCondition, allowHumanDecisionTool: allowHumanDecisionTool, retry: nil)
+    }
+
+    func run(maxSteps: Int?, simulatedCondition: SimulatedConditionKind?, allowHumanDecisionTool: Bool = false,
+             retry: TaskRetry?) async throws -> ProjectRunReport {
         guard let project = try await database.fetchProject(id: projectID) else {
             throw OrchestrationError.projectNotFound(projectID)
         }
@@ -234,20 +239,11 @@ public actor OrchestratorActor {
                 return try await buildReport(projectID: projectID, status: .held, stepsExecuted: 1)
             }
 
-            try await database.appendEvent(RunEvent(
-                projectID: projectID,
-                kind: .heartbeatSteadyOK,
-                summary: "STEADY_OK",
-                trustLevel: .orchestratorVerified
-            ))
-            try await database.updateProjectStatus(id: projectID, status: .completed)
-            try await database.appendEvent(RunEvent(
-                projectID: projectID,
-                kind: .projectCompleted,
-                summary: "Project '\(project.name)' settled with 0 pending tasks.",
-                trustLevel: .orchestratorVerified
-            ))
-            return try await buildReport(projectID: projectID, status: .completed, stepsExecuted: 0)
+            _ = try await humanDecisionGate.triggerHold(alert: ExceptionAlert(projectID: projectID,
+                kind: .humanDecision, title: "Add an agent to start",
+                summary: "No agent is available. Add one to the project, then retry.",
+                suggestedOptions: ["retry", "abort"], dedupKey: "missing_agent:\(projectID)"))
+            return try await buildReport(projectID: projectID, status: .held, stepsExecuted: 0)
         }
 
         // Ensure agents map cleanly if simulated condition overrides backend
@@ -259,7 +255,7 @@ public actor OrchestratorActor {
 
         // Phase 1: Goal Decomposition (if no goal tasks exist; ignore prior chat turns)
         var tasks = try await database.listTasks(projectID: projectID)
-        let pending = tasks.first { $0.taskKind == .delivery && ![.done, .failed, .cancelled].contains($0.status) }
+        let pending = retry == nil ? tasks.first { $0.taskKind == .delivery && ![.done, .failed, .cancelled].contains($0.status) } : nil
         let deliveryID = pending.map { $0.parentTaskID ?? $0.id }
         let goalTasks = tasks.filter { $0.taskKind == .goal }
         let isChatOnlyRun = goalTasks.isEmpty && project.goal.isEmpty && effectiveSimulatedCondition == nil
@@ -267,7 +263,7 @@ public actor OrchestratorActor {
             try await triggerSimulatedCycleHold(project: project, agentID: agents.first?.id)
             return try await buildReport(projectID: projectID, status: .held, stepsExecuted: 1)
         }
-        if deliveryID == nil && goalTasks.isEmpty && !isChatOnlyRun {
+        if retry == nil && deliveryID == nil && goalTasks.isEmpty && !isChatOnlyRun {
             let decomposedTasks = try await decomposeGoal(project: project, agents: agents, registry: effectiveRegistry)
             tasks.append(contentsOf: decomposedTasks)
             if decomposedTasks.isEmpty {
@@ -281,7 +277,7 @@ public actor OrchestratorActor {
         }
 
         // If any task was previously left in blocked whose deps are already done, promote to queued
-        tasks = try await promoteReadyBlockedTasks(tasks)
+        tasks = try await promoteReadyBlockedTasks(tasks, scope: retry?.scope)
         let chatTasksToSettle = isChatOnlyRun ? Set(tasks.lazy.filter {
             switch $0.status {
             case .queued, .blocked, .running, .needsHuman: true
@@ -332,7 +328,7 @@ public actor OrchestratorActor {
             do {
                 try await withThrowingTaskGroup(of: (UUID, WorkerOutcome).self) { group in
                     let initialBatch = try await prepareReadyBatch(
-                        agentsByID: agentsByID, deliveryID: deliveryID,
+                        agentsByID: agentsByID, deliveryID: deliveryID, scope: retry?.scope,
                         inFlightIDs: inFlightIDs,
                         heldAgentIDs: heldAgentIDs,
                         stepsExecuted: stepsExecuted,
@@ -354,6 +350,7 @@ public actor OrchestratorActor {
                                 maxTurns: 12,
                                 allowHumanDecisionTool: allowAskHuman,
                                 effectiveCapabilitiesOverride: capOverride,
+                                machineOverrideID: retry?.taskID == snapshotTask.id ? retry?.machineID : nil,
                                 onProgress: { deadMansSwitch.beat() }
                             )
                             return (snapshotTask.id, outcome)
@@ -375,7 +372,7 @@ public actor OrchestratorActor {
                             guard var task = try await database.fetchTask(id: completedTaskID) else { continue }
 
                             if task.status == .cancelled {
-                                _ = try await promoteReadyBlockedTasks(database.listTasks(projectID: projectID))
+                                _ = try await promoteReadyBlockedTasks(database.listTasks(projectID: projectID), scope: retry?.scope)
                                 continue
                             }
                             switch outcome {
@@ -500,7 +497,7 @@ public actor OrchestratorActor {
 
                                 // Unblock waiting downstream tasks immediately
                                 let allTasks = try await database.listTasks(projectID: projectID)
-                                _ = try await promoteReadyBlockedTasks(allTasks)
+                                _ = try await promoteReadyBlockedTasks(allTasks, scope: retry?.scope)
 
                             case .retryableError(_, _, let message):
                                 task.attemptCount += 1
@@ -539,12 +536,14 @@ public actor OrchestratorActor {
                             case .hold(let kind, let severity, let title, let summary, let options):
                                 let existingOpen = try await database.listExceptions(projectID: projectID, openOnly: true)
                                 if kind == .drift,
-                                   existingOpen.contains(where: { $0.dedupKey.hasPrefix("untrusted_tamper:\(projectID.uuidString):") }) {
-                                    task.status = .needsHuman
+                                   let hold = existingOpen.first(where: { $0.dedupKey.hasPrefix("untrusted_tamper:\(projectID.uuidString):") }) {
+                                    // A shared hold belongs to one task. Other attempts wait in the queue.
+                                    task.status = hold.taskID == task.id ? .needsHuman : .queued
                                     task.errorSummary = summary
                                     task.updatedAt = Date()
                                     try await database.updateTask(task)
-                                    try await database.updateAgentState(id: task.assignedAgentID, state: .exception)
+                                    try await database.updateAgentState(id: task.assignedAgentID,
+                                        state: hold.agentID == task.assignedAgentID ? .exception : .idle)
                                 } else {
                                     let alert = ExceptionAlert(
                                         projectID: projectID,
@@ -577,7 +576,7 @@ public actor OrchestratorActor {
                             }
 
                             let nextBatch = try await prepareReadyBatch(
-                                agentsByID: agentsByID, deliveryID: deliveryID,
+                                agentsByID: agentsByID, deliveryID: deliveryID, scope: retry?.scope,
                                 inFlightIDs: inFlightIDs,
                                 heldAgentIDs: heldAgentIDs,
                                 stepsExecuted: stepsExecuted,
@@ -599,6 +598,7 @@ public actor OrchestratorActor {
                                         maxTurns: 12,
                                         allowHumanDecisionTool: allowAskHuman,
                                         effectiveCapabilitiesOverride: capOverride,
+                                machineOverrideID: retry?.taskID == snapshotTask.id ? retry?.machineID : nil,
                                         onProgress: { deadMansSwitch.beat() }
                                     )
                                     return (snapshotTask.id, outcome)
@@ -616,6 +616,7 @@ public actor OrchestratorActor {
 
         let finalTasks = try await database.listTasks(projectID: projectID)
         let settledTasks = finalTasks.filter {
+            if let retry { return retry.scope.contains($0.id) || ![.done, .cancelled].contains($0.status) }
             if let deliveryID { return $0.taskKind == .delivery && ($0.parentTaskID ?? $0.id) == deliveryID }
             return isChatOnlyRun ? chatTasksToSettle.contains($0.id) : $0.taskKind == .goal
         }
@@ -659,24 +660,28 @@ public actor OrchestratorActor {
     }
 
     private func prepareReadyBatch(
-        agentsByID: [UUID: AgentProfile], deliveryID: UUID?,
+        agentsByID: [UUID: AgentProfile], deliveryID: UUID?, scope: Set<UUID>?,
         inFlightIDs: Set<UUID>,
         heldAgentIDs: Set<UUID>,
         stepsExecuted: Int,
         stepLimit: Int
     ) async throws -> ReadyBatch {
         let currentTasks = try await database.listTasks(projectID: projectID)
+        let done = Set(currentTasks.filter { $0.status == .done }.map(\.id))
         let ready = currentTasks.filter { task in
+            guard scope?.contains(task.id) != false, done.isSuperset(of: task.waitingOn) else { return false }
             guard task.status == .queued, !inFlightIDs.contains(task.id) else { return false }
             if let deliveryID { return task.taskKind == .delivery && (task.parentTaskID ?? task.id) == deliveryID }
             return task.taskKind != .delivery
         }
         var items: [(task: DelegatedTask, agent: AgentProfile, stepIndex: Int)] = []
+        // Native sessions write filesystem state. Their dependents must observe the same checkout.
+        let serialize = agentsByID.values.contains { NativeHarnessRunner.supportsNativeHarness($0.backend) }
         var localInFlight = inFlightIDs.count
         var hitMax = false
 
         for var task in ready {
-            if localInFlight >= maxConcurrentWorkers { break }
+            if localInFlight >= (serialize ? 1 : maxConcurrentWorkers) { break }
             if stepsExecuted + localInFlight >= stepLimit {
                 hitMax = true
                 break
@@ -967,13 +972,13 @@ public actor OrchestratorActor {
         return result
     }
 
-    private func promoteReadyBlockedTasks(_ tasks: [DelegatedTask]) async throws -> [DelegatedTask] {
+    private func promoteReadyBlockedTasks(_ tasks: [DelegatedTask], scope: Set<UUID>?) async throws -> [DelegatedTask] {
         var updatedList = tasks
         var changed = true
         while changed {
             changed = false
             let byID = Dictionary(uniqueKeysWithValues: updatedList.map { ($0.id, $0) })
-            for idx in updatedList.indices where updatedList[idx].status == .blocked {
+            for idx in updatedList.indices where updatedList[idx].status == .blocked && scope?.contains(updatedList[idx].id) != false {
                 if let failedDepID = updatedList[idx].waitingOn.first(where: {
                     let st = byID[$0]?.status
                     return st == .failed || st == .cancelled

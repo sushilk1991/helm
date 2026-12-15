@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 // Recurring goals for paired clients (Helm Remote). Clients read sanitized summaries and may only
 // run, pause or resume an existing Monitor goal. They never send prompts or edit configuration:
@@ -16,7 +17,10 @@ enum ClientGoalAction: String, Sendable {
 
 /// What a client may see of a goal: no prompt, agents, machines, repository or tokens.
 struct ClientGoal: Encodable, Sendable {
+    /// The board carries a short preview plus the run UUID. The phone fetches the whole
+    /// result only when someone opens that run, so the board payload stays small.
     struct Run: Encodable, Sendable {
+        let id: UUID
         let startedAt: Date
         let completedAt: Date?
         let status: String
@@ -54,10 +58,10 @@ struct ClientGoal: Encodable, Sendable {
         nextRunAt = routine.isEnabled ? routine.nextRunAt : nil
         lastRunAt = routine.lastRunAt
         lastRunStatus = routine.lastRunStatus
-        lastRunSummary = routine.lastRunSummary.flatMap { Self.excerpt($0, 600) }
+        lastRunSummary = routine.lastRunSummary.flatMap { Self.preview($0, 600) }
         recentRuns = runs.map {
-            Run(startedAt: $0.startedAt, completedAt: $0.completedAt, status: $0.status,
-                summary: Self.excerpt($0.summary, 280) ?? "")
+            Run(id: $0.id, startedAt: $0.startedAt, completedAt: $0.completedAt, status: $0.status,
+                summary: Self.preview($0.summary, 280) ?? "")
         }
         artifactURL = HelmArtifact.origin.map { $0 + "/a/" + routine.id.uuidString.lowercased() }
         var actions: [ClientGoalAction] = []
@@ -68,16 +72,36 @@ struct ClientGoal: Encodable, Sendable {
         self.actions = actions.map(\.rawValue)
     }
 
-    private static func excerpt(_ text: String, _ limit: Int) -> String? {
+    private static func preview(_ text: String, _ limit: Int) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return trimmed.count > limit ? String(trimmed.prefix(limit - 1)) + "…" : trimmed
     }
 }
 
+/// One run's complete result. Deliberately narrower than `RoutineRunRecord`: no prompt, agent,
+/// machine, workspace, receipt path or project, so a phone can never read anything beyond the
+/// result text it was already shown a preview of.
+struct ClientGoalRun: Encodable, Sendable {
+    let id: UUID
+    let startedAt: Date
+    let completedAt: Date?
+    let status: String
+    let summary: String
+
+    init(_ run: RoutineRunRecord) {
+        id = run.id
+        startedAt = run.startedAt
+        completedAt = run.completedAt
+        status = run.status
+        summary = run.summary
+    }
+}
+
 extension HelmHubServer {
 
-    /// `GET /api/v1/client/goals` and `POST /api/v1/client/goals/<id>/(run|pause|resume)`.
+    /// `GET /api/v1/client/goals`, `GET /api/v1/client/goals/<goal>/runs/<run>` and
+    /// `POST /api/v1/client/goals/<id>/(run|pause|resume)`.
     /// The caller has already authenticated the paired client.
     internal func handleClientGoalsRoute(_ req: HTTPRequest, path: String) async -> HTTPResponse {
         let encoder = HelmJSON.makeEncoder(prettyPrinted: false)
@@ -105,6 +129,23 @@ extension HelmHubServer {
         }
 
         let parts = path.split(separator: "/").map(String.init)
+
+        // Exact run by UUID, scoped to its own non-chat goal. Unknown goals, chat goals, missing
+        // runs and runs that belong to another goal all answer the same 404, so a client cannot
+        // probe for other goals or runs.
+        if req.method == "GET", parts.count == 7, parts[3] == "goals", parts[5] == "runs",
+           let goalID = UUID(uuidString: parts[4]), let runID = UUID(uuidString: parts[6]) {
+            do {
+                guard let routine = try await database.fetchRoutine(id: goalID), routine.mode != .chat,
+                      let run = try await database.fetchClientRoutineRun(id: runID, routineID: goalID) else {
+                    return .json(404, ["error": "Run not found. Refresh to see the latest runs."])
+                }
+                return .jsonData(200, try encoder.encode(ClientGoalRun(run)))
+            } catch {
+                return .json(503, ["error": "Couldn’t load this result. Refresh and try again."])
+            }
+        }
+
         guard req.method == "POST", parts.count == 6, parts[3] == "goals",
               let id = UUID(uuidString: parts[4]),
               let action = ClientGoalAction(rawValue: parts[5]) else {
@@ -164,6 +205,23 @@ extension HelmDatabase {
             routine.updatedAt = now
             try updateRoutine(routine)
             return routine
+        }
+    }
+
+    /// One run, but only when it belongs to the named routine. A read-only lookup: the hub writes
+    /// nothing, and the run UUID alone never reaches a run of another goal.
+    func fetchClientRoutineRun(id: UUID, routineID: UUID) throws -> RoutineRunRecord? {
+        let stmt = try prepare("""
+            SELECT id, routine_id, project_id, started_at, completed_at, status, summary, receipt_relative_path
+            FROM routine_runs WHERE id = ? AND routine_id = ? LIMIT 1;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: id.uuidString)
+        try bindText(stmt, index: 2, value: routineID.uuidString)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return try decodeRoutineRunRow(stmt)
+        case SQLITE_DONE: return nil
+        default: throw HelmDatabaseError.invalidData("Could not read the run.")
         }
     }
 }

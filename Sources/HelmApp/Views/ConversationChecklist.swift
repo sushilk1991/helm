@@ -24,7 +24,7 @@ struct ConversationChecklist: View {
 
     var body: some View {
         let finished = tasks.filter { $0.status == .done }.count
-        let needsInput = tasks.first { [.needsHuman, .failed, .outcomeUnknown].contains($0.status) }
+        let needsInput = tasks.first(where: \.requiresDecision)
         let current = needsInput ?? tasks.first { $0.status == .running } ?? tasks.first { $0.status != .done }
         let tint = needsInput == nil ? (current == nil ? HelmSemantic.steady : HelmAccent.primary) : HelmSemantic.attention
         if !tasks.isEmpty {
@@ -47,7 +47,7 @@ struct ConversationChecklist: View {
                                 .font(HelmType.label(scale, weight: .medium)).lineLimit(1)
                         }
                         Spacer(minLength: 0)
-                        Text("\(finished) of \(tasks.count) done").monospacedDigit()
+                        Text("\(finished) of \(tasks.count)").monospacedDigit()
                             .font(HelmType.meta(scale)).foregroundStyle(HelmInk.secondary)
                         Image(systemName: expanded ? "chevron.up" : "chevron.down")
                             .font(HelmType.meta(scale)).foregroundStyle(HelmInk.muted)
@@ -63,7 +63,7 @@ struct ConversationChecklist: View {
                                 Divider()
                                 Button { inspect(item.id) } label: {
                                     HStack(spacing: 10) {
-                                        TaskStatusBadge(status: item.status)
+                                        TaskStatusBadge(status: item.status, chat: item.taskKind == .chat)
                                         Text(item.title).font(HelmType.label(scale)).lineLimit(1)
                                         Spacer(minLength: 0)
                                         Text(agents.first { $0.id == item.assignedAgentID }?.name ?? "Unassigned")

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Lightweight git worktree manager so parallel agents working on the same git repo
-/// never overwrite each other's files. Falls back cleanly to the workspace root for non-git folders.
+/// never overwrite each other's files.
 public enum WorktreeManager {
     public struct PreparedWorkspace: Sendable, Equatable {
         public let workingDirectory: URL
@@ -21,17 +21,20 @@ public enum WorktreeManager {
     }
 
     /// Creates an isolated worktree under `<workspace>/.helm/worktrees/<shortID>` when `isolate == true`
-    /// and the workspace is a git repo with at least one commit. Otherwise returns `workspaceRoot` directly.
+    /// and refuses to run in the shared checkout if isolation fails.
     public static func prepareWorkspace(
         workspaceRoot: URL,
         agentName: String,
         taskID: UUID,
         isolate: Bool
-    ) async -> PreparedWorkspace {
-        guard isolate, isGitRepository(at: workspaceRoot) else {
+    ) async throws -> PreparedWorkspace {
+        guard isolate else {
             return PreparedWorkspace(workingDirectory: workspaceRoot, branchName: nil, isWorktree: false)
         }
 
+        guard isGitRepository(at: workspaceRoot) else {
+            throw ControlPlaneError.invalidInput("Wait for the other task to finish. This folder has no Git worktrees.")
+        }
         let shortID = String(taskID.uuidString.prefix(8)).lowercased()
         let slug = agentName.lowercased()
             .replacingOccurrences(of: " ", with: "-")
@@ -43,22 +46,18 @@ public enum WorktreeManager {
             .appendingPathComponent("worktrees", isDirectory: true)
         let worktreeURL = worktreesRoot.appendingPathComponent(shortID, isDirectory: true)
 
-        do {
-            try FileManager.default.createDirectory(at: worktreesRoot, withIntermediateDirectories: true)
-            let gitURL = URL(fileURLWithPath: "/usr/bin/git")
-            let output = try await ProcessRunner.run(
-                executableURL: gitURL,
-                arguments: ["worktree", "add", "-b", branchName, worktreeURL.path, "HEAD"],
-                currentDirectoryURL: workspaceRoot,
-                timeoutSeconds: 20
-            )
-            if output.exitCode == 0 {
-                return PreparedWorkspace(workingDirectory: worktreeURL, branchName: branchName, isWorktree: true)
-            }
-        } catch {
-            // Fall back cleanly to main workspace if repo has no commits or worktree fails
+        try FileManager.default.createDirectory(at: worktreesRoot, withIntermediateDirectories: true)
+        let gitURL = URL(fileURLWithPath: "/usr/bin/git")
+        let output = try await ProcessRunner.run(
+            executableURL: gitURL,
+            arguments: ["worktree", "add", "-b", branchName, worktreeURL.path, "HEAD"],
+            currentDirectoryURL: workspaceRoot,
+            timeoutSeconds: 20
+        )
+        guard output.exitCode == 0 else {
+            throw ControlPlaneError.invalidInput("Could not isolate this task. Check the Git worktree or retry after the other task finishes. " + String(output.stderr.prefix(300)))
         }
-        return PreparedWorkspace(workingDirectory: workspaceRoot, branchName: nil, isWorktree: false)
+        return PreparedWorkspace(workingDirectory: worktreeURL, branchName: branchName, isWorktree: true)
     }
 
     /// Returns files modified or added in the given git directory (best-effort, empty for non-git dirs).

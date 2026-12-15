@@ -102,8 +102,12 @@ extension HelmDatabase {
             try insertChatMessage(ChatMessage(id: goal.id, projectID: projectID, channelKind: .crew,
                 senderKind: .user, senderName: "You", content: content))
             try insertRoutine(goal)
-            let detail = goal.deliveryCheck.map { "Isolated branch · \($0.rawValue) · independent review" }
-                ?? (goal.chatAction == .daily ? "Read-only research · every 24 hours" : "Read-only research · once")
+            let root = try fetchProject(id: projectID)?.workspaceRoot
+            let detail = goal.deliveryCheck.map { check in
+                let commands = root.map { check.scopes(in: $0).joined(separator: " then ") }
+                    ?? check.rawValue
+                return "Isolated branch · \(commands) · independent review"
+            } ?? (goal.chatAction == .daily ? "Read-only research · every 24 hours" : "Read-only research · once")
             try insertChatMessage(ChatMessage(projectID: projectID, channelKind: .crew,
                 senderKind: .system, senderName: "Helm", content: "Queued · \(goal.title)\n\(detail)"))
             return goal

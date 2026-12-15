@@ -1664,6 +1664,12 @@ public final class HelmWorkspaceStore {
             return
         }
         do {
+            if resolution == .retry, try await controlPlane.retryDecisionIfEligible(alert) {
+                notificationCoordinator.clearNotified(exceptionID: alert.id)
+                await reloadAll()
+                ensurePollingState(forceStart: true)
+                return
+            }
             _ = try await controlPlane.resolveException(exceptionID: alert.id, resolution: resolution)
             notificationCoordinator.clearNotified(exceptionID: alert.id)
             var restarted = false

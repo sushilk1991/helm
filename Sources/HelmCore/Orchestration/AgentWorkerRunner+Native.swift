@@ -27,11 +27,27 @@ extension AgentWorkerRunner {
             agentID: agent.id
         )
 
-        // 1b. Smart Compute-Aware Placement across all online machines
+        // A ledger summary cannot transfer a checkout. Keep dependent work on the writer's
+        // machine, respecting explicit pins and holding if the workspaces disagree.
+        var writer: WorkLedgerEntry?
+        do {
+            for id in task.waitingOn {
+                guard let prior = try await database.listWorkLedger(projectID: project.id, taskID: id, limit: 1).first,
+                      !prior.touchedFiles.isEmpty || prior.branchName != nil else { continue }
+                guard prior.branchName == nil, writer == nil || writer?.machineID == prior.machineID else {
+                    throw ControlPlaneError.invalidInput("Prerequisites ran in separate checkouts. Bring the changes together and rerun the prerequisites on one machine.")
+                }
+                writer = prior
+            }
+        } catch {
+            return .hold(kind: .providerFailure, severity: .attention, title: "Check prerequisite files",
+                         summary: error.localizedDescription, options: ["retry", "abort"])
+        }
+        let preferredWriter = agent.preferredMachineID == nil ? writer?.machineID : nil
         let decision = FleetScheduler.chooseTarget(
             project: project,
             agent: agent,
-            explicitMachineOverrideID: machineOverrideID,
+            explicitMachineOverrideID: machineOverrideID ?? preferredWriter,
             machines: machines,
             activeDispatchCountByMachine: activeCounts,
             existingThread: existingThread
@@ -58,6 +74,10 @@ extension AgentWorkerRunner {
                 summary: failure.message,
                 options: ["retry", "redirect", "abort"]
             )
+        }
+        if let writer, writer.machineID != decision.machine?.id, writer.machineID != nil || decision.isRemote {
+            return .hold(kind: .providerFailure, severity: .attention, title: "Prerequisite files are on another machine",
+                         summary: "Retry on " + writer.machineName + " to use the existing changes.", options: ["retry", "abort"])
         }
         let effectiveBackend = decision.backend
         let chosenMachineName = decision.displayMachineName
@@ -139,7 +159,8 @@ extension AgentWorkerRunner {
                 dispatchID: dispatchID,
                 prompt: effectivePrompt,
                 systemPrompt: orchestratorSkill,
-                resumedSessionID: resumedSessionID
+                resumedSessionID: resumedSessionID,
+                onProgress: onProgress
             )
             if case .completed = outcome, !unreadMail.isEmpty {
                 try? await database.markMailDelivered(ids: unreadMail.map(\.id))
@@ -198,12 +219,15 @@ extension AgentWorkerRunner {
         // Use an isolated git worktree when other tasks are actively running on the same repo
         let activeTasks = ((try? await database.listTasks(projectID: project.id)) ?? [])
             .filter { $0.status == .running && $0.id != task.id }
-        let prepared = await WorktreeManager.prepareWorkspace(
-            workspaceRoot: project.workspaceRoot,
-            agentName: agent.name,
-            taskID: task.id,
-            isolate: !activeTasks.isEmpty
-        )
+        let prepared: WorktreeManager.PreparedWorkspace
+        do {
+            prepared = try await WorktreeManager.prepareWorkspace(workspaceRoot: project.workspaceRoot,
+                agentName: agent.name, taskID: task.id, isolate: !activeTasks.isEmpty)
+        } catch {
+            _ = try? await database.completeDispatchFenced(dispatchID: dispatchID, status: .failed)
+            return .hold(kind: .providerFailure, severity: .attention, title: "Workspace unavailable",
+                         summary: error.localizedDescription, options: ["retry", "abort"])
+        }
 
         try? await database.insertAgentWorkEntry(AgentWorkEntry(
             projectID: project.id,
@@ -251,29 +275,40 @@ extension AgentWorkerRunner {
                 }
             )
 
+            // Fail closed when the harness exited cleanly but plainly reported that it
+            // refused or only partly finished: such an answer is not a success.
+            let verdict = NativeAnswerOutcome.classify(result.text)
+
             // Fenced completion check
-            let accepted = (try? await database.completeDispatchFenced(dispatchID: dispatchID, status: .completed)) ?? false
+            let accepted = (try? await database.completeDispatchFenced(
+                dispatchID: dispatchID,
+                status: verdict == .completed ? .completed : .failed
+            )) ?? false
             if !accepted {
                 return .retryableError(toolName: "fenced", argumentsJSON: "{}", message: "Dispatch superseded by newer attempt.")
             }
 
-            if !unreadMail.isEmpty {
+            if verdict == .completed, !unreadMail.isEmpty {
                 try? await database.markMailDelivered(ids: unreadMail.map(\.id))
             }
 
-            // Record into shared Work Ledger so teammates immediately know what this agent did
+            // Record into shared Work Ledger so teammates immediately know what this agent did.
+            // A refusal/partial answer is not appended: nothing was actually done.
             let shortSummary = Self.compactLedgerSummary(result.text)
-            let savedEntry = try? await database.appendWorkLedger(WorkLedgerEntry(
-                projectID: project.id,
-                agentID: agent.id,
-                agentName: agent.name,
-                machineID: chosenMachineID,
-                machineName: chosenMachineName,
-                taskID: task.id,
-                summary: shortSummary,
-                touchedFiles: result.touchedFiles,
-                branchName: prepared.branchName
-            ))
+            var savedEntry: WorkLedgerEntry?
+            if verdict == .completed {
+                savedEntry = try? await database.appendWorkLedger(WorkLedgerEntry(
+                    projectID: project.id,
+                    agentID: agent.id,
+                    agentName: agent.name,
+                    machineID: chosenMachineID,
+                    machineName: chosenMachineName,
+                    taskID: task.id,
+                    summary: shortSummary,
+                    touchedFiles: result.touchedFiles,
+                    branchName: prepared.branchName
+                ))
+            }
 
             // Save/update ProviderThread for native session reuse on next turn
             if let sid = result.nativeSessionID, !sid.isEmpty {
@@ -289,6 +324,32 @@ extension AgentWorkerRunner {
                     lastSyncedLedgerSeq: latestSeq,
                     updatedAt: Date()
                 ))
+            }
+
+            guard verdict == .completed else {
+                try? await database.insertAgentWorkEntry(AgentWorkEntry(
+                    projectID: project.id,
+                    agentID: agent.id,
+                    agentName: agent.name,
+                    taskID: task.id,
+                    taskTitle: task.title,
+                    stepNumber: 3,
+                    phase: .failed,
+                    summary: Self.compactLedgerSummary("\(verdict.failureTitle) · \(shortSummary)"),
+                    toolName: "\(chosenMachineName) · \(effectiveBackend.rawValue)"
+                ))
+                onLiveStep?(dispatchID, chosenMachineName, verdict.failureTitle)
+                return .hold(
+                    kind: .stall,
+                    severity: .attention,
+                    title: verdict.failureTitle,
+                    summary: NativeAnswerOutcome.failureSummary(
+                        verdict,
+                        answer: result.text,
+                        context: "\(agent.name) on \(chosenMachineName)"
+                    ),
+                    options: ["retry", "redirect", "abort"]
+                )
             }
 
             try? await database.insertAgentWorkEntry(AgentWorkEntry(
@@ -362,7 +423,8 @@ extension AgentWorkerRunner {
         dispatchID: UUID,
         prompt: String,
         systemPrompt: String,
-        resumedSessionID: String?
+        resumedSessionID: String?,
+        onProgress: (@Sendable () -> Void)?
     ) async -> WorkerOutcome {
         // Never substitute this Mac's project path for a remote workspace
         // root the machine has not advertised: that path is meaningless (or
@@ -425,7 +487,9 @@ extension AgentWorkerRunner {
         ))
 
         let idleBudget = max(180, project.budgetPolicy.stepTimeoutSeconds)
-        let hardDeadline = Date().addingTimeInterval(max(900, idleBudget * 3))
+        let startedAt = Date()
+        let hardDeadline = startedAt.addingTimeInterval(max(1800, idleBudget * 3))
+        var lastActivity = item.createdAt
         while Date() < hardDeadline {
             if Task.isCancelled {
                 _ = try? await database.completeDispatchFenced(dispatchID: dispatchID, status: .fenced)
@@ -433,30 +497,32 @@ extension AgentWorkerRunner {
             }
             if let current = try? await database.fetchDispatch(dispatchID: dispatchID) {
                 switch current.status {
-                case .completed:
-                    let ledger = (try? await database.listWorkLedger(projectID: project.id, afterSeq: 0, limit: 10)) ?? []
-                    let latest = ledger.last(where: { $0.taskID == task.id })
-                    return .completed(
-                        summary: latest?.summary ?? "Completed on \(machine.name).",
-                        sharedWrites: [],
-                        artifactPaths: latest?.touchedFiles ?? []
-                    )
-                case .failed:
-                    let ledger = (try? await database.listWorkLedger(projectID: project.id, afterSeq: 0, limit: 10)) ?? []
-                    let errDetail = ledger.last(where: { $0.taskID == task.id })?.summary
-                        ?? "Remote dispatch on '\(machine.name)' reported failure."
+                case .completed, .failed:
+                    // Key by dispatch, never by the latest result of an earlier attempt at this task.
+                    let final = try? await database.agentWorkEntry(id: dispatchID)
+                    if current.status == .completed, let final, final.phase == .completed {
+                        return .completed(summary: final.summary, sharedWrites: [], artifactPaths: final.touchedFiles)
+                    }
+                    let errDetail = RemoteMilestone.boundedFinalReason(final?.summary
+                        ?? "No final result was saved for this dispatch on \(machine.name).")
+                    let elapsed = max(0, Int(Date().timeIntervalSince(startedAt)))
+                    let verdict = NativeAnswerOutcome.classify(errDetail)
+                    if verdict != .completed {
+                        return remoteVerdictHold(verdict, answer: errDetail, agent: agent, machine: machine, elapsed: elapsed)
+                    }
                     return .hold(
                         kind: .providerFailure,
                         severity: .critical,
                         title: "Remote Machine Task Failed (\(machine.name))",
-                        summary: errDetail,
+                        summary: "\(errDetail)\n\nElapsed: \(elapsed)s.",
                         options: ["retry", "redirect", "abort"]
                     )
                 case .fenced:
                     return .retryableError(toolName: "fenced", argumentsJSON: "{}", message: "Remote dispatch fenced.")
                 case .pending, .dispatched:
-                    if Date().timeIntervalSince(current.updatedAt) > idleBudget {
-                        break
+                    if current.updatedAt > lastActivity {
+                        lastActivity = current.updatedAt
+                        onProgress?()
                     }
                 }
                 if (current.status == .pending || current.status == .dispatched),
@@ -468,11 +534,41 @@ extension AgentWorkerRunner {
         }
 
         _ = try? await database.completeDispatchFenced(dispatchID: dispatchID, status: .fenced)
+        let elapsed = Int(Date().timeIntervalSince(startedAt))
+        let lastStep = try? await database.agentWorkEntry(id: item.id)?.summary
+        let contact = try? await database.fetchMachine(id: machine.id)?.lastSeenAt
+        let contactNote = contact.map { date in
+            Date().timeIntervalSince(date) < 60
+                ? "Machine still online. Last contact " + date.formatted() + "."
+                : "No recent heartbeat. Last contact " + date.formatted() + "."
+        } ?? "No heartbeat was recorded."
+        let lastStepNote = lastStep.map { " Last reported step: \($0)." } ?? " No step was ever reported."
         return .hold(
             kind: .stall,
             severity: .critical,
             title: "Remote Machine Timed Out (\(machine.name))",
-            summary: "Machine '\(machine.name)' did not complete dispatch \(dispatchID.uuidString.prefix(8)) before timeout.",
+            summary: "Machine '\(machine.name)' did not complete dispatch \(dispatchID.uuidString.prefix(8)) before timeout after \(elapsed)s (idle budget \(Int(idleBudget))s). \(contactNote)\(lastStepNote) No final result was reported.",
+            options: ["retry", "redirect", "abort"]
+        )
+    }
+
+    /// Hold for a remote completion whose answer plainly refused or only partly finished.
+    private func remoteVerdictHold(
+        _ verdict: NativeAnswerOutcome,
+        answer: String,
+        agent: AgentProfile,
+        machine: MachineNode,
+        elapsed: Int
+    ) -> WorkerOutcome {
+        .hold(
+            kind: .stall,
+            severity: .attention,
+            title: verdict.failureTitle,
+            summary: NativeAnswerOutcome.failureSummary(
+                verdict,
+                answer: answer,
+                context: "\(agent.name) on \(machine.name)"
+            ) + "\n\nElapsed: \(elapsed)s.",
             options: ["retry", "redirect", "abort"]
         )
     }
@@ -483,5 +579,165 @@ extension AgentWorkerRunner {
         let singleLine = firstParagraph.replacingOccurrences(of: "\n", with: " ")
         if singleLine.count <= 260 { return singleLine }
         return String(singleLine.prefix(257)) + "…"
+    }
+}
+
+// MARK: - Native Answer Verification
+
+/// Verdict for a native harness answer.
+///
+/// Harnesses exit successfully even when they only report that they refused, could not do the
+/// work, or produced a partial result. Recording that as `completed` silently hides an
+/// unfinished task, so it fails closed to a human hold instead.
+///
+/// Classification is deliberately conservative and *anchored*: only the answer's opening
+/// sentence is compared against a small set of ability/work phrases. Nothing else in the body
+/// is scanned, so ordinary replies — including ones that mention a refusal further down — are
+/// unaffected.
+enum NativeAnswerOutcome: Equatable, Sendable {
+    case completed
+    case empty
+    case refused
+    case partial
+
+    /// Subjects/ability negations that may open a refusal.
+    private static let refusalLeads: [String] = [
+        "i could not", "i couldn't", "i cannot", "i can't",
+        "i was unable to", "i am unable to", "i'm unable to",
+        "i was not able to", "i am not able to", "i'm not able to", "i wasn't able to",
+        "i did not", "i didn't",
+        "unable to", "not able to", "could not", "couldn't", "cannot", "can't", "did not", "didn't",
+    ]
+
+    /// Work a refusal lead must actually decline; a bare "I could not reproduce it" stays completed.
+    private static let refusedWork: [String] = [
+        "do the work", "complete the work", "finish the work",
+        "do this", "do that", "complete", "finish", "perform", "deliver",
+        "implement", "make the change", "make changes",
+        "be completed", "be finished", "be done",
+    ]
+
+    /// Short standalone refusals that do not need a verb/object split.
+    private static let standaloneRefusals: [String] = [
+        "no work was done", "nothing was done",
+        "i must decline", "i have to decline", "i'm declining",
+    ]
+
+    /// Opening markers that unambiguously report a partial result.
+    private static let partialHeads: [String] = [
+        "partial result", "partial completion", "partial work",
+        "partially complete", "partially done", "only partially",
+        "i only completed half", "only half of the work", "i only finished half",
+    ]
+
+    /// Markdown emphasis, quotes and list bullets an answer may open with.
+    private static let leadingNoise: Set<Character> = [
+        " ", "\t", "\n", "\r", "#", ">", "-", "*", "+", "_", "`", "\"", "'",
+        "\u{2018}", "\u{2019}", "\u{201C}", "\u{201D}", "•",
+    ]
+
+    static let maxSummaryChars = 4_000
+    private static let maxHeadChars = 200
+
+    static func classify(_ answer: String) -> NativeAnswerOutcome {
+        let head = leadingClause(answer)
+        guard !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .empty }
+        if partialHeads.contains(where: { head == $0 || head.hasPrefix($0 + " ") }) { return .partial }
+        if standaloneRefusals.contains(where: { head == $0 || head.hasPrefix($0 + " ") }) { return .refused }
+        for lead in refusalLeads where head == lead || head.hasPrefix(lead + " ") {
+            let remainder = String(head.dropFirst(lead.count)).trimmingCharacters(in: .whitespaces)
+            if refusedWork.contains(where: { remainder == $0 || remainder.hasPrefix($0 + " ") }) {
+                return .refused
+            }
+        }
+        return .completed
+    }
+
+    /// Lowercased, whitespace-collapsed opening clause with Markdown/quote noise removed.
+    static func leadingClause(_ answer: String) -> String {
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let start = trimmed.firstIndex(where: { !leadingNoise.contains($0) }) else { return "" }
+        let body = trimmed[start...]
+        let clause = body.prefix { !".,;:!?\n\r".contains($0) }
+        let normalized = clause
+            .lowercased()
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .replacingOccurrences(of: "*", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "~", with: "")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        return normalized.count <= maxHeadChars ? normalized : String(normalized.prefix(maxHeadChars))
+    }
+
+    /// Exception title used when the answer is not a success.
+    var failureTitle: String {
+        switch self {
+        case .empty: return "Agent Returned No Result"
+        case .refused: return "Agent Reported No Work Completed"
+        case .partial: return "Agent Returned a Partial Result"
+        case .completed: return "Agent Completed"
+        }
+    }
+
+    /// Compact reason merged into work-ledger and milestone summaries.
+    var failureNote: String {
+        switch self {
+        case .empty: return "returned no result"
+        case .refused: return "reported it could not do the work"
+        case .partial: return "returned a partial result"
+        case .completed: return "completed the work"
+        }
+    }
+
+    /// Bounded readable answer text for holds and persisted reasons.
+    static func boundedAnswer(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxSummaryChars else { return trimmed }
+        let marker = "\n…[truncated]"
+        return String(trimmed.prefix(maxSummaryChars - marker.count)) + marker
+    }
+
+    /// Hold summary: states why this is not a success, then keeps the harness's own answer
+    /// readable (bounded so one giant transcript cannot bloat the alert).
+    static func failureSummary(_ outcome: NativeAnswerOutcome, answer: String, context: String) -> String {
+        let bounded = boundedAnswer(answer)
+        return "\(context) \(outcome.failureNote).\n\n\(bounded)"
+    }
+}
+
+/// Bounded helpers and tool tag for progress persisted from a remote machine.
+enum RemoteMilestone {
+    static let toolTag = "remote"
+    static var toolSuffix: String { " · \(toolTag)" }
+    static let maxProgressChars = 240
+    static let maxTouchedFiles = 200
+    static let maxTouchedFileChars = 500
+
+    /// One-line, control-free, bounded progress text safe to persist and display.
+    static func progress(_ raw: String) -> String {
+        let noControls = raw.components(separatedBy: .controlCharacters).joined(separator: " ")
+        let singleLine = noControls.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !singleLine.isEmpty else { return "Working…" }
+        guard singleLine.count > maxProgressChars else { return singleLine }
+        return String(singleLine.prefix(maxProgressChars - 1)) + "…"
+    }
+
+    /// Bounded readable final completion/failure reason; drops stray control bytes but keeps line breaks.
+    static func boundedFinalReason(_ raw: String) -> String {
+        var disallowed = CharacterSet.controlCharacters
+        disallowed.remove(charactersIn: "\n\r\t")
+        let cleaned = raw.components(separatedBy: disallowed).joined()
+        return NativeAnswerOutcome.boundedAnswer(cleaned)
+    }
+
+    /// Bounded list of touched paths reported by a remote machine.
+    static func boundedFiles(_ files: [String]) -> [String] {
+        files.prefix(maxTouchedFiles).map { file in
+            let cleaned = file.components(separatedBy: .controlCharacters).joined(separator: " ")
+            return String(cleaned.prefix(maxTouchedFileChars))
+        }
     }
 }

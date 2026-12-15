@@ -48,6 +48,7 @@ public struct ProjectSidebarView: View {
 
             Divider().overlay(HelmSurface.line)
 
+            WorkspaceLocation(store: store)
             // Projects + Nested Agents Tree (single source of truth — zero duplication)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
@@ -269,6 +270,8 @@ public struct ProjectSidebarView: View {
                         systemImage: "checklist",
                         isSelected: store.canvasMode == .tasks,
                         badge: (store.controlPlane.tasksByProject[project.id] ?? []).count
+                            + (store.routinesByProject[project.id] ?? store.controlPlane.routinesByProject[project.id] ?? [])
+                                .filter(\.appearsInTasks).count
                     ) {
                         store.showProjectCanvas(.tasks)
                     }

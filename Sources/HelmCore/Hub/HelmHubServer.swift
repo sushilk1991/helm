@@ -69,6 +69,7 @@ public struct HelmHubDelegate: Sendable {
 /// Binds on localhost + Tailscale port (default 7420) so local agents, remote Tailscale machines,
 /// synced Helm clients, and webhook bots all share one simple, authenticated control plane.
 public actor HelmHubServer {
+    private var completingDispatches: Set<UUID> = []
     public static let defaultPort: UInt16 = 7420
 
     internal let database: HelmDatabase
@@ -236,7 +237,7 @@ public actor HelmHubServer {
             return .json(200, [
                 "ok": true,
                 "service": "helm-hub",
-                "version": "0.6.4",
+                "version": "0.6.5",
                 "port": Int(port),
                 "hub_name": localName,
                 "online_machines": onlineCount,
@@ -446,9 +447,26 @@ public actor HelmHubServer {
         guard existing.status == .pending || existing.status == .dispatched else {
             return .json(409, ["ok": false, "fenced": true, "error": "Stale dispatch_id rejected."])
         }
-        let step = (req.jsonObject?["step"] as? String) ?? "Working…"
+        let rawStep = (req.jsonObject?["step"] as? String) ?? "Working…"
+        let step = RemoteMilestone.progress(rawStep)
         try? await database.touchDispatchActivity(dispatchID: dispatchID)
         if existing.action != GoalPatchJob.action {
+            let fields = dispatchPayloadFields(existing)
+            let elapsed = max(0, Int(Date().timeIntervalSince(existing.createdAt)))
+            // One row per dispatch, overwritten in place: a token/step stream never grows the feed.
+            try? await database.insertAgentWorkEntry(AgentWorkEntry(
+                id: existing.id,
+                projectID: existing.projectID,
+                agentID: existing.agentID,
+                agentName: fields.agentName,
+                taskID: existing.taskID,
+                taskTitle: fields.taskTitle,
+                stepNumber: 2,
+                phase: .toolCall,
+                summary: step,
+                toolName: "\(machine.name)\(RemoteMilestone.toolSuffix)",
+                toolOutputSummary: "Elapsed: \(elapsed)s"
+            ), replaceProgress: true)
             await delegate?.onLiveDispatchEvent(dispatchID, machine.name, step)
         }
         return .json(200, ["ok": true])
@@ -462,8 +480,8 @@ public actor HelmHubServer {
         guard let ok = body["ok"] as? Bool else {
             return .json(400, ["error": "Missing completion status."])
         }
-        let output = (body["output"] as? String) ?? ""
-        let files = (body["touched_files"] as? [String]) ?? []
+        let rawOutput = (body["output"] as? String) ?? ""
+        let rawFiles = (body["touched_files"] as? [String]) ?? []
         // Verify dispatch is still active before recording output, then atomically mark completed
         // AFTER onDispatchCompleted writes the Work Ledger entry so callers never race an empty read.
         guard let existing = try? await database.fetchDispatch(dispatchID: dispatchID) else {
@@ -480,19 +498,58 @@ public actor HelmHubServer {
         if existing.action == GoalPatchJob.action {
             do {
                 let accepted = try await database.returnGoalPatch(id: dispatchID, machineID: machine.id, ok: ok,
-                    payload: ok ? output : String(output.prefix(1000)))
+                    payload: ok ? rawOutput : String(rawOutput.prefix(1000)))
                 return accepted ? .json(200, ["accepted": true]) : .json(409, ["fenced": true])
             } catch { return .json(503, ["error": "Could not store the patch. Retry delivery."]) }
         }
-        await delegate?.onDispatchCompleted(dispatchID, ok, output, files)
+        guard completingDispatches.insert(dispatchID).inserted else {
+            return .json(503, ["error": "Completion already in progress."])
+        }
+        defer { completingDispatches.remove(dispatchID) }
+        let output = ok ? rawOutput : RemoteMilestone.boundedFinalReason(rawOutput)
+        let files = RemoteMilestone.boundedFiles(rawFiles)
+        let verdict = ok ? NativeAnswerOutcome.classify(output) : .completed
+        let acceptedOK = ok && verdict == .completed
+        let elapsed = max(0, Int(Date().timeIntervalSince(existing.createdAt)))
+        let fields = dispatchPayloadFields(existing)
+        let result = output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "No result was returned by \(machine.name)." : output
+        let final = AgentWorkEntry(
+            id: dispatchID,
+            projectID: existing.projectID,
+            agentID: existing.agentID,
+            agentName: fields.agentName,
+            taskID: existing.taskID,
+            taskTitle: fields.taskTitle,
+            stepNumber: 3,
+            phase: acceptedOK ? .completed : .failed,
+            summary: result,
+            toolName: "\(machine.name)\(RemoteMilestone.toolSuffix)",
+            toolOutputSummary: "Elapsed: \(elapsed)s",
+            touchedFiles: files
+        )
+        do { try await database.insertAgentWorkEntry(final) }
+        catch { return .json(503, ["error": "Could not save the result. Retry delivery."]) }
+        await delegate?.onDispatchCompleted(dispatchID, acceptedOK, result, files)
         let accepted = (try? await database.completeDispatchFenced(
             dispatchID: dispatchID,
-            status: ok ? .completed : .failed
+            status: acceptedOK ? .completed : .failed
         )) ?? false
         guard accepted else {
             return .json(409, ["ok": false, "fenced": true, "error": "Stale dispatch_id rejected."])
         }
         return .json(200, ["ok": true, "accepted": true])
+    }
+
+    /// Agent display fields already carried in the dispatch payload (no extra query per event).
+    private func dispatchPayloadFields(_ item: DispatchOutboxItem) -> (agentName: String, taskTitle: String?) {
+        let obj = (try? JSONSerialization.jsonObject(with: Data(item.payloadJSON.utf8)) as? [String: Any]) ?? [:]
+        let rawName = (obj["agent_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTitle = (obj["task_title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (
+            agentName: (rawName?.isEmpty == false ? rawName : nil) ?? "Agent",
+            taskTitle: (rawTitle?.isEmpty == false ? rawTitle : nil)
+        )
     }
 
     // MARK: - Scoped Agent Orchestration Endpoints

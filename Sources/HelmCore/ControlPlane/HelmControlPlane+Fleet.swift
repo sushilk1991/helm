@@ -77,6 +77,8 @@ extension HelmControlPlane {
                 case "abort": res = .abort
                 default: throw ControlPlaneError.invalidInput("Unknown resolution.")
                 }
+                if res == .retry, let alert = try await self.database.fetchException(id: exceptionID),
+                   try await self.retryDecisionIfEligible(alert) { return }
                 let resolved = try await self.resolveException(exceptionID: exceptionID, resolution: res)
                 if res != .abort, let taskID = resolved.taskID,
                    let task = try await self.database.fetchTask(id: taskID),
@@ -346,7 +348,7 @@ extension HelmControlPlane {
         self.agentsByProject[agent.projectID] = try await database.listAgents(projectID: agent.projectID)
     }
 
-    /// Fences any active dispatch for `taskID` and re-runs the work on `targetMachineID` (or Smart Auto if nil).
+    /// A task ID always retries the original. Explicit new chat turns carry a prompt instead.
     @discardableResult
     public func rerouteTaskToMachine(
         projectID: UUID,
@@ -364,30 +366,15 @@ extension HelmControlPlane {
             throw ControlPlaneError.invalidInput("No agents available in '\(project.name)'.")
         }
 
-        let targetMachineName = targetMachineID.flatMap { mid in machines.first(where: { $0.id == mid })?.name } ?? "Auto (Smart)"
-        var resolvedPrompt = promptOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var resolvedAgentID = agentID
-
         if let taskID {
-            guard try await database.fetchTask(id: taskID)?.taskKind != .delivery else {
-                throw ControlPlaneError.invalidInput("Resume the checklist to preserve its verification steps.")
-            }
-            try? await database.fenceActiveDispatches(taskID: taskID)
-            for idx in liveActivities.indices where liveActivities[idx].taskID == taskID && liveActivities[idx].isRunning {
-                liveActivities[idx].isRunning = false
-                liveActivities[idx].latestStep = "Moved to \(targetMachineName)"
-            }
-            let tasks = (try? await database.listTasks(projectID: projectID)) ?? []
-            if let existing = tasks.first(where: { $0.id == taskID }) {
-                if resolvedPrompt.isEmpty { resolvedPrompt = existing.instructions }
-                if resolvedAgentID == nil { resolvedAgentID = existing.assignedAgentID }
-            }
+            try await retryTask(projectID: projectID, taskID: taskID, machineID: targetMachineID)
+            return "Retry queued."
         }
-
-        if resolvedPrompt.isEmpty {
-            let msgs = (try? await database.listChatMessages(projectID: projectID, channel: channel, limit: 20)) ?? []
-            resolvedPrompt = msgs.last(where: { $0.senderKind == .user })?.content ?? project.goal
+        guard let resolvedPrompt = promptOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !resolvedPrompt.isEmpty else {
+            throw ControlPlaneError.invalidInput("Select a task or provide a new message.")
         }
+        let resolvedAgentID = agentID
         let targetAgent = resolvedAgentID.flatMap { aid in agents.first(where: { $0.id == aid }) }
             ?? agents.first(where: { $0.role == .orchestrator })
             ?? agents[0]
@@ -397,7 +384,7 @@ extension HelmControlPlane {
             targetAgentID: targetAgent.id,
             targetMachineID: targetMachineID,
             prompt: resolvedPrompt,
-            fromAgentName: "Moved to \(targetMachineName)",
+            fromAgentName: "New run",
             channel: channel,
             forceAutoWhenNil: targetMachineID == nil
         )
@@ -490,7 +477,7 @@ extension HelmControlPlane {
         let snap = RemoteFleetSnapshot(
             hubName: hubName,
             hubURL: tailscaleHubBaseURL,
-            version: "0.6.4",
+            version: "0.6.5",
             machines: currentMachines,
             projects: currentProjects,
             agentsByProject: agentsMap,
@@ -519,6 +506,9 @@ extension HelmControlPlane {
         } else {
             channel = .crew
         }
+        if channel == .crew, ChatAction.parse(content) != nil {
+            throw ControlPlaneError.invalidInput("Open Team Chat on the hub Mac to start this action.")
+        }
         let messageID = UUID()
         if let machineOverrideID {
             self.nextMachineOverrideByMessageID[messageID] = machineOverrideID
@@ -545,23 +535,8 @@ extension HelmControlPlane {
         channelRaw: String?,
         agentID: UUID?
     ) async throws -> [String: String] {
-        let channel: ChatChannelKind
-        if let raw = channelRaw, raw.hasPrefix("direct:"), let aid = UUID(uuidString: String(raw.dropFirst(7))) {
-            channel = .direct(agentID: aid)
-        } else {
-            channel = .crew
-        }
-        Task { [weak self] in
-            guard let self else { return }
-            _ = try? await self.rerouteTaskToMachine(
-                projectID: projectID,
-                taskID: taskID,
-                targetMachineID: targetMachineID,
-                promptOverride: promptOverride,
-                channel: channel,
-                agentID: agentID
-            )
-        }
+        guard let taskID else { throw ControlPlaneError.invalidInput("Select a task to retry on the hub.") }
+        try await retryTask(projectID: projectID, taskID: taskID, machineID: targetMachineID)
         return ["ok": "true"]
     }
 
@@ -640,9 +615,20 @@ extension HelmControlPlane {
             ))
             try? await refreshProjectFleetState(projectID: projectID)
             return summary
-        case .hold(_, _, let title, let summary, _):
+        case .hold(let kind, let severity, let title, let summary, let options):
+            _ = try await database.triggerDurableHold(alert: ExceptionAlert(projectID: projectID, taskID: task.id,
+                agentID: targetAgent.id, kind: kind, severity: severity, title: title, summary: summary,
+                suggestedOptions: options, dedupKey: "delegation:\(task.id)"))
+            try await refreshProjectFleetState(projectID: projectID)
             return "Blocked (\(title)): \(summary)"
         case .retryableError(_, _, let msg):
+            var failed = task
+            failed.status = .failed
+            failed.completedAt = Date()
+            failed.updatedAt = Date()
+            failed.errorSummary = msg
+            try await database.updateTask(failed)
+            try await refreshProjectFleetState(projectID: projectID)
             return "Failed: \(msg)"
         }
     }

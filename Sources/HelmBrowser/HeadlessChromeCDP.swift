@@ -87,11 +87,6 @@ enum JSONValue: Codable, Sendable, Equatable {
         return nil
     }
 
-    var objectValue: [String: JSONValue]? {
-        if case .object(let v) = self { return v }
-        return nil
-    }
-
     subscript(key: String) -> JSONValue? {
         if case .object(let dict) = self {
             return dict[key]
@@ -224,11 +219,6 @@ private final class CDPContinuationStore: @unchecked Sendable {
         }
     }
 
-    func failLoadWaiter(id: UUID, error: Error) {
-        let cont = lock.withLock { $0.loadWaiters.removeValue(forKey: id) }
-        cont?.resume(throwing: error)
-    }
-
     func cancelLoadWaiter(id: UUID) {
         let cont = lock.withLock { state -> CheckedContinuation<Void, Error>? in
             if let existing = state.loadWaiters.removeValue(forKey: id) {
@@ -309,10 +299,6 @@ private final class ChromeProcessBox: @unchecked Sendable {
     func stderrString() -> String {
         let data = lock.withLock { $0.stderrData }
         return String(data: data, encoding: .utf8) ?? ""
-    }
-
-    func isProcessRunning() -> Bool {
-        lock.withLock { $0.process?.isRunning ?? false }
     }
 
     func terminationStatus() -> Int32? {

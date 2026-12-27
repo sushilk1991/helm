@@ -64,10 +64,6 @@ public actor StallDetector {
         streaksByAgent.removeValue(forKey: agentID)
     }
 
-    public func resetAll() {
-        streaksByAgent.removeAll()
-    }
-
     public func currentStreakCount(for agentID: UUID) -> Int {
         streaksByAgent[agentID]?.count ?? 0
     }

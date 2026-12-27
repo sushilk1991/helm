@@ -8,10 +8,6 @@ public actor SeatbeltSandboxRunner: SandboxExecutor {
 
     public init() {}
 
-    internal func activePidCount(for projectID: UUID) -> Int {
-        activePidsLock.withLock { $0[projectID]?.count ?? 0 }
-    }
-
     public func execute(_ request: ExecutionRequest) async throws -> ExecutionResult {
         let trimmedCmd = request.command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCmd.isEmpty else {
@@ -302,13 +298,6 @@ public actor SeatbeltSandboxRunner: SandboxExecutor {
             usleep(10_000)
         }
         _ = kill(-pid, SIGKILL)
-    }
-
-    public static func decodeUTF8Safely(_ data: Data, maxUTF8Bytes: Int? = nil) -> String {
-        if let maxUTF8Bytes {
-            return decodeUTF8Bounded(data, maxUTF8Bytes: maxUTF8Bytes).text
-        }
-        return decodeUTF8Unbounded(data)
     }
 
     public static func decodeUTF8Bounded(_ data: Data, maxUTF8Bytes: Int) -> (text: String, truncated: Bool) {

@@ -3,7 +3,9 @@ import Foundation
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
-    public weak var store: HelmWorkspaceStore?
+    public weak var store: HelmWorkspaceStore? {
+        didSet { updateWindowOcclusion() }
+    }
     private var occlusionObserver: NSObjectProtocol?
 
     public static var isNoActivateMode: Bool {
@@ -34,12 +36,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, let store = self.store else { return }
-                let anyVisible = NSApp.windows.contains { $0.occlusionState.contains(.visible) }
-                store.isWindowOccluded = NSApp.windows.isEmpty ? false : !anyVisible
-            }
+            Task { @MainActor [weak self] in self?.updateWindowOcclusion() }
         }
+    }
+
+    /// The menu-bar item is a window too and is always visible, so only windows that can be main count.
+    private func updateWindowOcclusion() {
+        store?.isWindowOccluded = !NSApp.windows.contains { $0.canBecomeMain && $0.occlusionState.contains(.visible) }
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

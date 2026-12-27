@@ -29,10 +29,6 @@ public actor MockLLMProvider: LLMProvider {
         }
     }
 
-    public func setScenario(_ scenario: MockScenario) {
-        self.scenario = scenario
-    }
-
     public func complete(_ request: LLMRequest) async throws -> LLMResponse {
         callCounter += 1
         let attemptKey = "\(request.agentID.uuidString):\(request.stepIndex)"

@@ -148,6 +148,19 @@ public actor HelmDatabase {
         return columnText(stmt, index: 0) ?? ""
     }
 
+    /// Changes whenever any connection, in this process or another, writes to the database.
+    public struct Revision: Sendable, Equatable {
+        let ownChanges: Int32
+        let otherConnections: Int32
+    }
+
+    public func revision() throws -> Revision {
+        Revision(
+            ownChanges: sqlite3_total_changes(box.db),
+            otherConnections: try Self.queryInt32Scalar(on: box.db, sql: "PRAGMA data_version;") ?? 0
+        )
+    }
+
     public func inTransaction<T: Sendable>(_ body: () throws -> T) throws -> T {
         if transactionDepth > 0 {
             transactionDepth += 1

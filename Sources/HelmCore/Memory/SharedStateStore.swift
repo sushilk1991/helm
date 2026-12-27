@@ -280,10 +280,6 @@ public actor SharedStateStore {
         return slices
     }
 
-    public func resetPromptChannels(projectID: UUID, agentID: UUID) async throws {
-        try await database.clearPromptChannelDigests(projectID: projectID, agentID: agentID)
-    }
-
     // MARK: - Model-Free TF-IDF + 90-Day Recency + Pinned Boost Ranking
 
     public func rankAndPackMemory(

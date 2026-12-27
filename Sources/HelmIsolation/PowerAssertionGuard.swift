@@ -74,19 +74,4 @@ public final class PowerAssertionGuard: Sendable {
             _ = IOPMAssertionRelease(idToRelease)
         }
     }
-
-    public func withAssertion<T: Sendable>(
-        reason: String = "Helm Workspace Sandbox Execution",
-        operation: () async throws -> T
-    ) async rethrows -> T {
-        let token = acquire(reason: reason)
-        do {
-            let result = try await operation()
-            release(token)
-            return result
-        } catch {
-            release(token)
-            throw error
-        }
-    }
 }

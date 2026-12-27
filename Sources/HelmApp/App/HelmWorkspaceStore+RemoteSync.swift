@@ -10,24 +10,8 @@ extension HelmWorkspaceStore {
         connectedRemoteHubURL ?? HelmArtifact.origin ?? controlPlane.tailscaleHubBaseURL
     }
 
-    public var selectedTargetMachineID: UUID? {
-        get {
-            guard let pid = selectedProject?.id else { return nil }
-            return selectedTargetMachineByProject[pid] ?? nil
-        }
-        set {
-            guard let pid = selectedProject?.id else { return }
-            selectedTargetMachineByProject[pid] = newValue
-        }
-    }
-
     public var onlineMachines: [MachineNode] {
         machines.filter { $0.status == .online }
-    }
-
-    public var runningLiveDispatchesForSelectedProject: [LiveDispatchActivity] {
-        guard let pid = selectedProject?.id else { return [] }
-        return activeLiveDispatches.filter { $0.projectID == pid && $0.isRunning }
     }
 
     public func ledgerEntry(forTaskID taskID: UUID) -> WorkLedgerEntry? {
@@ -94,10 +78,10 @@ extension HelmWorkspaceStore {
             for p in snap.projects {
                 let k = p.id.uuidString
                 let msgs = snap.chatMessagesByProject[k] ?? []
-                chatMessagesByProject[p.id] = msgs
-                workFeedByProject[p.id] = snap.workFeedByProject[k] ?? []
-                routinesByProject[p.id] = snap.routinesByProject[k] ?? []
-                sharedStateByProject[p.id] = snap.sharedStateByProject[k] ?? []
+                setIfChanged(self, \.chatMessagesByProject, p.id, msgs)
+                setIfChanged(self, \.workFeedByProject, p.id, snap.workFeedByProject[k] ?? [])
+                setIfChanged(self, \.routinesByProject, p.id, snap.routinesByProject[k] ?? [])
+                setIfChanged(self, \.sharedStateByProject, p.id, snap.sharedStateByProject[k] ?? [])
                 if let pending = pendingChatMessagesByProject[p.id], !pending.isEmpty {
                     let persistedContents = Set(msgs.filter { $0.senderKind == .user }.map(\.content))
                     let remaining = pending.filter { !persistedContents.contains($0.content) }

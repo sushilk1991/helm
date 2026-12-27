@@ -266,12 +266,6 @@ extension HelmControlPlane {
         "\(tailscaleHubBaseURL)/api/v1/hooks/\(routine.id.uuidString)"
     }
 
-    public func webhookCurlCommand(for routine: ProjectRoutine) -> String {
-        let url = webhookURL(for: routine)
-        let token = routine.webhookToken ?? "<token>"
-        return "curl -X POST \(url) -H \"Authorization: Bearer \(token)\" -H \"Content-Type: application/json\" -d '{\"message\":\"Run check\"}'"
-    }
-
     // MARK: - Live Activity Feed (Unified Single View & Synced Clients)
 
     public func recordLiveStep(dispatchID: UUID, projectID: UUID?, machineName: String, step: String) {
@@ -345,7 +339,7 @@ extension HelmControlPlane {
         }
         agent.preferredMachineID = machineID
         try await database.updateAgent(agent)
-        self.agentsByProject[agent.projectID] = try await database.listAgents(projectID: agent.projectID)
+        setIfChanged(self, \.agentsByProject, agent.projectID, try await database.listAgents(projectID: agent.projectID))
     }
 
     /// A task ID always retries the original. Explicit new chat turns carry a prompt instead.
@@ -634,7 +628,7 @@ extension HelmControlPlane {
     }
 
     private func handleIncomingAgentMail(_ mail: AgentMailMessage) async {
-        self.mailByProject[mail.projectID] = (try? await database.listProjectMail(projectID: mail.projectID, limit: 60)) ?? []
+        setIfChanged(self, \.mailByProject, mail.projectID, (try? await database.listProjectMail(projectID: mail.projectID, limit: 60)) ?? [])
         // Wake idle target agent asynchronously so peer-to-peer mailbox works without blocking sender
         let agents = (try? await database.listAgents(projectID: mail.projectID)) ?? []
         guard let target = agents.first(where: { $0.id == mail.toAgentID }),
@@ -668,7 +662,7 @@ extension HelmControlPlane {
             dedupKey: "agent_ask:\(agentID.uuidString):\(question.prefix(48))"
         )
         _ = try await gate.triggerHold(alert: alert)
-        self.openExceptionsByProject[projectID] = try await database.listExceptions(projectID: projectID, openOnly: true)
+        setIfChanged(self, \.openExceptionsByProject, projectID, try await database.listExceptions(projectID: projectID, openOnly: true))
     }
 
     private func handleRemoteDispatchCompletion(
@@ -746,11 +740,11 @@ extension HelmControlPlane {
     }
 
     private func refreshProjectFleetState(projectID: UUID) async throws {
-        self.workLedgerByProject[projectID] = try await database.listWorkLedger(projectID: projectID, afterSeq: 0, limit: 60)
-        self.mailByProject[projectID] = try await database.listProjectMail(projectID: projectID, limit: 60)
-        self.chatMessagesByProject[projectID] = try await database.listChatMessages(projectID: projectID, channel: nil, limit: 200)
-        self.tasksByProject[projectID] = try await database.listTasks(projectID: projectID)
-        self.openExceptionsByProject[projectID] = try await database.listExceptions(projectID: projectID, openOnly: true)
+        setIfChanged(self, \.workLedgerByProject, projectID, try await database.listWorkLedger(projectID: projectID, afterSeq: 0, limit: 60))
+        setIfChanged(self, \.mailByProject, projectID, try await database.listProjectMail(projectID: projectID, limit: 60))
+        setIfChanged(self, \.chatMessagesByProject, projectID, try await database.listChatMessages(projectID: projectID, channel: nil, limit: 200))
+        setIfChanged(self, \.tasksByProject, projectID, try await database.listTasks(projectID: projectID))
+        setIfChanged(self, \.openExceptionsByProject, projectID, try await database.listExceptions(projectID: projectID, openOnly: true))
         try await reloadMachines()
     }
 }

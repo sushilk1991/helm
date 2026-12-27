@@ -41,15 +41,18 @@ public struct AgentCharacterCanvas: View {
         systemReduceMotion || forcedReduceMotion
     }
 
-    private var shouldAnimate: Bool {
+    /// Nil when nothing moves. Calm bots only bob by a fraction of a pixel per tick and blink for 0.14 s, so 8 fps shows it all.
+    private var framesPerSecond: Double? {
         guard !effectiveReduceMotion, !isOccluded, staticPhaseOverride == nil else {
-            return false
+            return nil
         }
         switch state {
-        case .idle, .thinking, .browsing, .executing, .completed, .exception:
-            return true
+        case .thinking, .browsing, .executing, .exception:
+            return 24
+        case .idle, .completed:
+            return 8
         case .waiting, .paused:
-            return false
+            return nil
         }
     }
 
@@ -82,8 +85,8 @@ public struct AgentCharacterCanvas: View {
                     .frame(width: size, height: size)
             }
 
-            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { timeline in
-                let elapsed = staticPhaseOverride ?? (shouldAnimate ? timeline.date.timeIntervalSinceReferenceDate : 0)
+            TimelineView(BotClock(framesPerSecond: framesPerSecond)) { timeline in
+                let elapsed = staticPhaseOverride ?? (framesPerSecond == nil ? 0 : timeline.date.timeIntervalSinceReferenceDate)
                 let botSize = showStageBacking ? size * 0.74 : size
                 Canvas { context, canvasSize in
                     renderBot(
@@ -455,5 +458,21 @@ public struct AgentCharacterCanvas: View {
         let start = hex.index(hex.startIndex, offsetBy: startIdx)
         let end = hex.index(start, offsetBy: 2)
         return UInt8(hex[start..<end], radix: 16) ?? 128
+    }
+}
+
+/// Ticks every bot on the same instants. Each tick lays out the whole window, so bots on their own clocks multiply that cost.
+struct BotClock: TimelineSchedule {
+    let framesPerSecond: Double?
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> AnyIterator<Date> {
+        guard let framesPerSecond else {
+            return AnyIterator(CollectionOfOne(startDate).makeIterator())
+        }
+        var tick = (startDate.timeIntervalSinceReferenceDate * framesPerSecond).rounded(.down)
+        return AnyIterator {
+            defer { tick += 1 }
+            return Date(timeIntervalSinceReferenceDate: tick / framesPerSecond)
+        }
     }
 }

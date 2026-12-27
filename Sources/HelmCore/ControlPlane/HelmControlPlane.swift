@@ -519,7 +519,7 @@ public final class HelmControlPlane: Sendable {
             throw ControlPlaneError.projectNotFound(projectID)
         }
         let list = try await database.listAgents(projectID: projectID)
-        self.agentsByProject[projectID] = list
+        setIfChanged(self, \.agentsByProject, projectID, list)
         return list
     }
 
@@ -528,7 +528,7 @@ public final class HelmControlPlane: Sendable {
             throw ControlPlaneError.projectNotFound(projectID)
         }
         let list = try await database.listTasks(projectID: projectID)
-        self.tasksByProject[projectID] = list
+        setIfChanged(self, \.tasksByProject, projectID, list)
         return list
     }
 
@@ -546,7 +546,7 @@ public final class HelmControlPlane: Sendable {
         }
         let list = try await database.listExceptions(projectID: projectID, openOnly: openOnly)
         if openOnly {
-            self.openExceptionsByProject[projectID] = list
+            setIfChanged(self, \.openExceptionsByProject, projectID, list)
         }
         return list
     }
@@ -632,7 +632,7 @@ public final class HelmControlPlane: Sendable {
             limit: limit
         )
         if channel == nil {
-            self.chatMessagesByProject[projectID] = messages
+            setIfChanged(self, \.chatMessagesByProject, projectID, messages)
         }
         return messages
     }
@@ -856,7 +856,7 @@ public final class HelmControlPlane: Sendable {
             limit: limit
         )
         if agentID == nil {
-            self.workFeedByProject[projectID] = entries
+            setIfChanged(self, \.workFeedByProject, projectID, entries)
         }
         return entries
     }
@@ -915,14 +915,14 @@ public final class HelmControlPlane: Sendable {
         let loaded = try await database.listProjects()
         self.projects = loaded
         for project in loaded {
-            self.agentsByProject[project.id] = try await database.listAgents(projectID: project.id)
-            self.tasksByProject[project.id] = try await database.listTasks(projectID: project.id)
-            self.openExceptionsByProject[project.id] = try await database.listExceptions(projectID: project.id, openOnly: true)
-            self.chatMessagesByProject[project.id] = try await database.listChatMessages(projectID: project.id, channel: nil, limit: 200)
-            self.workFeedByProject[project.id] = try await database.listAgentWorkEntries(projectID: project.id, agentID: nil, limit: 200)
-            self.routinesByProject[project.id] = try await database.listRoutines(projectID: project.id)
-            self.workLedgerByProject[project.id] = try await database.listWorkLedger(projectID: project.id, afterSeq: 0, limit: 60)
-            self.mailByProject[project.id] = try await database.listProjectMail(projectID: project.id, limit: 60)
+            setIfChanged(self, \.agentsByProject, project.id, try await database.listAgents(projectID: project.id))
+            setIfChanged(self, \.tasksByProject, project.id, try await database.listTasks(projectID: project.id))
+            setIfChanged(self, \.openExceptionsByProject, project.id, try await database.listExceptions(projectID: project.id, openOnly: true))
+            setIfChanged(self, \.chatMessagesByProject, project.id, try await database.listChatMessages(projectID: project.id, channel: nil, limit: 200))
+            setIfChanged(self, \.workFeedByProject, project.id, try await database.listAgentWorkEntries(projectID: project.id, agentID: nil, limit: 200))
+            setIfChanged(self, \.routinesByProject, project.id, try await database.listRoutines(projectID: project.id))
+            setIfChanged(self, \.workLedgerByProject, project.id, try await database.listWorkLedger(projectID: project.id, afterSeq: 0, limit: 60))
+            setIfChanged(self, \.mailByProject, project.id, try await database.listProjectMail(projectID: project.id, limit: 60))
         }
         self.machines = try await database.listMachines()
     }
@@ -950,14 +950,14 @@ public final class HelmControlPlane: Sendable {
 
     func refreshSnapshots(projectID: UUID) async throws {
         self.projects = try await database.listProjects()
-        self.agentsByProject[projectID] = try await database.listAgents(projectID: projectID)
-        self.tasksByProject[projectID] = try await database.listTasks(projectID: projectID)
-        self.openExceptionsByProject[projectID] = try await database.listExceptions(projectID: projectID, openOnly: true)
-        self.chatMessagesByProject[projectID] = try await database.listChatMessages(projectID: projectID, channel: nil, limit: 200)
-        self.workFeedByProject[projectID] = try await database.listAgentWorkEntries(projectID: projectID, agentID: nil, limit: 200)
-        self.routinesByProject[projectID] = try await database.listRoutines(projectID: projectID)
-        self.workLedgerByProject[projectID] = try await database.listWorkLedger(projectID: projectID, afterSeq: 0, limit: 60)
-        self.mailByProject[projectID] = try await database.listProjectMail(projectID: projectID, limit: 60)
+        setIfChanged(self, \.agentsByProject, projectID, try await database.listAgents(projectID: projectID))
+        setIfChanged(self, \.tasksByProject, projectID, try await database.listTasks(projectID: projectID))
+        setIfChanged(self, \.openExceptionsByProject, projectID, try await database.listExceptions(projectID: projectID, openOnly: true))
+        setIfChanged(self, \.chatMessagesByProject, projectID, try await database.listChatMessages(projectID: projectID, channel: nil, limit: 200))
+        setIfChanged(self, \.workFeedByProject, projectID, try await database.listAgentWorkEntries(projectID: projectID, agentID: nil, limit: 200))
+        setIfChanged(self, \.routinesByProject, projectID, try await database.listRoutines(projectID: projectID))
+        setIfChanged(self, \.workLedgerByProject, projectID, try await database.listWorkLedger(projectID: projectID, afterSeq: 0, limit: 60))
+        setIfChanged(self, \.mailByProject, projectID, try await database.listProjectMail(projectID: projectID, limit: 60))
         self.machines = try await database.listMachines()
     }
 
@@ -1057,7 +1057,7 @@ public final class HelmControlPlane: Sendable {
             throw ControlPlaneError.projectNotFound(projectID)
         }
         let list = try await database.listRoutines(projectID: projectID)
-        self.routinesByProject[projectID] = list
+        setIfChanged(self, \.routinesByProject, projectID, list)
         return list
     }
 

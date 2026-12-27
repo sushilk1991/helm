@@ -62,13 +62,6 @@ public enum CLIAuthProviderKind: String, Codable, Sendable, CaseIterable, Identi
         }
     }
 
-    public var supportsIsolatedProfile: Bool {
-        switch self {
-        case .claude, .codex, .pi: return true
-        case .agy: return false
-        }
-    }
-
     public var supportsBrowserOAuth: Bool {
         switch self {
         case .claude, .codex, .agy: return true

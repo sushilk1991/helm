@@ -154,9 +154,6 @@ public final class HelmWorkspaceStore {
     public var canvasMode: ProjectCanvasMode = .chat
     public var showAgentConfigSheet: Bool = false
     public var showExceptionsDrawer: Bool = false
-    /// Off by default so the workspace shows only what needs attention; toggling on reveals
-    /// live cross-machine session steps, shared Work Ledger, and teammate mailbox activity.
-    public var showAdvancedActivity: Bool = false
     public var isConnectedAsRemoteNode: Bool = false
     public var connectedRemoteHubURL: String? = nil
     public var connectedRemoteHubName: String? = nil
@@ -242,6 +239,8 @@ public final class HelmWorkspaceStore {
     private var routineSchedulerTask: Task<Void, Never>?
     private var pendingStartProjectIDs: Set<UUID> = []
     private var pollingGraceDeadline: Date?
+    /// The database state the last poll showed; a failed refresh clears it so the next poll reads again.
+    private var lastPolledRevision: HelmDatabase.Revision?
     private var lastSteadyEventIDByProject: [UUID: UUID] = [:]
     private var lastExecutionEventIDByProject: [UUID: UUID] = [:]
     private var lastBrowserEventIDByProject: [UUID: UUID] = [:]
@@ -507,12 +506,6 @@ public final class HelmWorkspaceStore {
         return controlPlane.openExceptionsByProject[project.id] ?? []
     }
 
-    public var allOpenExceptions: [(project: Project, alert: ExceptionAlert)] {
-        controlPlane.projects.flatMap { project in
-            (controlPlane.openExceptionsByProject[project.id] ?? []).map { (project, $0) }
-        }
-    }
-
     public var totalOpenExceptionCount: Int {
         controlPlane.openExceptionsByProject.values.reduce(0) { $0 + $1.count }
     }
@@ -534,11 +527,6 @@ public final class HelmWorkspaceStore {
     public var selectedProjectEvents: [RunEvent] {
         guard let project = selectedProject else { return [] }
         return eventsByProject[project.id] ?? []
-    }
-
-    public var selectedProjectArtifacts: [ArtifactRecord] {
-        guard let project = selectedProject else { return [] }
-        return artifactsByProject[project.id] ?? []
     }
 
     public var selectedAgentPrivateMemory: [SharedStateEntry] {
@@ -566,10 +554,6 @@ public final class HelmWorkspaceStore {
 
     public var selectedProjectActiveTasks: [DelegatedTask] {
         selectedProjectTasks.filter { $0.status == .running }
-    }
-
-    public var selectedProjectLatestEvent: RunEvent? {
-        selectedProjectEvents.last
     }
 
     public var selectedChatChannel: ChatChannelKind {
@@ -899,11 +883,6 @@ public final class HelmWorkspaceStore {
         return controlPlane.workLedgerByProject[project.id] ?? []
     }
 
-    public var selectedProjectMail: [AgentMailMessage] {
-        guard let project = selectedProject else { return [] }
-        return controlPlane.mailByProject[project.id] ?? []
-    }
-
     public var activeLiveDispatches: [LiveDispatchActivity] {
         controlPlane.liveActivities
     }
@@ -1039,12 +1018,30 @@ public final class HelmWorkspaceStore {
                 }
             }
 
-            routinesByProject[projectID] = (try? await controlPlane.listRoutines(projectID: projectID)) ?? routinesByProject[projectID] ?? []
-            sharedStateByProject[projectID] = shared
-            eventsByProject[projectID] = events
-            artifactsByProject[projectID] = artifacts
-            chatMessagesByProject[projectID] = chatMessages
-            workFeedByProject[projectID] = workEntries
+            var privateMemory: [UUID: [SharedStateEntry]] = [:]
+            for agent in controlPlane.agentsByProject[projectID] ?? [] {
+                privateMemory[agent.id] = try await controlPlane.database.listSharedState(
+                    projectID: projectID,
+                    scope: .agentPrivate,
+                    ownerAgentID: agent.id
+                )
+            }
+
+            // Everything that can fail is read above, so a failed refresh publishes nothing and the retry sees every change.
+            if let routines = try? await controlPlane.listRoutines(projectID: projectID) {
+                setIfChanged(self, \.routinesByProject, projectID, routines)
+            } else {
+                lastPolledRevision = nil
+            }
+            for (agentID, entries) in privateMemory {
+                setIfChanged(self, \.privateMemoryByAgent, agentID, entries)
+            }
+            let eventsChanged = eventsByProject[projectID] != events
+            setIfChanged(self, \.sharedStateByProject, projectID, shared)
+            setIfChanged(self, \.eventsByProject, projectID, events)
+            setIfChanged(self, \.artifactsByProject, projectID, artifacts)
+            setIfChanged(self, \.chatMessagesByProject, projectID, chatMessages)
+            setIfChanged(self, \.workFeedByProject, projectID, workEntries)
 
             if let pending = pendingChatMessagesByProject[projectID], !pending.isEmpty {
                 let remaining = Self.unpersistedPendingMessages(
@@ -1058,20 +1055,12 @@ public final class HelmWorkspaceStore {
                     pendingBaselineIDsByMessageID.removeValue(forKey: removed.id)
                     exactIDPendingMessageIDs.remove(removed.id)
                 }
-                pendingChatMessagesByProject[projectID] = remaining.isEmpty ? nil : remaining
+                if remaining != pending {
+                    pendingChatMessagesByProject[projectID] = remaining.isEmpty ? nil : remaining
+                }
             }
 
-            let agents = controlPlane.agentsByProject[projectID] ?? []
-            for agent in agents {
-                let priv = try await controlPlane.database.listSharedState(
-                    projectID: projectID,
-                    scope: .agentPrivate,
-                    ownerAgentID: agent.id
-                )
-                privateMemoryByAgent[agent.id] = priv
-            }
-
-            if let latestHeartbeat = events.last(where: { $0.kind == .heartbeatSteadyOK }) {
+            if eventsChanged, let latestHeartbeat = events.last(where: { $0.kind == .heartbeatSteadyOK }) {
                 if lastSteadyEventIDByProject[projectID] != latestHeartbeat.id {
                     lastSteadyEventIDByProject[projectID] = latestHeartbeat.id
                     horizonPingCounterByProject[projectID, default: 0] += 1
@@ -1081,7 +1070,7 @@ public final class HelmWorkspaceStore {
             let decoder = HelmJSON.makeDecoder()
             var sawExec = false
             var sawBrowser = false
-            for event in events.reversed() where event.kind == .toolExecuted {
+            for event in events.reversed() where eventsChanged && event.kind == .toolExecuted {
                 guard let payload = event.payloadJSON, let data = payload.data(using: .utf8) else { continue }
                 if !sawExec, let execResult = try? decoder.decode(ExecutionResult.self, from: data) {
                     sawExec = true
@@ -1106,6 +1095,7 @@ public final class HelmWorkspaceStore {
                 }
             }
         } catch {
+            lastPolledRevision = nil
             bannerErrorMessage = error.localizedDescription
         }
     }
@@ -1193,36 +1183,6 @@ public final class HelmWorkspaceStore {
         selectTask(taskID)
     }
 
-    /// Legacy drawer entry point, now routed to the full-width canvas or the agent sheet.
-    public func openDrawer(tab: InspectorTab) {
-        switch tab {
-        case .agent:
-            if let agent = selectedAgent {
-                inspectAgent(agent.id)
-            } else {
-                inspectorTab = .agent
-                isInspectorVisible = true
-                showAgentConfigSheet = true
-            }
-        case .tasks:
-            if canvasMode == .tasks {
-                showProjectCanvas(.chat)
-                isInspectorVisible = false
-            } else {
-                showProjectCanvas(.tasks)
-                isInspectorVisible = true
-            }
-        case .activity:
-            if canvasMode == .memory {
-                showProjectCanvas(.chat)
-                isInspectorVisible = false
-            } else {
-                showProjectCanvas(.memory)
-                isInspectorVisible = true
-            }
-        }
-    }
-
     public func workEntries(forTaskID taskID: UUID) -> [AgentWorkEntry] {
         guard let project = selectedProject else { return [] }
         return (workFeedByProject[project.id] ?? [])
@@ -1297,16 +1257,21 @@ public final class HelmWorkspaceStore {
         pollingTask = nil
     }
 
-    private func pollRunningProjects() async -> Bool {
+    func pollRunningProjects() async -> Bool {
         do {
-            let list = try await controlPlane.listProjects()
-            for project in list {
-                if project.status == .running {
-                    pendingStartProjectIDs.remove(project.id)
+            // Read before the rows, so a write that lands during the refresh is picked up next tick.
+            let revision = try await controlPlane.database.revision()
+            if isConnectedAsRemoteNode || revision != lastPolledRevision {
+                let projects = try await controlPlane.listProjects()
+                lastPolledRevision = revision
+                for project in projects {
+                    await refreshProjectDetails(projectID: project.id, notifyExceptions: true)
                 }
-                await refreshProjectDetails(projectID: project.id, notifyExceptions: true)
             }
-            let hasRunning = list.contains { $0.status == .running }
+            for project in controlPlane.projects where project.status == .running {
+                pendingStartProjectIDs.remove(project.id)
+            }
+            let hasRunning = controlPlane.projects.contains { $0.status == .running }
             let withinGrace = !pendingStartProjectIDs.isEmpty && (pollingGraceDeadline.map { Date() < $0 } ?? false)
             return hasRunning || withinGrace
         } catch {

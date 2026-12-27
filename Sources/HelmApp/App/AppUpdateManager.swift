@@ -87,15 +87,6 @@ public enum HelmUpdateState: Equatable, Sendable {
         }
     }
 
-    public var hasUpdateAvailable: Bool {
-        switch self {
-        case .available, .waitingForIdle:
-            return true
-        default:
-            return false
-        }
-    }
-
     public var isBusy: Bool {
         switch self {
         case .checking, .downloading, .installing:

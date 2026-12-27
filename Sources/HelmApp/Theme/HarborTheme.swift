@@ -332,17 +332,6 @@ public extension AgentRole {
         case .specialist: return "Specialist"
         }
     }
-
-    var shortTagline: String {
-        switch self {
-        case .orchestrator: return "Delegates tasks & watches for exceptions"
-        case .researcher: return "Investigates specs & verifies facts"
-        case .coder: return "Writes & tests code in isolated VM"
-        case .browserAnalyst: return "Browses headlessly & reads via Vision OCR"
-        case .qaVerifier: return "Validates outputs & acceptance checks"
-        case .specialist: return "Focused specialist collaborating on shared state"
-        }
-    }
 }
 
 public extension LLMBackendKind {
@@ -382,18 +371,6 @@ public extension AgentCapability {
         case .proposeSharedState: return "Write Shared Memory"
         case .delegateTasks: return "Delegate Tasks"
         case .requestHumanDecision: return "Ask Human Approval"
-        }
-    }
-
-    var humanDescription: String {
-        switch self {
-        case .codeExec: return "Run shell commands & tests inside the isolated VM or Seatbelt sandbox"
-        case .browser: return "Open and click pages in a background headless Chrome session"
-        case .ocr: return "Read visible text & button coordinates via Apple Vision OCR"
-        case .readSharedState: return "See verified facts, rules, and findings shared by the crew"
-        case .proposeSharedState: return "Publish new facts and observations for other agents"
-        case .delegateTasks: return "Break goals into subtasks and assign work to specialists"
-        case .requestHumanDecision: return "Pause and alert you before risky or ambiguous actions"
         }
     }
 

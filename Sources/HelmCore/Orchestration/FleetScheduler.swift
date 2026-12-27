@@ -62,8 +62,6 @@ public struct FleetPlacementDecision: Sendable, Equatable {
         self.failure = failure
     }
 
-    public var isEligible: Bool { failure == nil }
-
     public var displayMachineName: String {
         machine?.name ?? "This Mac"
     }

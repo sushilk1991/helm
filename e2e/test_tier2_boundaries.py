@@ -25,7 +25,9 @@ from e2e_common import (
     TempWorkspace,
     UnbuiltTargetSkip,
     _filter_suite,
+    helm_chrome_pids,
     inspect_png,
+    leaked_since,
     require_feature_field,
     require_helm_app,
     require_helmctl,
@@ -70,33 +72,19 @@ def _closed_local_port() -> int:
     return port
 
 
-def _helm_chrome_pids() -> Set[int]:
-    proc = subprocess.run(
-        ["pgrep", "-f", "remote-debugging-port=0"],
-        capture_output=True,
-        text=True,
-        timeout=5.0,
-    )
-    pids: Set[int] = set()
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if line.isdigit():
-            pids.add(int(line))
-    return pids
-
-
-def _helm_power_assertions() -> List[str]:
+def _helm_power_assertions() -> Set[str]:
+    """Owner and assertion ID of each one; the rest of the line includes its changing age."""
     proc = subprocess.run(
         ["pmset", "-g", "assertions"],
         capture_output=True,
         text=True,
         timeout=5.0,
     )
-    return [
-        line.strip()
+    return {
+        line.split("]")[0].strip()
         for line in proc.stdout.splitlines()
         if "helm" in line.lower() and "prevent" in line.lower()
-    ]
+    }
 
 
 def _run_headless_snapshot(
@@ -459,7 +447,7 @@ class Tier2BoundaryTests(E2ETestCase):
     def test_T2_A_06_low_disk_guard_and_no_leaked_power_assertion(self) -> None:
         """T2-A-06 (E8): Simulated low-disk condition parks run safely and leaks no IOPMAssertion."""
         require_helmctl()
-        pre_assertions = set(_helm_power_assertions())
+        pre_assertions = _helm_power_assertions()
         with TempWorkspace() as ws:
             assert ws.ws_path is not None and ws.db_path is not None
             proj = run_helmctl(
@@ -510,11 +498,11 @@ class Tier2BoundaryTests(E2ETestCase):
             ).json
             self.assertIsInstance(listed, list)
             self.assertGreaterEqual(len(listed), 1)
-        post_assertions = set(_helm_power_assertions())
+        leaked = leaked_since(pre_assertions, _helm_power_assertions)
         self.assertEqual(
-            post_assertions - pre_assertions,
+            leaked,
             set(),
-            f"Leaked Helm IOPMAssertion(s): {post_assertions - pre_assertions}",
+            f"Leaked Helm IOPMAssertion(s): {leaked}",
         )
 
     # ------------------------------------------------------------------
@@ -1172,7 +1160,7 @@ class Tier2BoundaryTests(E2ETestCase):
     def test_T2_D_03_slow_endpoint_deadline_kills_worker_cleanly(self) -> None:
         """T2-D-03 (E6): Hung /slow endpoint times out at deadline with zero orphan Chrome PIDs."""
         require_helmctl()
-        pre_pids = _helm_chrome_pids()
+        pre_pids = helm_chrome_pids()
         with TempWorkspace() as ws, FixtureServer() as srv:
             assert ws.artifacts_dir is not None
             t0 = time.monotonic()
@@ -1198,12 +1186,11 @@ class Tier2BoundaryTests(E2ETestCase):
             self.assertFalse(guard.result["cursorMoved"])
             self.assertNotIn(res.returncode, (0, 69))
             self.assertLess(elapsed, 6.0, f"Browser timeout exceeded deadline: {elapsed:.2f}s")
-        time.sleep(0.2)
-        post_pids = _helm_chrome_pids()
+        orphans = leaked_since(pre_pids, helm_chrome_pids)
         self.assertEqual(
-            post_pids - pre_pids,
+            orphans,
             set(),
-            f"Orphan headless Chrome PIDs remained: {post_pids - pre_pids}",
+            f"Orphan headless Chrome PIDs remained: {orphans}",
         )
 
     def test_T2_D_04_passkey_refused_fast_no_os_sheet(self) -> None:

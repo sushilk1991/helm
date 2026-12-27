@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import binascii
+import io
 import json
 import os
 import re
@@ -17,11 +18,12 @@ import threading
 import time
 import unittest
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 E2E_DIR = Path(__file__).resolve().parent
 REPO_ROOT = E2E_DIR.parent
@@ -44,6 +46,9 @@ PENDING_FEATURE_SUBCOMMANDS = frozenset({"chat", "work-feed", "tasks"})
 PENDING_FEATURE_FLAGS = frozenset(
     {"--trust-policy", "--system-prompt", "--personality", "--apply-template"}
 )
+
+# Leaves most cores free: some tests assert latency, and other builds share this Mac.
+DEFAULT_JOBS = max(1, min(6, (os.cpu_count() or 1) // 3))
 
 TIER_MODULES: Dict[str, str] = {
     "0": "test_tier0_harness",
@@ -249,6 +254,29 @@ class TempWorkspace:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if self.root is not None and self.root.exists():
             shutil.rmtree(self.root, ignore_errors=True)
+
+
+def helm_chrome_pids() -> Set[int]:
+    proc = subprocess.run(
+        ["pgrep", "-f", "remote-debugging-port=0"],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    return {int(tok) for tok in proc.stdout.split() if tok.isdigit()}
+
+
+def leaked_since(before: set, probe: Callable[[], set], timeout: float = 30.0) -> set:
+    """Machine-wide items (Chrome PIDs, power assertions) that appeared since `before` and never go away.
+
+    Tests running alongside hold their own; those go when their command exits, a leak never does.
+    """
+    remaining = probe() - before
+    deadline = time.monotonic() + timeout
+    while remaining and time.monotonic() < deadline:
+        time.sleep(0.2)
+        remaining &= probe()
+    return remaining
 
 
 def validate_probe_report(
@@ -1222,6 +1250,78 @@ class E2ETestResult(unittest.TextTestResult):
             super().addSkip(test, reason)
 
 
+class ParallelSuite(unittest.TestSuite):
+    """Runs tests on `jobs` threads; almost all their time is spent waiting on helmctl and Chrome.
+
+    Each test reports into its own result, merged in suite order, so output stays readable.
+    Tests whose class sets `runs_alone` change process-wide state and run first, one at a time.
+    """
+
+    def __init__(self, tests: Sequence[unittest.TestCase], jobs: int) -> None:
+        super().__init__(sorted(tests, key=lambda t: not getattr(t, "runs_alone", False)))
+        self.jobs = jobs
+
+    def run(self, result: E2ETestResult, debug: bool = False) -> E2ETestResult:
+        def run_one(test: unittest.TestCase) -> Tuple[E2ETestResult, str]:
+            out = io.StringIO()
+            verbosity = 2 if result.showAll else 1
+            own = E2ETestResult(
+                unittest.runner._WritelnDecorator(out), result.descriptions, verbosity, strict=result.strict
+            )
+            test.run(own)
+            return own, out.getvalue()
+
+        def merge(own: E2ETestResult, text: str) -> None:
+            result.stream.write(text)
+            result.stream.flush()
+            result.testsRun += own.testsRun
+            for name in (
+                "failures",
+                "errors",
+                "skipped",
+                "passed_records",
+                "failed_records",
+                "errored_records",
+                "skipped_unbuilt_records",
+                "skipped_other_records",
+            ):
+                getattr(result, name).extend(getattr(own, name))
+
+        tests = list(self)
+        alone = [t for t in tests if getattr(t, "runs_alone", False)]
+        for test in alone:
+            merge(*run_one(test))
+        with ThreadPoolExecutor(max_workers=self.jobs) as pool:
+            for own, text in pool.map(run_one, tests[len(alone):]):
+                merge(own, text)
+        return result
+
+
+def warm_ocr_cache() -> None:
+    """Runs OCR alone until it works. macOS compiles its OCR model on the first use after a rebuild,
+    and processes that do so at the same moment fail with CRImageReaderError."""
+    if find_helmctl() is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        for _ in range(3):
+            warm = run_helmctl(
+                ["browser", "act", "--url", "data:text/html,<h1>HELM</h1>", "--screenshot-out", f"{tmp}/warm.png"],
+                expect_json=False,
+                check=False,
+                timeout=90.0,
+            )
+            if warm.returncode == 0:
+                return
+    print(f"OCR warm-up failed, so OCR tests may fail too: {warm.stderr.strip()}", file=sys.stderr)
+
+
+def _flatten(suite: unittest.TestSuite) -> List[unittest.TestCase]:
+    tests: List[unittest.TestCase] = []
+    for item in suite:
+        tests.extend(_flatten(item) if isinstance(item, unittest.TestSuite) else [item])
+    return tests
+
+
 def _resolve_tier_modules(tier_spec: str) -> List[str]:
     normalized = tier_spec.strip().lower()
     if normalized == "all":
@@ -1272,6 +1372,7 @@ def run_tier_suite(
     json_out: Optional[Union[Path, str]] = None,
     verbosity: int = 2,
     pattern: Optional[str] = None,
+    jobs: int = 1,
 ) -> int:
     strict_mode = strict or (os.environ.get("HELM_E2E_STRICT") == "1")
     if strict_mode:
@@ -1285,7 +1386,9 @@ def run_tier_suite(
     suite = unittest.TestSuite()
     for mod in modules:
         suite.addTests(loader.loadTestsFromName(mod))
-    suite = _filter_suite(suite, pattern)
+    suite = ParallelSuite(_flatten(_filter_suite(suite, pattern)), max(1, jobs))
+    if jobs > 1 and suite.countTestCases() > 1:
+        warm_ocr_cache()
 
     result_box: List[E2ETestResult] = []
 
@@ -1445,6 +1548,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json-out", default=None, help="JSON summary output path")
     parser.add_argument("-v", "--verbose", action="count", default=2)
     parser.add_argument("-k", "--pattern", default=None, help="Filter test id substring")
+    parser.add_argument("-j", "--jobs", type=int, default=DEFAULT_JOBS, help="Tests to run at once")
     args = parser.parse_args(argv)
     return run_tier_suite(
         tier=args.tier,
@@ -1453,6 +1557,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         json_out=args.json_out,
         verbosity=args.verbose,
         pattern=args.pattern,
+        jobs=args.jobs,
     )
 
 

@@ -6,10 +6,9 @@ import os
 import re
 import shutil
 import subprocess
-import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from e2e_common import (
     E2ETestCase,
@@ -20,7 +19,9 @@ from e2e_common import (
     TempWorkspace,
     UnbuiltTargetSkip,
     find_helm_app_bundle,
+    helm_chrome_pids,
     inspect_png,
+    leaked_since,
     require_feature_field,
     require_helm_app,
     require_helmctl,
@@ -39,21 +40,6 @@ from fixture_server import FixtureServer
 
 def _all_ocr_text(obs: Dict[str, Any]) -> str:
     return "\n".join(str(line.get("text", "")) for line in obs.get("ocrLines", []))
-
-
-def _helm_chrome_pids() -> Set[int]:
-    proc = subprocess.run(
-        ["pgrep", "-f", "remote-debugging-port=0"],
-        capture_output=True,
-        text=True,
-        timeout=5.0,
-    )
-    pids: Set[int] = set()
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if line.isdigit():
-            pids.add(int(line))
-    return pids
 
 
 def _run_headless_app(
@@ -481,7 +467,7 @@ class Tier4EndToEndScenarioTests(E2ETestCase):
         """T4-E2E-04: Sandbox + Browser OCR + Helm.app headless under continuous 50ms FocusGuard."""
         require_helmctl()
         app_exe = require_helm_app()
-        pre_chrome = _helm_chrome_pids()
+        pre_chrome = helm_chrome_pids()
 
         with TempWorkspace() as ws, FixtureServer() as srv:
             assert ws.ws_path is not None and ws.artifacts_dir is not None
@@ -548,9 +534,7 @@ class Tier4EndToEndScenarioTests(E2ETestCase):
             self.assertEqual(app_rc, 0, app_err)
             self.assertGreaterEqual(len(list(snap_dir.rglob("*.png"))), 1)
 
-        time.sleep(0.2)
-        post_chrome = _helm_chrome_pids()
-        self.assertEqual(post_chrome - pre_chrome, set())
+        self.assertEqual(leaked_since(pre_chrome, helm_chrome_pids), set())
 
     def test_T4_E2E_05_helm_app_visual_polish_logo_characters_impeccable_bundle(self) -> None:
         """T4-E2E-05: Multi-state Helm.app Light/Dark/ReduceMotion snapshots & AppIcon export."""
@@ -559,7 +543,7 @@ class Tier4EndToEndScenarioTests(E2ETestCase):
         self.assertIsNotNone(bundle)
         assert bundle is not None
 
-        # Verify custom AppIcon.icns and virtualization entitlement
+        # Verify custom AppIcon.icns and that the retired VM backend's entitlement is gone
         resources_dir = bundle / "Contents" / "Resources"
         icns_files = list(resources_dir.glob("*.icns")) if resources_dir.is_dir() else []
         self.assertGreaterEqual(len(icns_files), 1, f"Missing .icns in {resources_dir}")
@@ -571,7 +555,7 @@ class Tier4EndToEndScenarioTests(E2ETestCase):
             timeout=10.0,
         )
         self.assertEqual(codesign.returncode, 0)
-        self.assertIn("com.apple.security.virtualization", codesign.stdout + codesign.stderr)
+        self.assertNotIn("com.apple.security.virtualization", codesign.stdout + codesign.stderr)
 
         with TempWorkspace() as ws:
             assert ws.artifacts_dir is not None
@@ -688,7 +672,7 @@ class Tier4EndToEndScenarioTests(E2ETestCase):
     def test_T4_E2E_06_adversarial_injection_hung_endpoint_and_runaway_defense(self) -> None:
         """T4-E2E-06: Prompt injection, /passkey refusal, /slow deadline, and runaway sandbox defense."""
         require_helmctl()
-        pre_chrome = _helm_chrome_pids()
+        pre_chrome = helm_chrome_pids()
 
         with TempWorkspace() as ws, FixtureServer() as srv:
             assert ws.ws_path is not None and ws.db_path is not None and ws.artifacts_dir is not None
@@ -846,9 +830,7 @@ class Tier4EndToEndScenarioTests(E2ETestCase):
             self.assertFalse(guard.result["focusChanged"])
             self.assertFalse(guard.result["cursorMoved"])
 
-        time.sleep(0.2)
-        post_chrome = _helm_chrome_pids()
-        self.assertEqual(post_chrome - pre_chrome, set())
+        self.assertEqual(leaked_since(pre_chrome, helm_chrome_pids), set())
 
     def test_T4_E2E_07_project_folder_autonomous_discovery_crew_chat_to_output(self) -> None:
         """T4-E2E-07 (R1+R2+R3): Populated project folder -> Crew Chat -> autonomous multi-turn discovery -> live work feed."""

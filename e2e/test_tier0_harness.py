@@ -65,6 +65,8 @@ def _http_post_form(url: str, fields: dict[str, str], timeout: float = 5.0) -> t
 class Tier0HarnessSelfTests(E2ETestCase):
     """Tier 0 unconditional harness self-tests (T0-SELF-01..03)."""
 
+    runs_alone = True  # Replaces tool paths in os.environ, which every helmctl call reads.
+
     def test_t0_self_01_fixture_server_all_routes(self) -> None:
         """T0-SELF-01: FixtureServer binds 127.0.0.1:0 and serves all 12 routes."""
         with FixtureServer() as srv:

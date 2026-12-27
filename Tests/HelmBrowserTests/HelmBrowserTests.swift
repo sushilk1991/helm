@@ -317,7 +317,8 @@ private func tempHelmEntries(prefixes: [String]) -> Set<String> {
     })
 }
 
-// MARK: - HelmBrowserTests
+// MARK: - Suites
+// Each suite drives one Chrome at a time; the suites run alongside each other.
 
 @Suite("HelmBrowser Headless Chrome CDP + Vision OCR", .serialized)
 struct HelmBrowserTests {
@@ -457,7 +458,10 @@ struct HelmBrowserTests {
 
         await tool.closeSession(sid)
     }
+}
 
+@Suite("HelmBrowser page handling and form input", .serialized)
+struct HelmBrowserPageTests {
     @Test("5. Missing OCR target throws ocrTargetNotFound without clicking (0,0)")
     func missingOCRTargetThrowsWithoutClickingOrigin() async throws {
         let server = try await LocalBrowserFixtureServer.start()
@@ -525,13 +529,70 @@ struct HelmBrowserTests {
         await tool.closeSession(sid)
     }
 
+    @Test("11. typeText with submit: true submits /form, /form-nobutton, and /form-spa (preventDefault) exactly once per call")
+    func typeTextWithSubmitTrueSubmitsForm() async throws {
+        let server = try await LocalBrowserFixtureServer.start()
+        defer { server.stop() }
+        let tool = BrowseReadActTool()
+        let sid = try await tool.openSession(projectID: UUID())
+        let tmpDir = FileManager.default.temporaryDirectory
+
+        // 11a. Standard GET form submission
+        _ = try await tool.perform(.navigate(url: "\(server.baseURL)/form"), sessionID: sid, timeoutSeconds: 30)
+        _ = try await tool.perform(.typeText(selectorOrOCR: "code", text: "SUB99", submit: false), sessionID: sid, timeoutSeconds: 30)
+        let resultObs = try await tool.perform(.typeText(selectorOrOCR: "note", text: "ENTER_OK", submit: true), sessionID: sid, timeoutSeconds: 30)
+
+        #expect(resultObs.url.contains("/result"))
+        let ocrText = resultObs.ocrLines.map(\.text).joined(separator: " ")
+        #expect(ocrText.contains("ORDER CONFIRMED"))
+        #expect(ocrText.contains("SUB99"))
+        #expect(ocrText.contains("ENTER_OK"))
+
+        // 11b. Buttonless multi-input form fallback (requestSubmit)
+        _ = try await tool.perform(.navigate(url: "\(server.baseURL)/form-nobutton"), sessionID: sid, timeoutSeconds: 30)
+        _ = try await tool.perform(.typeText(selectorOrOCR: "code", text: "NB77", submit: false), sessionID: sid, timeoutSeconds: 30)
+        let nbResultObs = try await tool.perform(.typeText(selectorOrOCR: "note", text: "FALLBACK_OK", submit: true), sessionID: sid, timeoutSeconds: 30)
+        #expect(nbResultObs.url.contains("/result"))
+        let nbOCRText = nbResultObs.ocrLines.map(\.text).joined(separator: " ")
+        #expect(nbOCRText.contains("ORDER CONFIRMED"))
+        #expect(nbOCRText.contains("NB77"))
+        #expect(nbOCRText.contains("FALLBACK_OK"))
+
+        // 11c. SPA preventDefault() form must submit exactly once per typeText(..., submit: true)
+        _ = try await tool.perform(.navigate(url: "\(server.baseURL)/form-spa"), sessionID: sid, timeoutSeconds: 30)
+        let spaObs1 = try await tool.perform(.typeText(selectorOrOCR: "q", text: "HELLO_SPA", submit: true), sessionID: sid, timeoutSeconds: 30)
+        #expect(spaObs1.url.hasSuffix("/form-spa"))
+        let spaCheck1 = try await tool.performDetailed(
+            .evaluateJS(script: "document.getElementById('spa-out').textContent + '|CLEAN=' + (!('__helmSawFormSubmit' in window) && !('__helmSubmitCleanup' in window))"),
+            sessionID: sid,
+            timeoutSeconds: 30
+        )
+        #expect(spaCheck1.evalResult == "CNT=1|VAL=HELLO_SPA|CLEAN=true")
+
+        // Second submission on the same SPA form must increment once more to CNT=2
+        let spaObs2 = try await tool.perform(.typeText(selectorOrOCR: "q", text: "HELLO_TWO", submit: true), sessionID: sid, timeoutSeconds: 30)
+        #expect(spaObs2.url.hasSuffix("/form-spa"))
+        let spaCheck2 = try await tool.performDetailed(
+            .evaluateJS(script: "document.getElementById('spa-out').textContent + '|CLEAN=' + (!('__helmSawFormSubmit' in window) && !('__helmSubmitCleanup' in window))"),
+            sessionID: sid,
+            timeoutSeconds: 30
+        )
+        #expect(spaCheck2.evalResult == "CNT=2|VAL=HELLO_TWO|CLEAN=true")
+
+        await tool.closeSession(sid)
+        #expect(!FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("helm_chrome_\(sid.uuidString)").path))
+        #expect(!FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("helm_browser_artifacts_\(sid.uuidString)").path))
+    }
+}
+
+@Suite("HelmBrowser session cleanup and host isolation", .serialized)
+struct HelmBrowserSessionTests {
     @Test("8. /slow endpoint deadline timeout and task cancellation clean up Chrome process group, profile dir, and artifact dir")
     func slowEndpointTimeoutKillsProcessGroupZeroOrphans() async throws {
         let server = try await LocalBrowserFixtureServer.start()
         defer { server.stop() }
         let tool = BrowseReadActTool()
         let tmpDir = FileManager.default.temporaryDirectory
-        let baselineDirs = tempHelmEntries(prefixes: ["helm_chrome_", "helm_browser_artifacts_"])
 
         // 8a. Deadline timeout path
         let sid = try await tool.openSession(projectID: UUID())
@@ -581,9 +642,6 @@ struct HelmBrowserTests {
         #expect(chromeProcessesMatching(sessionID: sidCancel).isEmpty)
         #expect(!FileManager.default.fileExists(atPath: cancelChromeDir.path))
         #expect(!FileManager.default.fileExists(atPath: cancelArtifactDir.path))
-
-        let postDirs = tempHelmEntries(prefixes: ["helm_chrome_", "helm_browser_artifacts_"])
-        #expect(postDirs.subtracting(baselineDirs).isEmpty)
     }
 
     @Test("9. Headless Chrome + OCR never moves host cursor or changes NSWorkspace frontmostApplication")
@@ -613,7 +671,10 @@ struct HelmBrowserTests {
             #expect(abs(b.y - a.y) < 0.001)
         }
     }
+}
 
+@Suite("helmctl browser CLI", .serialized)
+struct HelmBrowserCLITests {
     @Test("10. helmctl browser act CLI handles repeated --type, --click-ocr, plain screenshotPNGPath, passkeyRejected, and non-zero failure exits")
     func helmctlBrowserActCLIContract() async throws {
         let packageRoot = URL(fileURLWithPath: #filePath)
@@ -722,62 +783,15 @@ struct HelmBrowserTests {
             #expect(tightRes.stderr.contains("error"))
         }
 
-        let postErrorEntries = tempHelmEntries(prefixes: ["helm_chrome_", "helm_browser_artifacts_", "helm_browser_shot_"])
-        #expect(postErrorEntries.subtracting(preErrorEntries).isEmpty)
-    }
-
-    @Test("11. typeText with submit: true submits /form, /form-nobutton, and /form-spa (preventDefault) exactly once per call")
-    func typeTextWithSubmitTrueSubmitsForm() async throws {
-        let server = try await LocalBrowserFixtureServer.start()
-        defer { server.stop() }
-        let tool = BrowseReadActTool()
-        let sid = try await tool.openSession(projectID: UUID())
-        let tmpDir = FileManager.default.temporaryDirectory
-
-        // 11a. Standard GET form submission
-        _ = try await tool.perform(.navigate(url: "\(server.baseURL)/form"), sessionID: sid, timeoutSeconds: 30)
-        _ = try await tool.perform(.typeText(selectorOrOCR: "code", text: "SUB99", submit: false), sessionID: sid, timeoutSeconds: 30)
-        let resultObs = try await tool.perform(.typeText(selectorOrOCR: "note", text: "ENTER_OK", submit: true), sessionID: sid, timeoutSeconds: 30)
-
-        #expect(resultObs.url.contains("/result"))
-        let ocrText = resultObs.ocrLines.map(\.text).joined(separator: " ")
-        #expect(ocrText.contains("ORDER CONFIRMED"))
-        #expect(ocrText.contains("SUB99"))
-        #expect(ocrText.contains("ENTER_OK"))
-
-        // 11b. Buttonless multi-input form fallback (requestSubmit)
-        _ = try await tool.perform(.navigate(url: "\(server.baseURL)/form-nobutton"), sessionID: sid, timeoutSeconds: 30)
-        _ = try await tool.perform(.typeText(selectorOrOCR: "code", text: "NB77", submit: false), sessionID: sid, timeoutSeconds: 30)
-        let nbResultObs = try await tool.perform(.typeText(selectorOrOCR: "note", text: "FALLBACK_OK", submit: true), sessionID: sid, timeoutSeconds: 30)
-        #expect(nbResultObs.url.contains("/result"))
-        let nbOCRText = nbResultObs.ocrLines.map(\.text).joined(separator: " ")
-        #expect(nbOCRText.contains("ORDER CONFIRMED"))
-        #expect(nbOCRText.contains("NB77"))
-        #expect(nbOCRText.contains("FALLBACK_OK"))
-
-        // 11c. SPA preventDefault() form must submit exactly once per typeText(..., submit: true)
-        _ = try await tool.perform(.navigate(url: "\(server.baseURL)/form-spa"), sessionID: sid, timeoutSeconds: 30)
-        let spaObs1 = try await tool.perform(.typeText(selectorOrOCR: "q", text: "HELLO_SPA", submit: true), sessionID: sid, timeoutSeconds: 30)
-        #expect(spaObs1.url.hasSuffix("/form-spa"))
-        let spaCheck1 = try await tool.performDetailed(
-            .evaluateJS(script: "document.getElementById('spa-out').textContent + '|CLEAN=' + (!('__helmSawFormSubmit' in window) && !('__helmSubmitCleanup' in window))"),
-            sessionID: sid,
-            timeoutSeconds: 30
-        )
-        #expect(spaCheck1.evalResult == "CNT=1|VAL=HELLO_SPA|CLEAN=true")
-
-        // Second submission on the same SPA form must increment once more to CNT=2
-        let spaObs2 = try await tool.perform(.typeText(selectorOrOCR: "q", text: "HELLO_TWO", submit: true), sessionID: sid, timeoutSeconds: 30)
-        #expect(spaObs2.url.hasSuffix("/form-spa"))
-        let spaCheck2 = try await tool.performDetailed(
-            .evaluateJS(script: "document.getElementById('spa-out').textContent + '|CLEAN=' + (!('__helmSawFormSubmit' in window) && !('__helmSubmitCleanup' in window))"),
-            sessionID: sid,
-            timeoutSeconds: 30
-        )
-        #expect(spaCheck2.evalResult == "CNT=2|VAL=HELLO_TWO|CLEAN=true")
-
-        await tool.closeSession(sid)
-        #expect(!FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("helm_chrome_\(sid.uuidString)").path))
-        #expect(!FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("helm_browser_artifacts_\(sid.uuidString)").path))
+        // Suites running alongside own live sessions in the same temp folder. Theirs disappear when
+        // they close; anything the exited CLI leaked never does.
+        let prefixes = ["helm_chrome_", "helm_browser_artifacts_", "helm_browser_shot_"]
+        var leaked = tempHelmEntries(prefixes: prefixes).subtracting(preErrorEntries)
+        let leakDeadline = ContinuousClock.now + .seconds(30)
+        while !leaked.isEmpty, ContinuousClock.now < leakDeadline {
+            try await Task.sleep(for: .milliseconds(200))
+            leaked.formIntersection(tempHelmEntries(prefixes: prefixes))
+        }
+        #expect(leaked.isEmpty)
     }
 }

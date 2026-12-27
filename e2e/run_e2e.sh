@@ -13,6 +13,7 @@ JSON_OUT=""
 PATTERN=""
 VERBOSITY=2
 NO_BATON=0
+JOBS=""
 
 usage() {
   cat <<'EOF'
@@ -23,6 +24,7 @@ Options:
   --allow-unbuilt          Exit 0 when SKIP_UNBUILT > 0 and FAIL == 0
   --strict                 Treat SKIP_UNBUILT as FAIL (same as HELM_E2E_STRICT=1)
   --json-out <path>        Write JSON summary report to <path> (default: e2e/.reports/latest.json)
+  -j, --jobs <n>           Tests to run at once (default: up to 6, by core count)
   --no-baton               Run swiftc/python3 directly without wrapping in baton
   -k, --pattern <substr>   Filter test IDs by substring
   -v, --verbose            Increase verbosity
@@ -53,6 +55,11 @@ while (( $# > 0 )); do
     --json-out)
       (( $# >= 2 )) || { echo "Missing value for --json-out" >&2; exit 1; }
       JSON_OUT="$2"
+      shift 2
+      ;;
+    -j|--jobs)
+      (( $# >= 2 )) || { echo "Missing value for $1" >&2; exit 1; }
+      JOBS="$2"
       shift 2
       ;;
     --no-baton)
@@ -109,6 +116,9 @@ if (( STRICT == 1 )); then
 fi
 if [[ -n "${JSON_OUT}" ]]; then
   PY_ARGS+=(--json-out "${JSON_OUT}")
+fi
+if [[ -n "${JOBS}" ]]; then
+  PY_ARGS+=(--jobs "${JOBS}")
 fi
 if [[ -n "${PATTERN}" ]]; then
   PY_ARGS+=(--pattern "${PATTERN}")

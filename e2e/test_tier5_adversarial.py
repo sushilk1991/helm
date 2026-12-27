@@ -11,14 +11,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 from e2e_common import (
     E2ETestCase,
     FocusGuard,
     TempWorkspace,
+    helm_chrome_pids,
     inspect_png,
+    leaked_since,
     require_helm_app,
     require_helmctl,
     run_helmctl,
@@ -31,21 +33,6 @@ from e2e_common import (
     validate_project_trust_policy,
 )
 from fixture_server import FixtureServer
-
-
-def _helm_chrome_pids() -> Set[int]:
-    proc = subprocess.run(
-        ["pgrep", "-f", "remote-debugging-port=0"],
-        capture_output=True,
-        text=True,
-        timeout=5.0,
-    )
-    pids: Set[int] = set()
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if line.isdigit():
-            pids.add(int(line))
-    return pids
 
 
 class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
@@ -131,7 +118,7 @@ class Tier5AdversarialTests(E2ETestCase):
     def test_T5_ADV_01_helmctl_run_http_llm_executes_sandbox_and_browser_act(self) -> None:
         """T5-ADV-01: helmctl run with HTTP LLM executes run_command and browser_act end-to-end."""
         require_helmctl()
-        pre_chrome = _helm_chrome_pids()
+        pre_chrome = helm_chrome_pids()
 
         with TempWorkspace() as ws, FixtureServer() as srv:
             assert ws.ws_path is not None and ws.db_path is not None
@@ -370,13 +357,12 @@ class Tier5AdversarialTests(E2ETestCase):
                 f"Expected completed entry in work-feed: {work_feed!r}",
             )
 
-        time.sleep(0.2)
-        self.assertEqual(_helm_chrome_pids() - pre_chrome, set())
+        self.assertEqual(leaked_since(pre_chrome, helm_chrome_pids), set())
 
     def test_T5_ADV_02_concurrent_2x_seatbelt_and_2x_browser_under_focus_guard(self) -> None:
         """T5-ADV-02: Concurrent 2x Seatbelt + 2x Headless Browser under FocusGuard."""
         require_helmctl()
-        pre_chrome = _helm_chrome_pids()
+        pre_chrome = helm_chrome_pids()
 
         with TempWorkspace() as ws1, TempWorkspace() as ws2, FixtureServer() as srv:
             assert ws1.ws_path is not None and ws2.ws_path is not None
@@ -442,13 +428,12 @@ class Tier5AdversarialTests(E2ETestCase):
             self.assertIn("HARBOR READY", "\n".join(l["text"] for l in br1["ocrLines"]).upper())
             self.assertIn("BRAVO ACTION", "\n".join(l["text"] for l in br2["ocrLines"]).upper())
 
-        time.sleep(0.2)
-        self.assertEqual(_helm_chrome_pids() - pre_chrome, set())
+        self.assertEqual(leaked_since(pre_chrome, helm_chrome_pids), set())
 
     def test_T5_ADV_03_cold_process_browser_latency_and_prompt_deadline(self) -> None:
         """T5-ADV-03: Cold-process browser act finishes well within 15s and /slow times out promptly."""
         require_helmctl()
-        pre_chrome = _helm_chrome_pids()
+        pre_chrome = helm_chrome_pids()
 
         with TempWorkspace() as ws, FixtureServer() as srv:
             assert ws.artifacts_dir is not None
@@ -491,8 +476,7 @@ class Tier5AdversarialTests(E2ETestCase):
             self.assertNotIn(slow.returncode, (0, 69))
             self.assertLess(slow_elapsed, 5.0, f"Timed-out browser act took {slow_elapsed:.2f}s")
 
-        time.sleep(0.2)
-        self.assertEqual(_helm_chrome_pids() - pre_chrome, set())
+        self.assertEqual(leaked_since(pre_chrome, helm_chrome_pids), set())
 
     def test_T5_ADV_04_crash_recovery_invariants_and_ipv6_loopback_http(self) -> None:
         """T5-ADV-04: Crash recovery reconciles orphaned running external task & IPv6 [::1] HTTP LLM works."""
@@ -798,8 +782,11 @@ class Tier5AdversarialTests(E2ETestCase):
             self.assertEqual(len(scout_msgs), 2)
             self.assertEqual(scout_msgs[1]["content"], "DIRECT_SCOUT_RECOVERED")
             self.assertEqual(forge_msgs, [])
-            self.assertEqual(len(crew_msgs), 2)
+            # The reply, then the finished goal's own result.
+            self.assertEqual(len(crew_msgs), 3)
             self.assertEqual(crew_msgs[1]["content"], "CREW_ACK")
+            goal = next(t for t in tasks if t.get("taskKind") == "goal")
+            self.assertEqual(crew_msgs[2]["relatedTaskID"], goal["id"])
 
     def test_T5_ADV_06_dag_abort_cascades_blocked_downstream_and_chat_error_resilience(self) -> None:
         """T5-ADV-06: Aborting held upstream task cascades cancellation through Mid->Leaf while Independent finishes done."""
@@ -1845,14 +1832,16 @@ class Tier5AdversarialTests(E2ETestCase):
                 ["chat", "list", "--project", p3["id"], "--channel", "crew"],
                 db_path=ws.db_path,
             ).json
-            self.assertEqual(len(crew_msgs), 2)
+            # The user's message, the held chat's reply and the goal's own result, in either order.
+            self.assertEqual(len(crew_msgs), 3, crew_msgs)
             for m in crew_msgs:
                 validate_chat_message(m)
             self.assertEqual(crew_msgs[0]["senderKind"], "user")
-            self.assertEqual(crew_msgs[1]["senderKind"], "orchestrator")
-            self.assertEqual(crew_msgs[1]["senderAgentID"], compass["id"])
-            self.assertEqual(crew_msgs[1]["content"], "CREW_SANDBOX_CMD_OK")
-            self.assertEqual(crew_msgs[1]["relatedTaskID"], crew_task_id)
+            replies = [m for m in crew_msgs[1:] if m.get("relatedTaskID") == crew_task_id]
+            self.assertEqual(len(replies), 1, crew_msgs)
+            self.assertEqual(replies[0]["senderKind"], "orchestrator")
+            self.assertEqual(replies[0]["senderAgentID"], compass["id"])
+            self.assertEqual(replies[0]["content"], "CREW_SANDBOX_CMD_OK")
 
             crew_feed = run_helmctl(
                 ["work-feed", "list", "--project", p3["id"], "--agent", compass["id"]],

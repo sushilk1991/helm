@@ -12,7 +12,7 @@ struct GoalSubscriptions: Sendable {
                     "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
                     "CLAUDE_CODE_USE_FOUNDRY"] { env.removeValue(forKey: key) }
         env["PATH"] = CLIAuthService.augmentedPATH(from: env["PATH"])
-        env["CODEX_HOME"] = env["CODEX_HOME"] ?? env["HELM_CODEX_HOME"]
+        env["CODEX_HOME"] = CodexCLIProvider.privateHome(in: env) ?? env["CODEX_HOME"]
         env["CLAUDE_CONFIG_DIR"] = env["CLAUDE_CONFIG_DIR"] ?? env["HELM_CLAUDE_CONFIG_DIR"]
         return env
     }

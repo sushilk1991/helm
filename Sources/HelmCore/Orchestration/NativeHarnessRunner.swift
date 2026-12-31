@@ -367,13 +367,7 @@ public enum NativeHarnessRunner {
             stdinPayload = systemPrompt.isEmpty ? prompt : "[SYSTEM INSTRUCTIONS]\n\(systemPrompt)\n\n[TASK]\n\(prompt)"
         }
 
-        var env = ProcessRunner.sanitizedEnvironment(extra: extraEnv)
-        env["PATH"] = CLIAuthService.augmentedPATH(from: env["PATH"])
-        if env["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-           let helmDir = env["HELM_CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !helmDir.isEmpty {
-            env["CODEX_HOME"] = helmDir
-        }
+        let env = try CodexCLIProvider.environment(base: ProcessRunner.sanitizedEnvironment(extra: extraEnv))
 
         let lineAcc = LineStreamAccumulator()
         let output: ProcessOutput

@@ -114,7 +114,7 @@ struct HelmIsolationTests {
         let ws = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: ws) }
 
-        let router = ExecutionRouter()
+        let router = ExecutionRouter(preflight: { .proceed(availableBytes: 8 << 30, pressure: "normal") })
         let nativeRes = try await router.execute(ExecutionRequest(
             projectID: UUID(),
             workspacePath: ws,
@@ -133,5 +133,32 @@ struct HelmIsolationTests {
         ))
         #expect(sandboxRes.modeUsed == .seatbeltSandbox)
         #expect(sandboxRes.stdout.contains("SEATBELT_OK"))
+    }
+
+    @Test("ExecutionRouter admits a command unless Baton holds it")
+    func executionRouterAdmission() async throws {
+        try ExecutionRouter.admit(.proceed(availableBytes: 8 << 30, pressure: "normal"))
+        try ExecutionRouter.admit(.warn(reason: "constrained", availableBytes: 1 << 30))
+
+        let missing = await BatonPreflight(executablePath: "/nonexistent/baton").checkPreflight()
+        guard case .unavailable = missing else {
+            Issue.record("Expected .unavailable without baton, got \(missing)")
+            return
+        }
+        try ExecutionRouter.admit(missing)
+    }
+
+    @Test("ExecutionRouter starts nothing in either mode while Baton holds", arguments: [IsolationMode.hostNative, .seatbeltSandbox, nil])
+    func executionRouterHold(mode: IsolationMode?) async throws {
+        let ws = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: ws) }
+
+        let router = ExecutionRouter(preflight: { .hold(reason: "pressure=critical", availableBytes: 1) })
+        await #expect(throws: HelmIsolationError.heldByPreflight("pressure=critical")) {
+            try await router.execute(ExecutionRequest(
+                projectID: UUID(), workspacePath: ws, command: "touch started", preferredMode: mode
+            ))
+        }
+        #expect(!FileManager.default.fileExists(atPath: ws.appendingPathComponent("started").path))
     }
 }

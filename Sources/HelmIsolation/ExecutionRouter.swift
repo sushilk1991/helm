@@ -4,16 +4,16 @@ import HelmCore
 public actor ExecutionRouter: SandboxExecutor {
     private let seatbeltRunner: SeatbeltSandboxRunner
     private let powerGuard: PowerAssertionGuard
-    private let batonPreflight: BatonPreflight
+    private let preflight: @Sendable () async -> PreflightVerdict
 
     public init(
         seatbeltRunner: SeatbeltSandboxRunner = SeatbeltSandboxRunner(),
         powerGuard: PowerAssertionGuard = PowerAssertionGuard(),
-        batonPreflight: BatonPreflight = BatonPreflight()
+        preflight: @escaping @Sendable () async -> PreflightVerdict = { await BatonPreflight().checkPreflight() }
     ) {
         self.seatbeltRunner = seatbeltRunner
         self.powerGuard = powerGuard
-        self.batonPreflight = batonPreflight
+        self.preflight = preflight
     }
 
     public func execute(_ request: ExecutionRequest) async throws -> ExecutionResult {
@@ -22,6 +22,7 @@ public actor ExecutionRouter: SandboxExecutor {
             throw HelmIsolationError.emptyCommand
         }
         let canonicalWorkspace = try SeatbeltSandboxRunner.resolveCanonicalWorkspace(request.workspacePath)
+        try Self.admit(await preflight())
 
         let token = powerGuard.acquire(reason: "Helm Workspace Execution")
         defer { powerGuard.release(token) }
@@ -31,6 +32,14 @@ public actor ExecutionRouter: SandboxExecutor {
             return try await executeHostNative(request, workspaceURL: URL(fileURLWithPath: canonicalWorkspace))
         case .seatbeltSandbox, nil:
             return try await seatbeltRunner.execute(request)
+        }
+    }
+
+    /// Both modes run on this Mac, so both need its memory. Only a hold refuses a command:
+    /// a Mac without Baton still runs its work.
+    static func admit(_ verdict: PreflightVerdict) throws {
+        if case .hold(let reason, _) = verdict {
+            throw HelmIsolationError.heldByPreflight(reason)
         }
     }
 

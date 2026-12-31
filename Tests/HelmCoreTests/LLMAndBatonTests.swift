@@ -63,6 +63,57 @@ struct LLMAndBatonTests {
         #expect(codexRes.usage?.outputTokens == 12)
     }
 
+    @Test("Codex prompts that are not coding leave out the user's setup and project docs")
+    func codexIsolationArguments() {
+        func request(tools: [LLMToolSchema] = []) -> LLMRequest {
+            LLMRequest(agentID: UUID(), projectID: UUID(), stepIndex: 0, systemPrompt: "Sys", userPrompt: "Hi", tools: tools, model: "m")
+        }
+        func config(_ args: [String]) -> [String] {
+            zip(args, args.dropFirst()).filter { $0.0 == "-c" }.map(\.1)
+        }
+        let isolation = [
+            "skills.include_instructions=false", "include_apps_instructions=false",
+            "include_collaboration_mode_instructions=false", "include_environment_context=false",
+            "project_doc_max_bytes=0",
+        ]
+        let codex = CodexCLIProvider(executablePath: "/bin/codex")
+
+        let summary = codex.arguments(for: request(), write: nil)
+        #expect(config(summary) == isolation)
+        #expect(summary.suffix(2) == ["-m", "m"])
+        #expect(config(codex.arguments(for: request(), write: false)) == isolation + ["web_search='disabled'"])
+        let document = CodexCLIProvider(executablePath: "/bin/codex", documentOnly: true)
+        #expect(config(document.arguments(for: request(), write: nil)) == isolation + ["web_search='disabled'"])
+
+        // Coding keeps the arguments it had before isolation.
+        #expect(codex.arguments(for: request(), write: true) == [
+            "exec", "-", "--json", "--ephemeral", "--skip-git-repo-check", "-s", "workspace-write",
+            "--ignore-user-config", "--disable", "multi_agent", "-c", "web_search='disabled'", "-m", "m",
+        ])
+        let tool = LLMToolSchema(name: "write_workspace_file", description: "", parametersJSONSchema: "{}")
+        #expect(config(codex.arguments(for: request(tools: [tool]), write: nil)).isEmpty)
+    }
+
+    @Test("HELM_CODEX_HOME wins over CODEX_HOME and never falls back when unusable")
+    func codexPrivateHome() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("codex-home-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent("file")
+        try Data().write(to: file)
+
+        let env = try CodexCLIProvider.environment(base: ["CODEX_HOME": "/user", "HELM_CODEX_HOME": " \(home.path) "])
+        #expect(env["CODEX_HOME"] == home.path)
+        #expect(try CodexCLIProvider.environment(base: ["CODEX_HOME": "/user"])["CODEX_HOME"] == "/user")
+        #expect(try CodexCLIProvider.environment(base: ["HELM_CODEX_HOME": " "])["CODEX_HOME"] == nil)
+
+        for bad in ["relative/home", "~/codex", home.path + "/missing", file.path] {
+            #expect(throws: LLMProviderError.self) {
+                try CodexCLIProvider.environment(base: ["CODEX_HOME": "/user", "HELM_CODEX_HOME": bad])
+            }
+        }
+    }
+
     @Test("BatonPreflight decodes empirical baton JSON and live host baton status")
     func batonPreflightDecodeAndLiveCheck() async throws {
         let fixture = """

@@ -30,6 +30,60 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
         return "/usr/bin/env"
     }
 
+    /// Keeps the user's own Codex setup (skills list, apps, collaboration mode, shell environment,
+    /// project AGENTS.md) out of prompts that are not coding. `codex exec` refuses to start on a
+    /// key it does not know, which rules out `skills.enabled`: add keys only after trying them.
+    static let isolationConfig = [
+        "skills.include_instructions=false",
+        "include_apps_instructions=false",
+        "include_collaboration_mode_instructions=false",
+        "include_environment_context=false",
+        "project_doc_max_bytes=0",
+    ]
+
+    func arguments(for request: LLMRequest, write: Bool?) -> [String] {
+        var args = webSearch ? ["--search"] : []
+        args += [
+            "exec", "-",
+            "--json",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "-s", write == true ? "workspace-write" : "read-only",
+        ]
+        // An agent given Helm's tools edits the repo through them, even in a read-only sandbox.
+        let coding = write == true || !request.tools.isEmpty
+        if !coding { args += Self.isolationConfig.flatMap { ["-c", $0] } }
+        if documentOnly || write != nil {
+            args += ["--ignore-user-config", "--disable", "multi_agent"]
+            if !webSearch { args += ["-c", "web_search='disabled'"] }
+        }
+        if documentOnly { args += ["--disable", "shell_tool", "--disable", "unified_exec"] }
+        if let model = request.model, !model.isEmpty { args += ["-m", model] }
+        return args
+    }
+
+    /// The Codex home asked for with HELM_CODEX_HOME, usable or not. It wins over CODEX_HOME.
+    static func privateHome(in environment: [String: String]) -> String? {
+        let home = environment["HELM_CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return home?.isEmpty == false ? home : nil
+    }
+
+    /// Throws on an unusable HELM_CODEX_HOME: running in the user's own home instead would be
+    /// the leak it exists to stop.
+    static func environment(base: [String: String]) throws -> [String: String] {
+        var env = base
+        env["PATH"] = CLIAuthService.augmentedPATH(from: env["PATH"])
+        if let home = privateHome(in: base) {
+            var isDirectory: ObjCBool = false
+            guard home.hasPrefix("/"),
+                  FileManager.default.fileExists(atPath: home, isDirectory: &isDirectory), isDirectory.boolValue else {
+                throw LLMProviderError.modelUnavailable("HELM_CODEX_HOME must be the absolute path of an existing folder, not \(home)")
+            }
+            env["CODEX_HOME"] = home
+        }
+        return env
+    }
+
     public func complete(_ request: LLMRequest) async throws -> LLMResponse {
         try await completeGoal(request, write: nil)
     }
@@ -62,30 +116,10 @@ public struct CodexCLIProvider: LLMProvider, Sendable {
             execURL = URL(fileURLWithPath: effectivePath)
         }
 
-        if webSearch { args.append("--search") }
-        args.append(contentsOf: [
-            "exec", "-",
-            "--json",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "-s", write == true ? "workspace-write" : "read-only",
-        ])
-        if documentOnly || write != nil {
-            args += ["--ignore-user-config", "--disable", "multi_agent"]
-            if !webSearch { args += ["-c", "web_search='disabled'"] }
-        }
-        if documentOnly { args += ["--disable", "shell_tool", "--disable", "unified_exec"] }
-        if let model = request.model, !model.isEmpty {
-            args.append(contentsOf: ["-m", model])
-        }
-
-        var processEnv = write == nil ? ProcessRunner.sanitizedEnvironment() : GoalSubscriptions.environment
-        processEnv["PATH"] = CLIAuthService.augmentedPATH(from: processEnv["PATH"])
-        if processEnv["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-           let helmDir = processEnv["HELM_CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !helmDir.isEmpty {
-            processEnv["CODEX_HOME"] = helmDir
-        }
+        args += arguments(for: request, write: write)
+        let processEnv = try Self.environment(
+            base: write == nil ? ProcessRunner.sanitizedEnvironment() : GoalSubscriptions.environment
+        )
 
         let directory = request.validatedWorkingDirectory
         guard request.workingDirectory == nil || directory != nil else {
